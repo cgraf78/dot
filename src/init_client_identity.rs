@@ -192,23 +192,48 @@ fn realpath_default(path: &str) -> Option<PathBuf> {
     Some(resolved)
 }
 
-/// Whether `candidate` is usable as the pinned host Git: a regular
-/// file, never a symlink (`[[ -f ... && ! -L ... ]]`; the metadata
-/// read never follows links, so a link to an executable still
-/// fails), with any execute bit set (`-x`). The bit test matches
-/// `access(X_OK)` exactly for root and for owner-held fixtures; a
-/// group/other-only executable owned by the caller is the one
-/// corner where the bits over-accept, and no caller constructs it.
-fn is_host_candidate(candidate: &Path) -> bool {
+/// Whether `meta` describes a regular file with any execute bit set (`-x`).
+/// The bit test matches `access(X_OK)` exactly for root and for
+/// owner-held fixtures; a group/other-only executable owned by the
+/// caller is the one corner where the bits over-accept, and no
+/// caller constructs it.
+fn is_regular_executable(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
-    match std::fs::symlink_metadata(candidate) {
-        Ok(meta) => {
-            meta.file_type().is_file()
-                && !meta.file_type().is_symlink()
-                && meta.permissions().mode() & 0o111 != 0
-        }
-        Err(_) => false,
+    meta.file_type().is_file() && meta.permissions().mode() & 0o111 != 0
+}
+
+/// The executable init pins for `candidate`, or `None` when it is
+/// unusable.
+///
+/// A regular executable pins itself. A symlink pins its fully
+/// resolved target, provided that target is a regular executable
+/// outside both client-controlled roots. Package managers publish Git
+/// as a link (Termux's `$PREFIX/bin/git -> ../libexec/git-core/git`,
+/// Homebrew's `bin/git`), and on Termux no regular-file Git exists on
+/// `PATH` at all, so refusing links made `dot init` impossible there.
+///
+/// Pinning the target rather than the link keeps #23's transaction
+/// guarantee: the whole transaction runs one exact executable, so
+/// retargeting the link mid-transaction (for example a client link
+/// that init itself moves while backing up HOME) cannot change which
+/// Git runs.
+fn host_candidate(candidate: &str, home: &str, source: &str) -> Option<String> {
+    let meta = std::fs::symlink_metadata(candidate).ok()?;
+    if !meta.file_type().is_symlink() {
+        return is_regular_executable(&meta).then(|| candidate.to_owned());
     }
+    let target = std::fs::canonicalize(candidate).ok()?;
+    if !is_regular_executable(&std::fs::metadata(&target).ok()?) {
+        return None;
+    }
+    // Refuse a non-UTF-8 target rather than pin a lossy spelling of it: that
+    // spelling names a different, never-checked path, which could exist and
+    // be anything, including a link back into HOME.
+    let target = target.into_os_string().into_string().ok()?;
+    if under_root(&target, home) || under_root(&target, source) {
+        return None;
+    }
+    Some(target)
 }
 
 /// Whether `candidate` falls under `root` (equal to it, or beneath
@@ -224,51 +249,45 @@ fn under_root(candidate: &str, root: &str) -> bool {
 
 /// `_dot_init_select_host_git`: first `git` on `path` (a raw
 /// `$PATH` value, colon-split like the shell's `IFS=: read -a`)
-/// that is an absolute directory resolving to a regular executable
-/// file outside `home` and `source_root` (raw `$HOME` and
-/// `$DOT_SOURCE_ROOT` values, resolved physically like the shell's
-/// `cd -P`). Relative and unresolvable directories are skipped,
-/// and a bare `/` directory probes `/git` (never `//git`).
-/// Returns the selected path (`$REPLY` in the shell); `None` is the
-/// shell's `return 1` with `REPLY` left empty.
+/// that is an absolute directory holding a usable `git` (a regular
+/// executable, or a symlink resolving to one) outside `home` and
+/// `source_root` (raw `$HOME`
+/// and `$DOT_SOURCE_ROOT` values, resolved physically like the
+/// shell's `cd -P`). Relative and unresolvable directories are
+/// skipped, and a bare `/` directory probes `/git` (never `//git`).
+/// Returns the path to pin: the candidate itself, or a symlinked
+/// candidate's resolved target. `None` means no candidate survives.
 pub fn select_host_git(home: &str, source_root: &str, path: &str) -> Option<String> {
-    select_git(home, source_root, path, |candidate, _, _| {
-        is_host_candidate(Path::new(candidate))
-    })
+    select_git(home, source_root, path, host_candidate)
 }
 
 /// Host Git for ordinary (non-init) commands: the first `git` on `path`
 /// whose physical directory and resolved executable both lie outside
 /// `home` and `source_root`.
 ///
-/// Unlike [`select_host_git`], a symlinked executable is accepted once its
-/// target also resolves outside both roots. Package managers publish Git
-/// that way (Homebrew's `bin/git`, Nix profiles), and ordinary commands only
-/// need to skip client-provided launchers, not adopt init's stricter
-/// transaction boundary; rejecting the link would silently fall through to
-/// an older system Git instead.
+/// Like [`select_host_git`], a symlinked executable is accepted once its
+/// target also resolves outside both roots: package managers publish Git
+/// that way (Homebrew's `bin/git`, Nix profiles), and rejecting the link
+/// would silently fall through to an older system Git instead. Unlike init,
+/// ordinary commands keep the link's own path, because they hold no
+/// transaction that a retargeted link could split.
 pub fn select_command_git(home: &str, source_root: &str, path: &str) -> Option<String> {
     select_git(home, source_root, path, |candidate, home, source| {
-        use std::os::unix::fs::PermissionsExt as _;
-        let Ok(target) = std::fs::canonicalize(candidate) else {
-            return false;
-        };
-        let executable = std::fs::metadata(&target)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
-        let target = target.to_string_lossy();
-        executable && !under_root(&target, home) && !under_root(&target, source)
+        host_candidate(candidate, home, source).map(|_| candidate.to_owned())
     })
 }
 
 /// Shared `PATH` walk for the host-Git selectors: `accept` sees each
 /// candidate spelled under its physical directory plus the physical
-/// `home` and `source_root`, after which candidates under either root
-/// are rejected.
+/// `home` and `source_root`, and returns the path to select for it.
+/// A candidate whose own location lies under either root is rejected
+/// whatever it resolves to, so a client launcher can never be chosen
+/// by pointing it outside the roots.
 fn select_git(
     home: &str,
     source_root: &str,
     path: &str,
-    accept: impl Fn(&str, &str, &str) -> bool,
+    accept: impl Fn(&str, &str, &str) -> Option<String>,
 ) -> Option<String> {
     let home = physical(home)?;
     let source = physical(source_root)?;
@@ -288,16 +307,12 @@ fn select_git(
         } else {
             format!("{physical}/git")
         };
-        if !accept(&candidate, &home, &source) {
+        if under_root(&candidate, &home) || under_root(&candidate, &source) {
             continue;
         }
-        if under_root(&candidate, &home) {
-            continue;
+        if let Some(selected) = accept(&candidate, &home, &source) {
+            return Some(selected);
         }
-        if under_root(&candidate, &source) {
-            continue;
-        }
-        return Some(candidate);
     }
     None
 }
