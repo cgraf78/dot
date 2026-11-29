@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   rust:
-    uses: cgraf78/actions/.github/workflows/rust-ci.yml@576a09fee65f9eee5ec32352eb7c60266122662a
+    uses: cgraf78/actions/.github/workflows/rust-ci.yml@e9c539904ca43843e65f36b8b8d729db21007cd5
     with:
       # Full matrix on every PR: scheduled-only legs let main break
       # silently between daily runs and cannot validate their fixes.
@@ -98,7 +98,7 @@ jobs:
         tar -C .termux-ci -xzf "$archive"
 
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@576a09fee65f9eee5ec32352eb7c60266122662a
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@e9c539904ca43843e65f36b8b8d729db21007cd5
     with:
       matrix-set: full
       profiles: base,python
@@ -152,7 +152,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: cgraf78/actions/.github/actions/rust-toolchain@576a09fee65f9eee5ec32352eb7c60266122662a
+        uses: cgraf78/actions/.github/actions/rust-toolchain@e9c539904ca43843e65f36b8b8d729db21007cd5
 
       - name: Verify performance source provenance
         run: bash tests/provenance-test
@@ -222,4 +222,4 @@ jobs:
           GIT_CONFIG_VALUE_0: main
         with:
           persist-credentials: false
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@576a09fee65f9eee5ec32352eb7c60266122662a
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@e9c539904ca43843e65f36b8b8d729db21007cd5
