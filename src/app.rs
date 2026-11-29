@@ -230,9 +230,10 @@ impl Runtime {
             .as_deref()
     }
 
-    /// Init's stricter host Git: symlinked executables are refused along
-    /// with everything under HOME or the Dot checkout, and callers get no
-    /// `PATH` fallback ([`crate::init_client_identity::select_host_git`]).
+    /// Init's stricter host Git: everything under HOME or the Dot checkout
+    /// is refused, a symlinked Git pins its resolved target so the whole
+    /// transaction runs one exact executable, and callers get no `PATH`
+    /// fallback ([`crate::init_client_identity::select_host_git`]).
     pub(crate) fn init_host_git(&self) -> Option<PathBuf> {
         let path = self.value("PATH")?.to_str()?;
         crate::init_client_identity::select_host_git(

@@ -330,6 +330,80 @@ assert_contains 'phase=complete' \
   "$(<"$host_git_state/dot/init/completed")" \
   'host Git initialization completed its durable transaction'
 
+# Termux publishes its only Git as `$PREFIX/bin/git -> ../libexec/git-core/git`.
+# Init must accept that link and run its resolved target, never the client
+# launcher ahead of it. Every other Git is removed from PATH: with one left,
+# a refused link would silently fall through to it and this test would pass
+# without exercising the link at all.
+fixture_repo linked-git main linked.txt $'managed\n' 100644
+linked_git_origin=$REPLY
+fixture_home linked-git
+linked_git_home=$REPLY
+linked_git_prefix=$DOT_TEST_TMP/linked-git-prefix
+linked_git_used=$DOT_TEST_TMP/linked-git-target-used
+linked_git_launcher=$DOT_TEST_TMP/linked-git-launcher-used
+mkdir -p "$linked_git_prefix/bin" "$linked_git_prefix/libexec/git-core" \
+  "$linked_git_home/.local/bin"
+cat >"$linked_git_prefix/libexec/git-core/git" <<'GIT'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$0" >"${DOT_TEST_LINKED_GIT_USED:?}"
+exec "${DOT_TEST_REAL_GIT:?}" "$@"
+GIT
+chmod 0755 "$linked_git_prefix/libexec/git-core/git"
+ln -s ../libexec/git-core/git "$linked_git_prefix/bin/git"
+cat >"$linked_git_home/.local/bin/git" <<'GIT'
+#!/usr/bin/env bash
+: >"${DOT_TEST_LINKED_GIT_LAUNCHER:?}"
+exit 97
+GIT
+chmod 0755 "$linked_git_home/.local/bin/git"
+# Directories that hold a Git usually hold bash and coreutils too (/usr/bin),
+# so mirror them through links minus every `git*` entry instead of dropping
+# them from PATH.
+linked_git_tools=$DOT_TEST_TMP/linked-git-tools
+mkdir -p "$linked_git_tools"
+linked_git_path=:$linked_git_tools
+IFS=: read -r -a linked_git_dirs <<<"$PATH"
+for linked_git_dir in "${linked_git_dirs[@]}"; do
+  if [[ ! -e $linked_git_dir/git ]]; then
+    linked_git_path+=:$linked_git_dir
+    continue
+  fi
+  for linked_git_tool in "$linked_git_dir"/*; do
+    case ${linked_git_tool##*/} in git*) continue ;; esac
+    # The first PATH entry wins, as it would in lookup. Test -L too: a
+    # dangling link (as runners carry in /usr/bin and /bin) fails -e.
+    [[ -e $linked_git_tools/${linked_git_tool##*/} ||
+      -L $linked_git_tools/${linked_git_tool##*/} ]] ||
+      ln -s "$linked_git_tool" "$linked_git_tools/${linked_git_tool##*/}"
+  done
+done
+set +e
+linked_git_output=$(
+  PATH="$linked_git_home/.local/bin:$linked_git_prefix/bin$linked_git_path" \
+    DOT_TEST_REAL_GIT=$system_git \
+    DOT_TEST_LINKED_GIT_USED=$linked_git_used \
+    DOT_TEST_LINKED_GIT_LAUNCHER=$linked_git_launcher \
+    run_dot "$linked_git_home" "$DOT_TEST_TMP/linked-git-state" init --yes \
+    "file://$linked_git_origin" 2>&1
+)
+linked_git_status=$?
+set -e
+assert_eq 0 "$linked_git_status" \
+  "initialization accepts a symlinked host Git: $linked_git_output"
+[[ -e $linked_git_used ]] ||
+  fail 'initialization did not run the symlinked Git target'
+# Bash records the executed path in $0. Running the link path would run the
+# same script, so only this proves init pinned the resolved target.
+assert_eq "$(cd -P -- "$linked_git_prefix/libexec/git-core" && pwd -P)/git" \
+  "$(head -n 1 "$linked_git_used")" \
+  'initialization pinned the symlinked Git target, not the link'
+[[ ! -e $linked_git_launcher ]] ||
+  fail 'initialization ran the client Git launcher under HOME'
+assert_eq managed "$(<"$linked_git_home/linked.txt")" \
+  'symlinked host Git initialization published the managed file'
+
 fixture_repo dangling-ancestor main .config/app $'managed\n' 100644
 dangling_ancestor_origin=$REPLY
 fixture_home dangling-ancestor

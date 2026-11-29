@@ -166,9 +166,10 @@ fn select_skips_unusable_candidates() {
     let source = root.join("source");
     std::fs::create_dir_all(&fake_home).expect("fake home");
     std::fs::create_dir_all(&source).expect("fake source");
-    // Symlinked executable: `-f` follows but `!-L` rejects.
+    // Symlinked executable resolving into HOME: the link sits outside
+    // the roots, but its target is client-controlled.
     let linked = root.join("linked");
-    let target = root.join("target");
+    let target = fake_home.join("bin");
     fake_git(&target);
     std::fs::create_dir_all(&linked).expect("link dir");
     std::os::unix::fs::symlink(target.join("git"), linked.join("git")).expect("git symlink");
@@ -742,7 +743,7 @@ fn command_select_skips_launchers_under_home_and_source() {
 #[test]
 fn command_select_accepts_symlink_resolving_outside_roots() {
     // Package managers (Homebrew, Nix profiles) publish Git as a link;
-    // init refuses it, ordinary commands must not fall past it.
+    // ordinary commands must not fall past it.
     let (_dir, root, home, source) = command_roots("command-git-symlink");
     let cellar = root.join("cellar");
     fake_git(&cellar);
@@ -756,7 +757,8 @@ fn command_select_accepts_symlink_resolving_outside_roots() {
         command_select(&home, &source, &entries),
         Some(format!("{}/git", linked.display()))
     );
-    // The strict init selector still refuses the same link.
+    // Init accepts the same link but pins its resolved target, so its
+    // transaction cannot be split by retargeting the link.
     let path = entries
         .iter()
         .map(|entry| entry.display().to_string())
@@ -764,8 +766,144 @@ fn command_select_accepts_symlink_resolving_outside_roots() {
         .join(":");
     assert_eq!(
         init::select_host_git(&home.to_string_lossy(), &source.to_string_lossy(), &path),
-        Some(format!("{}/git", root.join("later").display()))
+        Some(canonical_git(&cellar))
     );
+}
+
+/// The canonical spelling of `dir/git`, which init pins for a link.
+/// Temp roots can themselves sit behind links (macOS `/var`), so the
+/// expectation must be resolved the same way.
+fn canonical_git(dir: &Path) -> String {
+    std::fs::canonicalize(dir.join("git"))
+        .expect("canonical git")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Run init's strict selector over `entries`.
+fn init_select(home: &Path, source: &Path, entries: &[PathBuf]) -> Option<String> {
+    let path = entries
+        .iter()
+        .map(|entry| entry.display().to_string())
+        .collect::<Vec<_>>()
+        .join(":");
+    init::select_host_git(&home.to_string_lossy(), &source.to_string_lossy(), &path)
+}
+
+#[test]
+fn init_select_pins_termux_style_relative_link_target() {
+    // Termux ships `$PREFIX/bin/git -> ../libexec/git-core/git` and no
+    // regular-file Git on PATH; refusing the link made `dot init`
+    // impossible on every Termux device. The leftover client launcher
+    // under HOME must still lose.
+    let (_dir, root, home, source) = command_roots("init-git-termux-link");
+    let prefix = root.join("usr");
+    let core = prefix.join("libexec/git-core");
+    fake_git(&core);
+    std::fs::create_dir_all(prefix.join("bin")).expect("prefix bin");
+    std::os::unix::fs::symlink("../libexec/git-core/git", prefix.join("bin/git"))
+        .expect("relative git symlink");
+    assert_eq!(
+        init_select(
+            &home,
+            &source,
+            &[home.join(".local/bin"), prefix.join("bin")]
+        ),
+        Some(canonical_git(&core))
+    );
+}
+
+#[test]
+fn init_select_pins_target_through_a_link_chain() {
+    // Nix-style profiles chain links; init pins the final file.
+    let (_dir, root, home, source) = command_roots("init-git-link-chain");
+    let store = root.join("store");
+    fake_git(&store);
+    let profile = root.join("profile");
+    std::fs::create_dir_all(&profile).expect("profile dir");
+    std::os::unix::fs::symlink(store.join("git"), profile.join("git")).expect("first link");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin dir");
+    std::os::unix::fs::symlink(profile.join("git"), bin.join("git")).expect("second link");
+    assert_eq!(
+        init_select(&home, &source, &[bin]),
+        Some(canonical_git(&store))
+    );
+}
+
+#[test]
+fn init_select_rejects_links_resolving_into_client_roots() {
+    // A link outside the roots whose target is a client launcher is
+    // still client-controlled code, under HOME or the Dot checkout.
+    let (_dir, root, home, source) = command_roots("init-git-link-roots");
+    fake_git(&source.join("bin"));
+    let to_home = root.join("to-home");
+    std::fs::create_dir_all(&to_home).expect("link dir");
+    std::os::unix::fs::symlink(home.join(".local/bin/git"), to_home.join("git"))
+        .expect("home link");
+    let to_source = root.join("to-source");
+    std::fs::create_dir_all(&to_source).expect("link dir");
+    std::os::unix::fs::symlink(source.join("bin/git"), to_source.join("git")).expect("source link");
+    let system = root.join("system");
+    fake_git(&system);
+    assert_eq!(
+        init_select(&home, &source, &[to_home, to_source, system.clone()]),
+        Some(format!("{}/git", system.display()))
+    );
+}
+
+#[test]
+fn init_select_rejects_a_home_link_resolving_outside() {
+    // The candidate's own location is checked before its target: a
+    // link under HOME is client-controlled even when it points at a
+    // real system Git, because the client can retarget it.
+    let (_dir, root, home, source) = command_roots("init-git-home-link");
+    let system = root.join("system");
+    fake_git(&system);
+    let client_bin = home.join("client-bin");
+    std::fs::create_dir_all(&client_bin).expect("client bin");
+    std::os::unix::fs::symlink(system.join("git"), client_bin.join("git")).expect("home link");
+    assert_eq!(init_select(&home, &source, &[client_bin]), None);
+}
+
+#[test]
+fn init_select_rejects_dangling_and_unexecutable_link_targets() {
+    let (_dir, root, home, source) = command_roots("init-git-bad-links");
+    let dangling = root.join("dangling");
+    std::fs::create_dir_all(&dangling).expect("dangling dir");
+    std::os::unix::fs::symlink(root.join("missing/git"), dangling.join("git"))
+        .expect("dangling link");
+    let flat = root.join("flat");
+    std::fs::create_dir_all(&flat).expect("flat dir");
+    std::fs::write(flat.join("git"), b"#!/bin/sh\n").expect("flat git");
+    chmod(&flat.join("git"), 0o644);
+    let to_flat = root.join("to-flat");
+    std::fs::create_dir_all(&to_flat).expect("link dir");
+    std::os::unix::fs::symlink(flat.join("git"), to_flat.join("git")).expect("flat link");
+    let to_dir = root.join("to-dir");
+    std::fs::create_dir_all(root.join("gitdir/git")).expect("dir target");
+    std::fs::create_dir_all(&to_dir).expect("link dir");
+    std::os::unix::fs::symlink(root.join("gitdir/git"), to_dir.join("git")).expect("dir link");
+    assert_eq!(
+        init_select(&home, &source, &[dangling, to_flat, to_dir]),
+        None
+    );
+}
+
+// Linux only: macOS filesystems refuse non-UTF-8 names outright.
+#[cfg(target_os = "linux")]
+#[test]
+fn init_select_refuses_a_non_utf8_link_target() {
+    use std::os::unix::ffi::OsStrExt as _;
+    // A lossy spelling of the target would pin a path that was never
+    // checked, so the link is refused even though its target is usable.
+    let (_dir, root, home, source) = command_roots("init-git-non-utf8");
+    let latin1 = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    fake_git(&latin1);
+    let linked = root.join("linked");
+    std::fs::create_dir_all(&linked).expect("link dir");
+    std::os::unix::fs::symlink(latin1.join("git"), linked.join("git")).expect("link");
+    assert_eq!(init_select(&home, &source, &[linked]), None);
 }
 
 #[test]
