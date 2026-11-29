@@ -15,4 +15,4 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: cgraf78/actions/.github/workflows/dependabot-automerge.yml@7cc897229a80517e83f09acf989f2da5889961ad
+    uses: cgraf78/actions/.github/workflows/dependabot-automerge.yml@576a09fee65f9eee5ec32352eb7c60266122662a

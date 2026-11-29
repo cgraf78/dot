@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   release:
-    uses: cgraf78/actions/.github/workflows/rust-release.yml@7cc897229a80517e83f09acf989f2da5889961ad
+    uses: cgraf78/actions/.github/workflows/rust-release.yml@576a09fee65f9eee5ec32352eb7c60266122662a
     permissions:
       contents: write
       id-token: write
