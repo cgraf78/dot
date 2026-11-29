@@ -372,7 +372,10 @@ for linked_git_dir in "${linked_git_dirs[@]}"; do
   fi
   for linked_git_tool in "$linked_git_dir"/*; do
     case ${linked_git_tool##*/} in git*) continue ;; esac
-    [[ -e $linked_git_tools/${linked_git_tool##*/} ]] ||
+    # The first PATH entry wins, as it would in lookup. Test -L too: a
+    # dangling link (as runners carry in /usr/bin and /bin) fails -e.
+    [[ -e $linked_git_tools/${linked_git_tool##*/} ||
+      -L $linked_git_tools/${linked_git_tool##*/} ]] ||
       ln -s "$linked_git_tool" "$linked_git_tools/${linked_git_tool##*/}"
   done
 done
