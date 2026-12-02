@@ -381,13 +381,19 @@ select a subset. Each suite receives isolated temp, cache, and state roots,
 closed stdin, `DOT_TEST_HOST_HOME`,
 `DOT_TEST_SOURCE_HOME`, and an absolute `DOT_TEST_REPORTER`. The runner
 removes the caller's live-session pointers: `TMUX`, `TMUX_PANE`,
+`HERDR_BIN_PATH`, `HERDR_CONFIG_PATH`, `HERDR_ENV`, `HERDR_PANE_ID`,
+`HERDR_SESSION`, `HERDR_TAB_ID`, `HERDR_WORKSPACE_ID`,
 `VSCODE_IPC_HOOK_CLI`, `VSCODE_GIT_IPC_HANDLE`, `WEZTERM_UNIX_SOCKET`,
-`WEZTERM_PANE`, `DISPLAY`, `WAYLAND_DISPLAY`, and `SSH_AUTH_SOCK` are unset,
-and `TMUX_TMPDIR=/dev/null`, `BROWSER=false`, and
-`DBUS_SESSION_BUS_ADDRESS=disabled:` make the fallbacks tmux, URL openers,
-and D-Bus clients would otherwise use fail. A suite that needs a tmux server
+`WEZTERM_PANE`, `DISPLAY`, `WAYLAND_DISPLAY`, and `SSH_AUTH_SOCK` are unset.
+When `TERM_PROGRAM=herdr`, that identity and its `TERM_PROGRAM_VERSION` are
+unset as well. `TMUX_TMPDIR=/dev/null`, `HERDR_SOCKET_PATH=/dev/null/herdr.sock`,
+`HERDR_CLIENT_SOCKET_PATH=/dev/null/herdr-client.sock`, `BROWSER=false`, and
+`DBUS_SESSION_BUS_ADDRESS=disabled:` block automatic connections to the user's
+multiplexers, URL openers, and D-Bus session. A suite that needs a tmux server
 passes `-S` with a socket under `DOT_TEST_SYSTEM_TMPDIR` or sets its own
-`TMUX_TMPDIR`; suites that exercise the other variables set their own fakes.
+`TMUX_TMPDIR`. A Herdr suite substitutes test sockets and uses a private
+`XDG_CONFIG_HOME` for commands that explicitly target a named session.
+Suites that exercise the other variables set their own fakes.
 Routes these variables do not govern, such as macOS `open` and `pbcopy`,
 desktop-mode `xdg-open`, and Python's `webbrowser` trying its other
 browsers, remain the suite's to avoid.

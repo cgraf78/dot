@@ -548,8 +548,8 @@ pub(crate) fn system_tmpdir(runtime: &Runtime) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
-/// Caller variables that address the live interactive session: the tmux
-/// server and pane, the VS Code window's CLI and Git IPC sockets, the WezTerm
+/// Caller variables that address the live interactive session: the tmux and
+/// Herdr servers and panes, the VS Code window's CLI and Git IPC sockets, the WezTerm
 /// GUI, the X11 or Wayland display (clipboard writes, real windows), and the
 /// SSH agent (signing with the user's keys or prompting a hardware token).
 /// Running `dot test` from a terminal must not let a suite that misses one of
@@ -561,9 +561,16 @@ pub(crate) fn system_tmpdir(runtime: &Runtime) -> PathBuf {
 /// or `kde-open`, and macOS `open` and `pbcopy` need no variable.
 /// `tests/test_command.rs` and `docs/extensions.md` mirror this list; update
 /// them together.
-const LIVE_SESSION_VARIABLES: [&str; 9] = [
+const LIVE_SESSION_VARIABLES: [&str; 16] = [
     "TMUX",
     "TMUX_PANE",
+    "HERDR_BIN_PATH",
+    "HERDR_CONFIG_PATH",
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "HERDR_SESSION",
+    "HERDR_TAB_ID",
+    "HERDR_WORKSPACE_ID",
     "VSCODE_IPC_HOOK_CLI",
     "VSCODE_GIT_IPC_HANDLE",
     "WEZTERM_UNIX_SOCKET",
@@ -583,6 +590,10 @@ const LIVE_SESSION_VARIABLES: [&str; 9] = [
 ///   `tmux-UID` directory, so every such client fails before connecting.
 ///   Tests that need a server pass `-S` with a socket under
 ///   `DOT_TEST_SYSTEM_TMPDIR`, or set their own `TMUX_TMPDIR`.
+/// - `HERDR_SOCKET_PATH` and `HERDR_CLIENT_SOCKET_PATH`: removing these would
+///   let Herdr use its default sockets under the user's config directory.
+///   The client derives its socket from the API path or uses the legacy
+///   client-only override. Neither can connect or bind below `/dev/null`.
 /// - `BROWSER`: generic-mode `xdg-open`, `sensible-browser`, and `gh`
 ///   (absent `GH_BROWSER` or its own `browser` setting) fall back to the
 ///   desktop's opener when it is unset; `false` makes them fail instead.
@@ -591,8 +602,10 @@ const LIVE_SESSION_VARIABLES: [&str; 9] = [
 ///   `$XDG_RUNTIME_DIR/bus`, the live session bus behind desktop
 ///   notifications and Secret Service credential lookups; client libraries
 ///   reject the unknown `disabled:` transport.
-const LIVE_SESSION_OVERRIDES: [(&str, &str); 3] = [
+const LIVE_SESSION_OVERRIDES: [(&str, &str); 5] = [
     ("TMUX_TMPDIR", "/dev/null"),
+    ("HERDR_SOCKET_PATH", "/dev/null/herdr.sock"),
+    ("HERDR_CLIENT_SOCKET_PATH", "/dev/null/herdr-client.sock"),
     ("BROWSER", "false"),
     ("DBUS_SESSION_BUS_ADDRESS", "disabled:"),
 ];
@@ -670,6 +683,12 @@ pub(crate) fn environment(
     env.remove(OsStr::new("DOT_TEST_TIMEOUT_EXPIRED_FILE"));
     for key in LIVE_SESSION_VARIABLES {
         env.remove(OsStr::new(key));
+    }
+    // Herdr's terminal identity is also used for mux routing. Preserve
+    // other terminal identities for suites that test their capabilities.
+    if env.get(OsStr::new("TERM_PROGRAM")).map(OsString::as_os_str) == Some(OsStr::new("herdr")) {
+        env.remove(OsStr::new("TERM_PROGRAM"));
+        env.remove(OsStr::new("TERM_PROGRAM_VERSION"));
     }
     for (key, value) in LIVE_SESSION_OVERRIDES {
         env.insert(key.into(), value.into());
