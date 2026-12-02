@@ -573,9 +573,16 @@ fn native_suite_observes_pre_override_system_tmpdir() {
 }
 
 /// Caller variables that address the live session and must not reach a suite.
-const SCRUBBED: [&str; 9] = [
+const SCRUBBED: [&str; 16] = [
     "TMUX",
     "TMUX_PANE",
+    "HERDR_BIN_PATH",
+    "HERDR_CONFIG_PATH",
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "HERDR_SESSION",
+    "HERDR_TAB_ID",
+    "HERDR_WORKSPACE_ID",
     "VSCODE_IPC_HOOK_CLI",
     "VSCODE_GIT_IPC_HANDLE",
     "WEZTERM_UNIX_SOCKET",
@@ -586,11 +593,14 @@ const SCRUBBED: [&str; 9] = [
 ];
 
 /// Fail-closed overrides and a kept terminal identity.
-const OBSERVED: [&str; 4] = [
+const OBSERVED: [&str; 7] = [
     "TMUX_TMPDIR",
+    "HERDR_SOCKET_PATH",
+    "HERDR_CLIENT_SOCKET_PATH",
     "BROWSER",
     "DBUS_SESSION_BUS_ADDRESS",
     "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
 ];
 
 /// Which suite path `observe_session` launches through.
@@ -641,6 +651,14 @@ fn assert_fail_closed(observed: &BTreeMap<String, Option<String>>) {
         assert_eq!(observed[name], None, "{name} reached the suite");
     }
     assert_eq!(observed["TMUX_TMPDIR"].as_deref(), Some("/dev/null"));
+    assert_eq!(
+        observed["HERDR_SOCKET_PATH"].as_deref(),
+        Some("/dev/null/herdr.sock")
+    );
+    assert_eq!(
+        observed["HERDR_CLIENT_SOCKET_PATH"].as_deref(),
+        Some("/dev/null/herdr-client.sock")
+    );
     assert_eq!(observed["BROWSER"].as_deref(), Some("false"));
     assert_eq!(
         observed["DBUS_SESSION_BUS_ADDRESS"].as_deref(),
@@ -653,24 +671,36 @@ fn assert_fail_closed(observed: &BTreeMap<String, Option<String>>) {
 fn fake_session() -> Vec<(&'static str, &'static str)> {
     let mut caller: Vec<_> = SCRUBBED
         .iter()
+        .filter(|name| **name != "HERDR_ENV")
         .map(|name| (*name, "/nonexistent/live-session"))
         .collect();
     caller.extend([
         ("TMUX_TMPDIR", "/nonexistent/tmux-root"),
+        ("HERDR_ENV", "1"),
+        ("HERDR_SOCKET_PATH", "/nonexistent/herdr.sock"),
+        ("HERDR_CLIENT_SOCKET_PATH", "/nonexistent/herdr-client.sock"),
         ("BROWSER", "/nonexistent/browser"),
         ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus"),
+        ("TERM_PROGRAM", "herdr"),
+        ("TERM_PROGRAM_VERSION", "0.9.5"),
     ]);
     caller
 }
 
 #[test]
 fn native_suites_do_not_inherit_the_live_session() {
-    assert_fail_closed(&observe_session(Launch::Client, &fake_session()));
+    let observed = observe_session(Launch::Client, &fake_session());
+    assert_fail_closed(&observed);
+    assert_eq!(observed["TERM_PROGRAM"], None);
+    assert_eq!(observed["TERM_PROGRAM_VERSION"], None);
 }
 
 #[test]
 fn native_provider_suite_does_not_inherit_the_live_session() {
-    assert_fail_closed(&observe_session(Launch::Provider, &fake_session()));
+    let observed = observe_session(Launch::Provider, &fake_session());
+    assert_fail_closed(&observed);
+    assert_eq!(observed["TERM_PROGRAM"], None);
+    assert_eq!(observed["TERM_PROGRAM_VERSION"], None);
 }
 
 #[test]
@@ -679,9 +709,17 @@ fn native_suites_fail_closed_without_a_caller_session() {
 }
 
 #[test]
+fn native_provider_suites_fail_closed_without_a_caller_session() {
+    assert_fail_closed(&observe_session(Launch::Provider, &[]));
+}
+
+#[test]
 fn native_suites_keep_terminal_identity() {
-    // TERM_PROGRAM names a terminal but addresses nothing; suites that branch
-    // on it still see the caller's.
-    let observed = observe_session(Launch::Client, &[("TERM_PROGRAM", "tmux")]);
+    // A terminal identity other than Herdr still reaches existing suites.
+    let observed = observe_session(
+        Launch::Client,
+        &[("TERM_PROGRAM", "tmux"), ("TERM_PROGRAM_VERSION", "3.8")],
+    );
     assert_eq!(observed["TERM_PROGRAM"].as_deref(), Some("tmux"));
+    assert_eq!(observed["TERM_PROGRAM_VERSION"].as_deref(), Some("3.8"));
 }
