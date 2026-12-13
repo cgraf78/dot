@@ -189,7 +189,7 @@ _dot_hook_return_located() {
   shopt -q extdebug && had_extdebug=1
   ((had_extdebug)) || shopt -s extdebug
   read -r name line _ < <(declare -F "$_dot_hook_entry") || :
-  if ((!had_extdebug)); then
+  if ((! had_extdebug)); then
     shopt -u extdebug
     if [[ $flags == *E* ]]; then set -E; else set +E; fi
     if [[ $flags == *T* ]]; then set -T; else set +T; fi

@@ -263,10 +263,10 @@ assert_contains 'perf_preflight_artifact_destination "$root" "$artifact_config" 
   "$benchmark_driver" 'performance gate checks the exact hidden and final run paths'
 assert_contains "local -a percentages=('' 75 75 '' 75 75 75 '')" \
   "$benchmark_driver" 'evidence validator matches the enforced ratio policy'
-assert_contains "local -a budgets=(100000000 24075000 23850000 535000000 1602500000 \\" \
-  "$benchmark_driver" 'evidence validator matches the enforced budget policy'
-assert_contains '2010000000 12000000000 735000000)' \
-  "$benchmark_driver" 'evidence validator matches the enforced budget policy'
+benchmark_budgets=$(sed -n '/^  local -a budgets=(/,/)/p' \
+  "$DOT_TEST_ROOT/scripts/benchmark-port.sh" | sed 's/\\$//' | xargs)
+assert_contains 'budgets=(100000000 24075000 23850000 535000000 1602500000 2010000000 12000000000 735000000)' \
+  "$benchmark_budgets" 'evidence validator matches the enforced budget policy'
 benchmark_main=$(sed -n '/^perf_main()/,/^}/p' \
   "$DOT_TEST_ROOT/scripts/benchmark-port.sh")
 benchmark_finish=$(sed -n '/^perf_finish()/,/^}/p' \
@@ -4856,7 +4856,9 @@ perf_prepare_provider_run_root "$provider_sealed" "$provider_bin/shdeps" \
   fail 'staged entry point is not the pinned executable'
 [[ $(git -C "$provider_run" rev-parse HEAD) == "$provider_head" ]] ||
   fail 'run-root identity mismatch'
-grep -q "$provider_short" < <("$provider_run/target/release/shdeps" version) ||
+provider_version=$("$provider_run/target/release/shdeps" version) ||
+  fail 'could not read staged binary version'
+grep -Fq "$provider_short" <<<"$provider_version" ||
   fail 'staged binary does not match run-root HEAD'
 
 # The benchmark runs on Linux and uses sha256sum. The historical engine

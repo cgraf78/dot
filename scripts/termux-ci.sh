@@ -136,7 +136,7 @@ HOME=$signal_home XDG_STATE_HOME=$signal_state DOT_BASH=$PREFIX/bin/bash \
 runner_pid=$!
 deadline=$((SECONDS + 15))
 while [[ ! -s $signal_pid_file && $SECONDS -lt $deadline ]]; do
-  if ! jobs -pr | grep -Fxq "$runner_pid"; then
+  if ! jobs -pr | grep -Fx "$runner_pid" >/dev/null; then
     signal_status=0
     wait "$runner_pid" || signal_status=$?
     runner_pid=''

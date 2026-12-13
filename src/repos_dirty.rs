@@ -169,7 +169,7 @@ pub fn try_resolve_dirty(home: &str, base: Option<&[OsString]>, overlays: &[Stri
 }
 
 /// `_repo_configured_upstream`: the `remote/branch` upstream, or
-/// `None` when absent, bare, or unparseable. The remote is the part
+/// `None` when absent, bare, or unparsable. The remote is the part
 /// before the first `/` (`${upstream%%/*}`), which must differ from
 /// the whole.
 pub fn configured_upstream(prefix: &[OsString]) -> Option<String> {
