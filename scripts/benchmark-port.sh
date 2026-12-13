@@ -12,8 +12,8 @@ perf_usage() {
 perf_release_cargo_test_contract() {
   local candidate_root=$1 argument normalized=cargo
 
-  PERF_CARGO_TEST_ARGS=(test --release --locked --manifest-path \
-    "$candidate_root/Cargo.toml" --test perf_update release_performance_gate -- \
+  PERF_CARGO_TEST_ARGS=(test --release --locked --manifest-path
+    "$candidate_root/Cargo.toml" --test perf_update release_performance_gate --
     --exact --ignored --nocapture --test-threads=1)
   for argument in "${PERF_CARGO_TEST_ARGS[@]}"; do
     if [[ $argument == "$candidate_root/Cargo.toml" ]]; then
@@ -79,7 +79,7 @@ perf_canonical_artifact_destination() {
   artifact_dir=$(perf_realpath -m "$REPLY") || return 1
   [[ $artifact_dir == /*/* && $artifact_dir != / ]] || return 1
   case "$root_canonical"/ in
-    "$artifact_dir"/|"$artifact_dir"/*)
+    "$artifact_dir"/ | "$artifact_dir"/*)
       printf 'error: performance artifacts cannot replace the source tree or its ancestors\n' >&2
       return 1
       ;;
@@ -108,7 +108,7 @@ perf_lifecycle_lock_root() {
   [[ -d $lock_root && ! -L $lock_root && -O $lock_root ]] || return 1
   IFS=: read -r owner mode < <("$PERF_STAT" -Lc '%u:%a' -- "$lock_root") || return 1
   [[ $owner == "$EUID" && $mode =~ ^[0-7]{3,4}$ ]] || return 1
-  (( (8#$mode & 077) == 0 )) || return 1
+  (((8#$mode & 077) == 0)) || return 1
   REPLY=$(perf_realpath -e "$lock_root") || return 1
 }
 
@@ -140,8 +140,8 @@ perf_preflight_artifact_destination() {
   artifact_dir=$REPLY
   perf_lifecycle_lock_root_path || return 1
   lock_root=$REPLY
-  if [[ $artifact_dir == "$lock_root" || $artifact_dir == "$lock_root"/* \
-    || $lock_root == "$artifact_dir"/* ]]; then
+  if [[ $artifact_dir == "$lock_root" || $artifact_dir == "$lock_root"/* ||
+    $lock_root == "$artifact_dir"/* ]]; then
     printf 'error: performance artifacts cannot overlap the lifecycle lock root\n' >&2
     return 1
   fi
@@ -158,7 +158,7 @@ perf_preflight_artifact_destination() {
       ;;
   esac
   case $relative in
-    .git|.git/*)
+    .git | .git/*)
       printf 'error: performance artifacts cannot be stored in Git metadata\n' >&2
       return 1
       ;;
@@ -170,7 +170,7 @@ perf_preflight_artifact_destination() {
     [[ $3 =~ ^[0-9a-f]{40}$ ]] || return 1
     run_ids=("$3")
   else
-    run_ids=(1111111111111111111111111111111111111111 \
+    run_ids=(1111111111111111111111111111111111111111
       2222222222222222222222222222222222222222)
   fi
   directories=("$relative")
@@ -223,9 +223,9 @@ perf_acquire_artifact_lifecycle() {
   }
   lock_identity=$REPLY
   exec {lock_fd}<>"$lock" || return 1
-  if ! perf_lifecycle_lock_identity "/proc/$BASHPID/fd/$lock_fd" descriptor \
-    || [[ $REPLY != "$lock_identity" ]] \
-    || ! "$PERF_FLOCK" --exclusive --nonblock "$lock_fd"; then
+  if ! perf_lifecycle_lock_identity "/proc/$BASHPID/fd/$lock_fd" descriptor ||
+    [[ $REPLY != "$lock_identity" ]] ||
+    ! "$PERF_FLOCK" --exclusive --nonblock "$lock_fd"; then
     exec {lock_fd}>&-
     printf 'error: performance artifact lifecycle is already active or needs recovery\n' >&2
     return 1
@@ -251,15 +251,15 @@ perf_lifecycle_lock_identity() {
   identity=$("$PERF_STAT" -Lc '%d:%i:%h:%u:%a' -- "$lock") || return 1
   IFS=: read -r _ _ links owner mode <<<"$identity"
   [[ $links == 1 && $owner == "$EUID" && $mode =~ ^[0-7]{3,4}$ ]] || return 1
-  (( (8#$mode & 077) == 0 )) || return 1
+  (((8#$mode & 077) == 0)) || return 1
   REPLY=$identity
 }
 
 perf_lifecycle_lock_is_held() {
   local fd=${PERF_LIFECYCLE_FD:-}
 
-  [[ $fd =~ ^[0-9]+$ && -n ${PERF_LIFECYCLE_LOCK:-} \
-    && -e /proc/$BASHPID/fd/$fd ]] || return 1
+  [[ $fd =~ ^[0-9]+$ && -n ${PERF_LIFECYCLE_LOCK:-} &&
+    -e /proc/$BASHPID/fd/$fd ]] || return 1
   perf_lifecycle_lock_identity "$PERF_LIFECYCLE_LOCK" || return 1
   [[ $REPLY == "${PERF_LIFECYCLE_LOCK_IDENTITY:-}" ]] || return 1
   perf_lifecycle_lock_identity "/proc/$BASHPID/fd/$fd" descriptor || return 1
@@ -339,8 +339,8 @@ perf_realpath() {
 perf_invalidate_prior_completion() {
   local artifact_dir=$1 completion=$1/completion.tsv
 
-  if [[ ${PERF_LIFECYCLE_ARTIFACT:-} != "$artifact_dir" ]] \
-    || ! perf_lifecycle_lock_is_held; then
+  if [[ ${PERF_LIFECYCLE_ARTIFACT:-} != "$artifact_dir" ]] ||
+    ! perf_lifecycle_lock_is_held; then
     return 1
   fi
   if [[ -e $artifact_dir || -L $artifact_dir ]]; then
@@ -415,7 +415,7 @@ perf_require_command_supervisor_platform() {
   kernel=$("$PERF_UNAME" -s) || return 1
   architecture=$("$PERF_UNAME" -m) || return 1
   case $kernel:$architecture in
-    Linux:x86_64|Linux:aarch64) ;;
+    Linux:x86_64 | Linux:aarch64) ;;
     *)
       printf 'error: the release performance gate requires Linux process supervision on x86_64 or aarch64\n' >&2
       return 1
@@ -462,7 +462,7 @@ perf_public_version_token() {
     bash)
       [[ $version =~ ^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}\([0-9]{1,6}\)-release$ ]] || return 1
       ;;
-    cargo|rustc)
+    cargo | rustc)
       [[ $version =~ ^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(-(alpha|beta|dev|nightly)(\.[0-9]{1,6})?)?$ ]] || return 1
       ;;
   esac
@@ -488,7 +488,7 @@ perf_public_tool_version() {
 
 perf_public_runner_image() {
   case ${ImageOS-} in
-    ubuntu20|ubuntu22|ubuntu24) REPLY=$ImageOS ;;
+    ubuntu20 | ubuntu22 | ubuntu24) REPLY=$ImageOS ;;
     '') REPLY=local ;;
     *) REPLY=other ;;
   esac
@@ -496,7 +496,7 @@ perf_public_runner_image() {
 
 perf_validate_public_runner_image() {
   case $1 in
-    local|other|ubuntu20|ubuntu22|ubuntu24) ;;
+    local | other | ubuntu20 | ubuntu22 | ubuntu24) ;;
     *) return 1 ;;
   esac
 }
@@ -802,11 +802,11 @@ perf_cargo() {
   }
   "$PERF_MKDIR" -p -- "$PERF_CARGO_TARGET_DIR" || return 1
   perf_require_config_free_cwd "$cargo_cwd" || return 1
-  [[ -x ${PERF_COMMAND_SUPERVISOR:-} && -f ${PERF_COMMAND_SUPERVISOR:-} \
-    && ! -L ${PERF_COMMAND_SUPERVISOR:-} ]] || {
-    printf 'error: Cargo process supervisor is unavailable\n' >&2
-    return 1
-  }
+  [[ -x ${PERF_COMMAND_SUPERVISOR:-} && -f ${PERF_COMMAND_SUPERVISOR:-} &&
+    ! -L ${PERF_COMMAND_SUPERVISOR:-} ]] || {
+      printf 'error: Cargo process supervisor is unavailable\n' >&2
+      return 1
+    }
   old_hup=$(trap -p HUP) || :
   old_int=$(trap -p INT) || :
   old_quit=$(trap -p QUIT) || :
@@ -882,8 +882,8 @@ perf_build_command_supervisor() {
   local source=$1 output=$2
 
   perf_require_command_supervisor_platform || return 1
-  [[ -f $source && ! -L $source && $output == /* \
-    && ! -e $output && ! -L $output ]] || return 1
+  [[ -f $source && ! -L $source && $output == /* &&
+    ! -e $output && ! -L $output ]] || return 1
   (
     perf_close_lifecycle_lock_for_child
     "$PERF_ENV" -i HOME="$PERF_BUILD_HOME" LC_ALL=C PATH="$PERF_BUILD_PATH" \
@@ -914,9 +914,9 @@ perf_source_state() {
   }
   status_blob=$(perf_git -C "$root" status --porcelain=v1 -z --untracked-files=all |
     perf_git hash-object --stdin) || {
-    printf 'error: cannot inspect current benchmark worktree\n' >&2
-    return 1
-  }
+      printf 'error: cannot inspect current benchmark worktree\n' >&2
+      return 1
+    }
   [[ $status_blob =~ ^[0-9a-f]{40}$ ]] || {
     printf 'error: cannot fingerprint current benchmark worktree\n' >&2
     return 1
@@ -951,11 +951,11 @@ perf_seal_source_snapshot() {
   # scratch paths, never dash-leading, so the guard is unnecessary.
   "$PERF_CHMOD" -R a-w "$root" || return 1
   perf_source_state "$root" || return 1
-  [[ $REPLY_SHA == "$expected_commit" && $REPLY_TREE == "$tree" \
-    && $REPLY_STATUS_BLOB == "$status_blob" && $REPLY_DIRTY == false ]] || {
-    printf 'error: %s source snapshot changed while being sealed\n' "$label" >&2
-    return 1
-  }
+  [[ $REPLY_SHA == "$expected_commit" && $REPLY_TREE == "$tree" &&
+    $REPLY_STATUS_BLOB == "$status_blob" && $REPLY_DIRTY == false ]] || {
+      printf 'error: %s source snapshot changed while being sealed\n' "$label" >&2
+      return 1
+    }
   REPLY_TREE=$tree
   REPLY_STATUS_BLOB=$status_blob
 }
@@ -1051,19 +1051,19 @@ perf_require_dissociated_repository() {
   [[ $git_dir == /* && -d $git_dir && ! -L $git_dir && -O $git_dir ]] || return 1
   objects=$git_dir/objects
   alternates=$objects/info/alternates
-  [[ -d $objects && ! -L $objects && -O $objects \
-    && ! -e $alternates && ! -L $alternates ]]
+  [[ -d $objects && ! -L $objects && -O $objects &&
+    ! -e $alternates && ! -L $alternates ]]
 }
 
 perf_require_source_identity() {
   local root=$1 commit=$2 tree=$3 status_blob=$4 phase=$5
 
   perf_source_state "$root" || return 1
-  [[ $REPLY_SHA == "$commit" && $REPLY_TREE == "$tree" \
-    && $REPLY_STATUS_BLOB == "$status_blob" ]] || {
-    printf 'error: benchmark source identity changed during %s\n' "$phase" >&2
-    return 1
-  }
+  [[ $REPLY_SHA == "$commit" && $REPLY_TREE == "$tree" &&
+    $REPLY_STATUS_BLOB == "$status_blob" ]] || {
+      printf 'error: benchmark source identity changed during %s\n' "$phase" >&2
+      return 1
+    }
 }
 
 perf_require_all_source_identities() {
@@ -1096,8 +1096,8 @@ perf_lock_identity() {
         ;;
     esac
   done <"$root/support/shdeps.lock" || return 1
-  [[ $revision =~ ^[0-9a-f]{40}$ && $abi =~ ^[0-9]+$ \
-    && $install_sha256 =~ ^[0-9a-f]{64}$ ]] || return 1
+  [[ $revision =~ ^[0-9a-f]{40}$ && $abi =~ ^[0-9]+$ &&
+    $install_sha256 =~ ^[0-9a-f]{64}$ ]] || return 1
   REPLY_REVISION=$revision
   REPLY_ABI=$abi
   REPLY_INSTALL_SHA256=$install_sha256
@@ -1197,11 +1197,11 @@ perf_load_key_value_tsv() {
     }
     key=${REPLY_FIELDS[0]}
     value=${REPLY_FIELDS[1]}
-    [[ $key =~ ^[a-z][a-z0-9_]*$ \
-      && -z ${PERF_TSV_VALUES[$key]+present} ]] || {
-      perf_evidence_error 'duplicate or empty key/value identity'
-      return 1
-    }
+    [[ $key =~ ^[a-z][a-z0-9_]*$ &&
+      -z ${PERF_TSV_VALUES[$key]+present} ]] || {
+        perf_evidence_error 'duplicate or empty key/value identity'
+        return 1
+      }
     PERF_TSV_VALUES[$key]=$value
   done <"$file"
   [[ $rows -ge 1 ]] || {
@@ -1250,8 +1250,8 @@ perf_validate_artifact_set() {
     [[ -e $path || -L $path ]] || continue
     name=${path##*/}
     case $mode:$name in
-      provisional:driver.tsv|provisional:metadata.tsv|provisional:samples.tsv|provisional:summary.tsv|provisional:calibration.tsv) ;;
-      complete:driver.tsv|complete:metadata.tsv|complete:samples.tsv|complete:summary.tsv|complete:calibration.tsv|complete:completion.tsv) ;;
+      provisional:driver.tsv | provisional:metadata.tsv | provisional:samples.tsv | provisional:summary.tsv | provisional:calibration.tsv) ;;
+      complete:driver.tsv | complete:metadata.tsv | complete:samples.tsv | complete:summary.tsv | complete:calibration.tsv | complete:completion.tsv) ;;
       *)
         perf_evidence_error 'unexpected artifact entry'
         return 1
@@ -1308,7 +1308,7 @@ perf_compute_sample_stats() {
   }
   middle=$((expected / 2))
   if ((expected % 2 == 0)); then
-    PERF_SAMPLE_MEDIANS[$key]=$((sorted[middle - 1] + \
+    PERF_SAMPLE_MEDIANS[$key]=$((sorted[middle - 1] +
       (sorted[middle] - sorted[middle - 1]) / 2))
   else
     PERF_SAMPLE_MEDIANS[$key]=${sorted[middle]}
@@ -1322,7 +1322,7 @@ perf_validate_samples() {
   local run_id engine workload iteration order position elapsed exit_code validated
   local expected_order expected_position expected_exit key expected_engine
   local data_index workload_index expected_workload expected_iteration
-  local -a workloads=(help version base-clean disjoint-clean disjoint-dirty \
+  local -a workloads=(help version base-clean disjoint-clean disjoint-dirty
     profile-provider-hooks-collision pre-sync-failure)
   local -A seen=()
 
@@ -1370,18 +1370,18 @@ perf_validate_samples() {
       return 1
     }
     if [[ $workload == first-spawn ]]; then
-      [[ $rows -eq 2 && $engine == rust && $iteration == 0 && $order == rust-only \
-        && $position == 1 && $exit_code == 0 ]] || {
-        perf_evidence_error 'invalid first-spawn sample'
-        return 1
-      }
+      [[ $rows -eq 2 && $engine == rust && $iteration == 0 && $order == rust-only &&
+        $position == 1 && $exit_code == 0 ]] || {
+          perf_evidence_error 'invalid first-spawn sample'
+          return 1
+        }
       key=first-spawn:0:rust
       [[ -z ${seen[$key]+present} ]] || {
         perf_evidence_error 'duplicate sample'
         return 1
       }
       seen[$key]=true
-      PERF_SAMPLE_VALUES[first-spawn:rust]=" $elapsed"
+      PERF_SAMPLE_VALUES["first-spawn:rust"]=" $elapsed"
       continue
     fi
     data_index=$((rows - 3))
@@ -1398,7 +1398,7 @@ perf_validate_samples() {
       return 1
     }
     case $workload in
-      help|version|base-clean|disjoint-clean|disjoint-dirty|profile-provider-hooks-collision|pre-sync-failure) ;;
+      help | version | base-clean | disjoint-clean | disjoint-dirty | profile-provider-hooks-collision | pre-sync-failure) ;;
       *)
         perf_evidence_error 'unknown sample workload'
         return 1
@@ -1420,21 +1420,21 @@ perf_validate_samples() {
       if ((expected_position == 1)); then expected_engine=rust; else expected_engine=shell; fi
     fi
     if [[ $workload == pre-sync-failure ]]; then expected_exit=1; else expected_exit=0; fi
-    [[ $engine == "$expected_engine" && $order == "$expected_order" \
-      && $position == "$expected_position" \
-      && $exit_code == "$expected_exit" ]] || {
-      perf_evidence_error 'sample order or result mismatch'
-      return 1
-    }
+    [[ $engine == "$expected_engine" && $order == "$expected_order" &&
+      $position == "$expected_position" &&
+      $exit_code == "$expected_exit" ]] || {
+        perf_evidence_error 'sample order or result mismatch'
+        return 1
+      }
     key=$workload:$iteration:$engine
     [[ -z ${seen[$key]+present} ]] || {
       perf_evidence_error 'duplicate sample'
       return 1
     }
     seen[$key]=true
-    PERF_SAMPLE_VALUES[$workload:$engine]="${PERF_SAMPLE_VALUES[$workload:$engine]-} $elapsed"
+    PERF_SAMPLE_VALUES["$workload:$engine"]="${PERF_SAMPLE_VALUES["$workload:$engine"]-} $elapsed"
   done <"$file"
-  [[ $rows -eq 422 && -n ${seen[first-spawn:0:rust]+present} ]] || {
+  [[ $rows -eq 422 && -n ${seen["first-spawn:0:rust"]+present} ]] || {
     perf_evidence_error 'sample line count does not match the release contract'
     return 1
   }
@@ -1442,7 +1442,7 @@ perf_validate_samples() {
   for workload in "${workloads[@]}"; do
     for iteration in {1..30}; do
       for expected_engine in shell rust; do
-        [[ -n ${seen[$workload:$iteration:$expected_engine]+present} ]] || {
+        [[ -n ${seen["$workload:$iteration:$expected_engine"]+present} ]] || {
           perf_evidence_error 'sample coverage does not match the release contract'
           return 1
         }
@@ -1457,11 +1457,11 @@ perf_validate_summary() {
   local file=$1 expected_run_id=$2 line='' rows=0 index workload samples
   local shell_median shell_p95 rust_median rust_p95 max_percent budget result
   local expected_workload expected_samples expected_percent expected_budget key
-  local -a workloads=(first-spawn help version base-clean disjoint-clean \
+  local -a workloads=(first-spawn help version base-clean disjoint-clean
     disjoint-dirty profile-provider-hooks-collision pre-sync-failure)
   local -a sample_counts=(1 30 30 30 30 30 30 30)
   local -a percentages=('' 75 75 '' 75 75 75 '')
-  local -a budgets=(100000000 24075000 23850000 535000000 1602500000 \
+  local -a budgets=(100000000 24075000 23850000 535000000 1602500000
     2010000000 12000000000 735000000)
 
   PERF_SUMMARY_VALUES=()
@@ -1510,40 +1510,40 @@ perf_validate_summary() {
     max_percent=${REPLY_FIELDS[7]}
     budget=${REPLY_FIELDS[8]}
     result=${REPLY_FIELDS[9]}
-    [[ $workload == "$expected_workload" && $samples == "$expected_samples" \
-      && $max_percent == "$expected_percent" && $budget == "$expected_budget" \
-      && $result == pass ]] || {
-      perf_evidence_error 'summary policy or result mismatch'
-      return 1
-    }
-    if ! perf_validate_positive_ns "$rust_median" \
-      || ! perf_validate_positive_ns "$rust_p95"; then
+    [[ $workload == "$expected_workload" && $samples == "$expected_samples" &&
+      $max_percent == "$expected_percent" && $budget == "$expected_budget" &&
+      $result == pass ]] || {
+        perf_evidence_error 'summary policy or result mismatch'
+        return 1
+      }
+    if ! perf_validate_positive_ns "$rust_median" ||
+      ! perf_validate_positive_ns "$rust_p95"; then
       perf_evidence_error 'invalid native summary statistic'
       return 1
     fi
     key=$workload:rust
-    [[ $rust_median == "${PERF_SAMPLE_MEDIANS[$key]-}" \
-      && $rust_p95 == "${PERF_SAMPLE_P95S[$key]-}" ]] || {
-      perf_evidence_error 'native summary statistic does not match samples'
-      return 1
-    }
+    [[ $rust_median == "${PERF_SAMPLE_MEDIANS[$key]-}" &&
+      $rust_p95 == "${PERF_SAMPLE_P95S[$key]-}" ]] || {
+        perf_evidence_error 'native summary statistic does not match samples'
+        return 1
+      }
     if [[ $workload == first-spawn ]]; then
       [[ -z $shell_median && -z $shell_p95 ]] || {
         perf_evidence_error 'first-spawn unexpectedly has shell statistics'
         return 1
       }
     else
-      if ! perf_validate_positive_ns "$shell_median" \
-        || ! perf_validate_positive_ns "$shell_p95"; then
+      if ! perf_validate_positive_ns "$shell_median" ||
+        ! perf_validate_positive_ns "$shell_p95"; then
         perf_evidence_error 'invalid shell summary statistic'
         return 1
       fi
       key=$workload:shell
-      [[ $shell_median == "${PERF_SAMPLE_MEDIANS[$key]-}" \
-        && $shell_p95 == "${PERF_SAMPLE_P95S[$key]-}" ]] || {
-        perf_evidence_error 'shell summary statistic does not match samples'
-        return 1
-      }
+      [[ $shell_median == "${PERF_SAMPLE_MEDIANS[$key]-}" &&
+        $shell_p95 == "${PERF_SAMPLE_P95S[$key]-}" ]] || {
+          perf_evidence_error 'shell summary statistic does not match samples'
+          return 1
+        }
     fi
     ((10#$rust_p95 <= 10#$budget)) || {
       perf_evidence_error 'native p95 exceeds its summary budget'
@@ -1557,14 +1557,14 @@ perf_validate_summary() {
     fi
     for key in samples shell_median shell_p95 rust_median rust_p95 max_percent budget result; do
       case $key in
-        samples) PERF_SUMMARY_VALUES[$workload:$key]=$samples ;;
-        shell_median) PERF_SUMMARY_VALUES[$workload:$key]=$shell_median ;;
-        shell_p95) PERF_SUMMARY_VALUES[$workload:$key]=$shell_p95 ;;
-        rust_median) PERF_SUMMARY_VALUES[$workload:$key]=$rust_median ;;
-        rust_p95) PERF_SUMMARY_VALUES[$workload:$key]=$rust_p95 ;;
-        max_percent) PERF_SUMMARY_VALUES[$workload:$key]=$max_percent ;;
-        budget) PERF_SUMMARY_VALUES[$workload:$key]=$budget ;;
-        result) PERF_SUMMARY_VALUES[$workload:$key]=$result ;;
+        samples) PERF_SUMMARY_VALUES["$workload:$key"]=$samples ;;
+        shell_median) PERF_SUMMARY_VALUES["$workload:$key"]=$shell_median ;;
+        shell_p95) PERF_SUMMARY_VALUES["$workload:$key"]=$shell_p95 ;;
+        rust_median) PERF_SUMMARY_VALUES["$workload:$key"]=$rust_median ;;
+        rust_p95) PERF_SUMMARY_VALUES["$workload:$key"]=$rust_p95 ;;
+        max_percent) PERF_SUMMARY_VALUES["$workload:$key"]=$max_percent ;;
+        budget) PERF_SUMMARY_VALUES["$workload:$key"]=$budget ;;
+        result) PERF_SUMMARY_VALUES["$workload:$key"]=$result ;;
       esac
     done
   done <"$file"
@@ -1583,7 +1583,7 @@ perf_validate_calibration() {
   local samples_blob=$8 summary_blob=$9
   local line='' rows=0 index workload samples shell_median rust_median rust_p95 budget
   local observed_percent headroom expected_observed expected_headroom
-  local -a workloads=(first-spawn help version base-clean disjoint-clean \
+  local -a workloads=(first-spawn help version base-clean disjoint-clean
     disjoint-dirty profile-provider-hooks-collision pre-sync-failure)
 
   while :; do
@@ -1614,26 +1614,26 @@ perf_validate_calibration() {
       perf_evidence_error 'invalid calibration record'
       return 1
     }
-    [[ ${REPLY_FIELDS[0]} == "$expected_run_id" \
-      && ${REPLY_FIELDS[1]} == "$shell_commit" \
-      && ${REPLY_FIELDS[2]} == "$shell_tree" \
-      && ${REPLY_FIELDS[3]} == "$rust_commit" \
-      && ${REPLY_FIELDS[4]} == "$rust_tree" \
-      && ${REPLY_FIELDS[5]} == "$shdeps_commit" \
-      && ${REPLY_FIELDS[6]} == "$shdeps_tree" \
-      && ${REPLY_FIELDS[7]} == "$git_blob" \
-      && ${REPLY_FIELDS[8]} == "$bash_blob" \
-      && ${REPLY_FIELDS[9]} == "$cargo_blob" \
-      && ${REPLY_FIELDS[10]} == "$rustc_blob" \
-      && ${REPLY_FIELDS[11]} == "$shell_executable_blob" \
-      && ${REPLY_FIELDS[12]} == "$rust_executable_blob" \
-      && ${REPLY_FIELDS[13]} == "$shdeps_executable_blob" \
-      && ${REPLY_FIELDS[14]} == "$metadata_blob" \
-      && ${REPLY_FIELDS[15]} == "$samples_blob" \
-      && ${REPLY_FIELDS[16]} == "$summary_blob" ]] || {
-      perf_evidence_error 'calibration identity mismatch'
-      return 1
-    }
+    [[ ${REPLY_FIELDS[0]} == "$expected_run_id" &&
+      ${REPLY_FIELDS[1]} == "$shell_commit" &&
+      ${REPLY_FIELDS[2]} == "$shell_tree" &&
+      ${REPLY_FIELDS[3]} == "$rust_commit" &&
+      ${REPLY_FIELDS[4]} == "$rust_tree" &&
+      ${REPLY_FIELDS[5]} == "$shdeps_commit" &&
+      ${REPLY_FIELDS[6]} == "$shdeps_tree" &&
+      ${REPLY_FIELDS[7]} == "$git_blob" &&
+      ${REPLY_FIELDS[8]} == "$bash_blob" &&
+      ${REPLY_FIELDS[9]} == "$cargo_blob" &&
+      ${REPLY_FIELDS[10]} == "$rustc_blob" &&
+      ${REPLY_FIELDS[11]} == "$shell_executable_blob" &&
+      ${REPLY_FIELDS[12]} == "$rust_executable_blob" &&
+      ${REPLY_FIELDS[13]} == "$shdeps_executable_blob" &&
+      ${REPLY_FIELDS[14]} == "$metadata_blob" &&
+      ${REPLY_FIELDS[15]} == "$samples_blob" &&
+      ${REPLY_FIELDS[16]} == "$summary_blob" ]] || {
+        perf_evidence_error 'calibration identity mismatch'
+        return 1
+      }
     workload=${REPLY_FIELDS[17]}
     [[ $workload == "${workloads[$index]}" ]] || {
       perf_evidence_error 'calibration workload order mismatch'
@@ -1646,26 +1646,26 @@ perf_validate_calibration() {
     budget=${REPLY_FIELDS[22]}
     observed_percent=${REPLY_FIELDS[23]}
     headroom=${REPLY_FIELDS[24]}
-    [[ $samples == "${PERF_SUMMARY_VALUES[$workload:samples]-}" \
-      && $shell_median == "${PERF_SUMMARY_VALUES[$workload:shell_median]-}" \
-      && $rust_median == "${PERF_SUMMARY_VALUES[$workload:rust_median]-}" \
-      && $rust_p95 == "${PERF_SUMMARY_VALUES[$workload:rust_p95]-}" \
-      && $budget == "${PERF_SUMMARY_VALUES[$workload:budget]-}" ]] || {
-      perf_evidence_error 'calibration metrics do not match summary'
-      return 1
-    }
+    [[ $samples == "${PERF_SUMMARY_VALUES["$workload:samples"]-}" &&
+      $shell_median == "${PERF_SUMMARY_VALUES["$workload:shell_median"]-}" &&
+      $rust_median == "${PERF_SUMMARY_VALUES["$workload:rust_median"]-}" &&
+      $rust_p95 == "${PERF_SUMMARY_VALUES["$workload:rust_p95"]-}" &&
+      $budget == "${PERF_SUMMARY_VALUES["$workload:budget"]-}" ]] || {
+        perf_evidence_error 'calibration metrics do not match summary'
+        return 1
+      }
     if [[ -n $shell_median ]]; then
-      expected_observed=$(((10#$rust_median * 100 + 10#$shell_median - 1) / \
+      expected_observed=$(((10#$rust_median * 100 + 10#$shell_median - 1) /
         10#$shell_median))
     else
       expected_observed=
     fi
     expected_headroom=$(((10#$budget - 10#$rust_p95) * 100 / 10#$budget))
-    [[ $observed_percent == "$expected_observed" \
-      && $headroom == "$expected_headroom" ]] || {
-      perf_evidence_error 'calibration ratio or headroom mismatch'
-      return 1
-    }
+    [[ $observed_percent == "$expected_observed" &&
+      $headroom == "$expected_headroom" ]] || {
+        perf_evidence_error 'calibration ratio or headroom mismatch'
+        return 1
+      }
   done <"$file"
   [[ $rows -eq 9 ]] || {
     perf_evidence_error 'calibration row count does not match the release contract'
@@ -1688,19 +1688,19 @@ perf_set_evidence_expectations() {
   PERF_EXPECTED_RUST_EXECUTABLE=${12}
   PERF_EXPECTED_SHDEPS_EXECUTABLE=${13}
 
-  [[ $PERF_EXPECTED_RUN_ID =~ ^[0-9a-f]{40}$ \
-    && $PERF_EXPECTED_SHELL_COMMIT =~ ^[0-9a-f]{40}$ \
-    && $PERF_EXPECTED_SHELL_TREE =~ ^[0-9a-f]{40}$ \
-    && $PERF_EXPECTED_RUST_COMMIT =~ ^[0-9a-f]{40}$ \
-    && $PERF_EXPECTED_RUST_TREE =~ ^[0-9a-f]{40}$ \
-    && $PERF_EXPECTED_SHDEPS_COMMIT =~ ^[0-9a-f]{40}$ \
-    && $PERF_EXPECTED_SHDEPS_TREE =~ ^[0-9a-f]{40}$ \
-    && $PERF_EXPECTED_SHELL_SHDEPS_COMMIT =~ ^[0-9a-f]{40}$ \
-    && $PERF_EXPECTED_SHDEPS_ABI =~ ^[0-9]+$ \
-    && $PERF_EXPECTED_DIRTY == false ]] || {
-    perf_evidence_error 'invalid expected identity'
-    return 1
-  }
+  [[ $PERF_EXPECTED_RUN_ID =~ ^[0-9a-f]{40}$ &&
+    $PERF_EXPECTED_SHELL_COMMIT =~ ^[0-9a-f]{40}$ &&
+    $PERF_EXPECTED_SHELL_TREE =~ ^[0-9a-f]{40}$ &&
+    $PERF_EXPECTED_RUST_COMMIT =~ ^[0-9a-f]{40}$ &&
+    $PERF_EXPECTED_RUST_TREE =~ ^[0-9a-f]{40}$ &&
+    $PERF_EXPECTED_SHDEPS_COMMIT =~ ^[0-9a-f]{40}$ &&
+    $PERF_EXPECTED_SHDEPS_TREE =~ ^[0-9a-f]{40}$ &&
+    $PERF_EXPECTED_SHELL_SHDEPS_COMMIT =~ ^[0-9a-f]{40}$ &&
+    $PERF_EXPECTED_SHDEPS_ABI =~ ^[0-9]+$ &&
+    $PERF_EXPECTED_DIRTY == false ]] || {
+      perf_evidence_error 'invalid expected identity'
+      return 1
+    }
 }
 
 perf_validate_filesystem_description() {
@@ -1774,7 +1774,7 @@ perf_validate_metadata() {
   }
   case $cpu_count in
     1) cpu_class=single ;;
-    2|3|4) cpu_class=small ;;
+    2 | 3 | 4) cpu_class=small ;;
     *) if ((10#$cpu_count <= 16)); then cpu_class=medium; else cpu_class=large; fi ;;
   esac
   perf_require_loaded_value cpu_class "$cpu_class" || return 1
@@ -1848,10 +1848,14 @@ perf_validate_evidence_payload() {
       PERF_CARGO_VERSION=$REPLY
       perf_public_tool_version rustc "$PERF_RUSTC" --version || return 1
       PERF_RUSTC_VERSION=$REPLY
-      perf_file_blob "$PERF_GIT" || return 1; PERF_GIT_BLOB=$REPLY
-      perf_file_blob "$PERF_BASH" || return 1; PERF_BASH_BLOB=$REPLY
-      perf_file_blob "$PERF_CARGO" || return 1; PERF_CARGO_BLOB=$REPLY
-      perf_file_blob "$PERF_RUSTC" || return 1; PERF_RUSTC_BLOB=$REPLY
+      perf_file_blob "$PERF_GIT" || return 1
+      PERF_GIT_BLOB=$REPLY
+      perf_file_blob "$PERF_BASH" || return 1
+      PERF_BASH_BLOB=$REPLY
+      perf_file_blob "$PERF_CARGO" || return 1
+      PERF_CARGO_BLOB=$REPLY
+      perf_file_blob "$PERF_RUSTC" || return 1
+      PERF_RUSTC_BLOB=$REPLY
       perf_file_blob "$PERF_EXPECTED_SHELL_EXECUTABLE" || return 1
       PERF_SHELL_EXECUTABLE_BLOB=$REPLY
       perf_file_blob "$PERF_EXPECTED_RUST_EXECUTABLE" || return 1
@@ -1868,11 +1872,16 @@ perf_validate_evidence_payload() {
       ;;
     *) return 1 ;;
   esac
-  perf_file_blob "$artifact_dir/driver.tsv" || return 1; PERF_DRIVER_BLOB=$REPLY
-  perf_file_blob "$artifact_dir/metadata.tsv" || return 1; PERF_METADATA_BLOB=$REPLY
-  perf_file_blob "$artifact_dir/samples.tsv" || return 1; PERF_SAMPLES_BLOB=$REPLY
-  perf_file_blob "$artifact_dir/summary.tsv" || return 1; PERF_SUMMARY_BLOB=$REPLY
-  perf_file_blob "$artifact_dir/calibration.tsv" || return 1; PERF_CALIBRATION_BLOB=$REPLY
+  perf_file_blob "$artifact_dir/driver.tsv" || return 1
+  PERF_DRIVER_BLOB=$REPLY
+  perf_file_blob "$artifact_dir/metadata.tsv" || return 1
+  PERF_METADATA_BLOB=$REPLY
+  perf_file_blob "$artifact_dir/samples.tsv" || return 1
+  PERF_SAMPLES_BLOB=$REPLY
+  perf_file_blob "$artifact_dir/summary.tsv" || return 1
+  PERF_SUMMARY_BLOB=$REPLY
+  perf_file_blob "$artifact_dir/calibration.tsv" || return 1
+  PERF_CALIBRATION_BLOB=$REPLY
 
   perf_validate_driver "$artifact_dir/driver.tsv" || return 1
   perf_validate_metadata "$artifact_dir/metadata.tsv" || return 1
@@ -2005,8 +2014,7 @@ perf_load_publication_expectations() {
       return 1
     }
   done
-  [[ ${PERF_TSV_VALUES[current_shdeps_lock_revision]} == \
-    "${PERF_TSV_VALUES[shdeps_commit]}" ]] || return 1
+  [[ ${PERF_TSV_VALUES[current_shdeps_lock_revision]} == "${PERF_TSV_VALUES[shdeps_commit]}" ]] || return 1
   [[ ${PERF_TSV_VALUES[shdeps_abi]-} =~ ^[0-9]+$ ]] || return 1
   perf_require_loaded_value sample_lines 422 || return 1
   perf_require_loaded_value summary_data_rows 8 || return 1
@@ -2054,11 +2062,11 @@ perf_load_publication_expectations() {
 perf_validate_publication_path() {
   local publication=$1 parent name mode
 
-  [[ $publication == /* && $publication != *$'\n'* && $publication != *$'\r'* \
-    && -d $publication && ! -L $publication && -O $publication ]] || {
-    perf_evidence_error 'publication root is not a safe regular directory'
-    return 1
-  }
+  [[ $publication == /* && $publication != *$'\n'* && $publication != *$'\r'* &&
+    -d $publication && ! -L $publication && -O $publication ]] || {
+      perf_evidence_error 'publication root is not a safe regular directory'
+      return 1
+    }
   parent=${publication%/*}
   name=${publication##*/}
   [[ -d $parent && ! -L $parent ]] || return 1
@@ -2070,7 +2078,7 @@ perf_validate_publication_path() {
   PERF_PUBLICATION_PATH_RUN_ID=${BASH_REMATCH[1]}
   mode=$("$PERF_STAT" -Lc '%a' -- "$publication") || return 1
   [[ $mode =~ ^[0-7]{3,4}$ ]] || return 1
-  (( (8#$mode & 077) == 0 )) || {
+  (((8#$mode & 077) == 0)) || {
     perf_evidence_error 'publication directory is not private'
     return 1
   }
@@ -2218,8 +2226,8 @@ perf_publish_completed_run() {
   local publication
 
   PERF_EVIDENCE_VALIDATED=false
-  if [[ ${PERF_LIFECYCLE_ARTIFACT:-} != "$artifact_root" ]] \
-    || ! perf_lifecycle_lock_is_held; then
+  if [[ ${PERF_LIFECYCLE_ARTIFACT:-} != "$artifact_root" ]] ||
+    ! perf_lifecycle_lock_is_held; then
     perf_evidence_error 'publication requires the exclusive lifecycle lock'
     return 1
   fi
@@ -2287,11 +2295,11 @@ perf_main() {
   perf_require_command_supervisor_platform || exit 1
 
   PERF_SCRATCH_PARENT=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
-  [[ $PERF_SCRATCH_PARENT == /* && -d $PERF_SCRATCH_PARENT \
-    && -w $PERF_SCRATCH_PARENT && -x $PERF_SCRATCH_PARENT ]] || {
-    printf 'error: scratch parent must be an absolute writable directory\n' >&2
-    exit 1
-  }
+  [[ $PERF_SCRATCH_PARENT == /* && -d $PERF_SCRATCH_PARENT &&
+    -w $PERF_SCRATCH_PARENT && -x $PERF_SCRATCH_PARENT ]] || {
+      printf 'error: scratch parent must be an absolute writable directory\n' >&2
+      exit 1
+    }
   # The provider download fixture adds a scratch directory to the client PATH.
   # A colon would split that entry and let the benchmark invoke system curl.
   if [[ $PERF_SCRATCH_PARENT == *:* ]]; then
