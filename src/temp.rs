@@ -290,6 +290,12 @@ pub fn read_umask() -> Result<u32> {
         }
     }
 
+    // macOS has no such file, and a shell is slow for one number that an init
+    // reads for every file.
+    if let Some(mask) = crate::startup::applied_umask() {
+        return Ok(mask);
+    }
+
     let shell = if Path::new("/bin/sh").is_file() {
         "/bin/sh"
     } else {

@@ -113,6 +113,31 @@ fn read_umask_observes_the_inherited_process_mask() {
     assert!(command.status().unwrap().success());
 }
 
+#[test]
+fn read_umask_observes_the_startup_ceiling() {
+    const CHILD: &str = "DOT_TEST_UMASK_CEILING_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        dot::startup::apply_umask_ceiling();
+        assert_eq!(temp::read_umask().unwrap(), 0o027);
+        return;
+    }
+
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .arg("--exact")
+        .arg("read_umask_observes_the_startup_ceiling")
+        .env(CHILD, "1");
+    // SAFETY: `umask` is async-signal-safe and this closure performs no other
+    // work between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o005);
+            Ok(())
+        });
+    }
+    assert!(command.status().unwrap().success());
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn reading_umask_never_changes_concurrent_creation_modes() {

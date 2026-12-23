@@ -572,6 +572,35 @@ fn native_suite_observes_pre_override_system_tmpdir() {
     assert!(tmpdir.starts_with(system));
 }
 
+/// The Git behind the launcher is the system's own. On macOS that is not the
+/// `/usr/bin/git` shim, which looks up the developer tools on every call.
+#[test]
+fn native_suites_start_the_system_git_directly() {
+    let f = Fixture::new();
+    f.suite(
+        "core",
+        "{ type -P git; /usr/bin/env -u GIT_EXEC_PATH \"$DOT_TEST_SYSTEM_GIT\" --exec-path; \
+         git version; \"$DOT_TEST_SYSTEM_GIT\" version; git submodule -h; } \
+         >\"$HOME/observed\" 2>&1; printf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\"",
+    );
+    success(&f.run(&[]));
+    let observed = std::fs::read_to_string(f.home.join("observed")).unwrap();
+    let mut lines = observed.lines();
+    let (git, exec_path) = (lines.next().unwrap(), lines.next().unwrap());
+    if cfg!(target_os = "macos") {
+        assert_eq!(git, format!("{exec_path}/git"), "{observed}");
+    } else {
+        assert!(git.ends_with("/system-git/git"), "{observed}");
+    }
+    assert_eq!(
+        lines.next(),
+        lines.next(),
+        "another Git version: {observed}"
+    );
+    // `git submodule` is a program of its own, which Git has to find.
+    assert!(observed.contains("usage: git submodule"), "{observed}");
+}
+
 /// Caller variables that address the live session and must not reach a suite.
 const SCRUBBED: [&str; 16] = [
     "TMUX",

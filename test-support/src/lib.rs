@@ -12,7 +12,7 @@ mod git;
 
 pub use git::{
     GIT_USER_EMAIL, GIT_USER_NAME, git, isolate_git, launcher_paths,
-    passwd_home_resolved_before_main, real_tool, real_tool_in, select_real_tool,
+    passwd_home_resolved_before_main, real_tool, real_tool_in, select_real_tool, system_path,
 };
 
 use std::os::unix::fs::PermissionsExt as _;

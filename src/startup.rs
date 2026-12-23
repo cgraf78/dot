@@ -35,6 +35,18 @@ pub fn ensure_umask_ceiling(mask: u32) -> u32 {
     mask | UMASK_CEILING_BITS
 }
 
+/// The mask that [`apply_umask_ceiling`] left in force, or `UNKNOWN_UMASK`.
+static APPLIED_UMASK: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(UNKNOWN_UMASK);
+const UNKNOWN_UMASK: u32 = u32::MAX;
+
+/// This process's umask, when the binary's startup recorded it. Nothing
+/// changes the mask after that. `None` in a test or another embedder.
+pub(crate) fn applied_umask() -> Option<u32> {
+    let mask = APPLIED_UMASK.load(std::sync::atomic::Ordering::Relaxed);
+    (mask != UNKNOWN_UMASK).then_some(mask)
+}
+
 /// Apply the shell-compatible write-permission ceiling to this process.
 ///
 /// The binary calls this before starting worker threads or creating files, so
@@ -42,10 +54,12 @@ pub fn ensure_umask_ceiling(mask: u32) -> u32 {
 pub fn apply_umask_ceiling() {
     // SAFETY: `umask(2)` has no memory-safety preconditions. This function is
     // called once at process entry before any threads are started.
-    unsafe {
-        let inherited = libc::umask(0) as u32;
-        libc::umask(ensure_umask_ceiling(inherited) as libc::mode_t);
-    }
+    let mask = unsafe {
+        let mask = ensure_umask_ceiling(libc::umask(0) as u32);
+        libc::umask(mask as libc::mode_t);
+        mask
+    };
+    APPLIED_UMASK.store(mask, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Resolve the Dot checkout or release that owns `exe`.
