@@ -788,6 +788,13 @@ fn log_detail_names_each_failing_item_once_without_its_output() {
         many.log_detail(),
         "configs:hook0, configs:hook1, configs:hook2, configs:hook3, configs:hook4 +2 more"
     );
+
+    // A stage that fails after a long list still shows.
+    many.push(update_status::STAGE_REPOS, "base", "");
+    assert_eq!(
+        many.log_detail(),
+        "configs:hook0, repos:base, configs:hook1, configs:hook2, configs:hook3 +3 more"
+    );
 }
 
 #[test]

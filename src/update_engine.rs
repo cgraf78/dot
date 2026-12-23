@@ -474,7 +474,7 @@ pub fn handed_warnings(value: Option<&OsStr>) -> BTreeSet<String> {
 }
 
 impl EngineInputs<'_> {
-    /// Note one failing item for `update.last-failure` (see
+    /// Note one failing item for `update.last-failure` and the log (see
     /// [`crate::update_status::Failures::push`]). Collected for every run;
     /// written only when the run ends non-ok.
     fn fail(&self, stage: &'static str, name: &str, detail: &str) {

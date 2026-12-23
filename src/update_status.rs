@@ -124,8 +124,8 @@ pub const STAGE_TOOLS: &str = "tools";
 /// See [`STAGE_CONFIG`].
 pub const STAGE_PRUNE: &str = "prune";
 
-/// Stage names that only `update.last-failure` items carry (the degraded
-/// stages above appear there too). Lowercase words like every persisted
+/// Stage names that only failure items carry, in `update.last-failure` and
+/// `fail` log lines (the degraded stages above appear there too). Lowercase words like every persisted
 /// stage, so an older reader of a newer record never drops one: the Repos
 /// stage (a repository that failed to pull, or an overlay that could not be
 /// resolved), the Overlays stage (linking or profile deactivation), the
@@ -233,7 +233,8 @@ impl LastRun {
     }
 }
 
-/// The failing items one update run collects for `update.last-failure`, in
+/// The failing items one update run collects for `update.last-failure` and
+/// the `fail` log line, in
 /// the order the run met them. Every field is cleaned on [`Failures::push`],
 /// so whatever a provider, hook, or filename carries never reaches the
 /// record or doctor's terminal as control text or as URL credentials.
@@ -288,13 +289,26 @@ impl Failures {
 
     /// The `update.log` detail of a failed run: each failing item once as
     /// `<stage>:<name>`, joined with `, `, plus `+N more` past
-    /// [`MAX_LOG_CAUSES`]. The log outlives `update.last-failure`, which the
+    /// [`MAX_LOG_CAUSES`], with one item per stage first.
+    ///
+    /// The log outlives `update.last-failure`, which the
     /// next clean run removes, so a failure that fixed itself can still be
     /// traced to what failed. Item details stay out: they can hold a line of
     /// hook or provider output, which must not outlive the problem.
     pub fn log_detail(&self) -> String {
+        // One item per stage goes first, so many failures in one stage cannot
+        // push another stage's, perhaps the one that failed the run, off the
+        // line.
+        let mut stages: Vec<&str> = Vec::new();
+        let (first, rest): (Vec<_>, Vec<_>) = self.items.iter().partition(|item| {
+            let new = !stages.contains(&item.stage.as_str());
+            if new {
+                stages.push(&item.stage);
+            }
+            new
+        });
         let mut causes: Vec<String> = Vec::new();
-        for item in &self.items {
+        for item in first.into_iter().chain(rest) {
             let cause = if item.name.is_empty() {
                 item.stage.clone()
             } else {

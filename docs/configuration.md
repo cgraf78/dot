@@ -237,7 +237,7 @@ Every `dot update --cron` run records its outcome under
   The outcome is `ok`, `degraded`, `fail`, or `skip` (unresolved local edits;
   the detail lists them). A `degraded` line names the failing stages, for
   example `1790000000 degraded update tools,prune`. A `fail` line names up to
-  five failing items as `<stage>:<name>`, for example
+  five failing items as `<stage>:<name>`, one per stage first, for example
   `1790000000 fail update repos:overlays`, so a failure stays traceable after a
   later clean run removes `update.last-failure`. A run in which `Tools`
   updates Dot itself writes two lines, one per revision.
