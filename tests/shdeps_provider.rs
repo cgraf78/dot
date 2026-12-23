@@ -195,7 +195,7 @@ if [[ ${1:-} == --bootstrap ]]; then
   if [[ -n ${DOT_TEST_PROVIDER_BOOTSTRAP_RECORD:-} ]]; then
     printf '%s %s\n' "${SHDEPS_FORCE:-0}" "${SHDEPS_BOOTSTRAP_FORCE:-0}" >>"$DOT_TEST_PROVIDER_BOOTSTRAP_RECORD"
   fi
-  [[ ${DOT_TEST_PROVIDER_BOOTSTRAP_FAIL:-0} != 1 ]] || return 7
+  [[ ${DOT_TEST_PROVIDER_BOOTSTRAP_FAIL:-0} != 1 ]] || return "${DOT_TEST_PROVIDER_BOOTSTRAP_FAIL_CODE:-7}"
   if [[ ${DOT_TEST_PROVIDER_BOOTSTRAP_FAIL_UNFORCED:-0} == 1 && ${SHDEPS_BOOTSTRAP_FORCE:-0} != 1 ]]; then return 7; fi
   if [[ ${SHDEPS_BOOTSTRAP_FORCE:-0} == 1 && -n ${DOT_TEST_PROVIDER_REFRESHED:-} ]]; then
     : >"$DOT_TEST_PROVIDER_REFRESHED"
@@ -3741,6 +3741,25 @@ fn bootstrap_failure_retries_once_with_refresh() {
         std::fs::read(&bootstraps).expect("bootstrap record"),
         b"0 0\n0 1\n",
         "ambient bootstrap force must be scrubbed, retry must refresh once"
+    );
+}
+
+#[test]
+fn bootstrap_terminal_status_is_not_retried() {
+    let rust = Fixture::new("shdeps-provider-bootstrap-terminal");
+    let bootstraps = rust.home.join("provider-bootstraps");
+    let output = rust
+        .command()
+        .env("DOT_TEST_PROVIDER_BOOTSTRAP_FAIL", "1")
+        .env("DOT_TEST_PROVIDER_BOOTSTRAP_FAIL_CODE", "125")
+        .env("DOT_TEST_PROVIDER_BOOTSTRAP_RECORD", &bootstraps)
+        .output()
+        .expect("terminal bootstrap update");
+    assert!(!output.status.success());
+    assert_eq!(
+        std::fs::read(&bootstraps).expect("bootstrap record"),
+        b"0 0\n",
+        "retained-recovery status must not retry forced"
     );
 }
 

@@ -723,11 +723,11 @@ fn prepare_inner(
             interrupted: None,
             abort: matches!(
                 failure,
-                EnsureFailure::Output | EnsureFailure::DownloadTimeout(_)
+                EnsureFailure::Output | EnsureFailure::DownloadTimeout(_) | EnsureFailure::Terminal
             ),
             summary: b"shdeps unavailable; dependency install skipped".to_vec(),
             stderr: match failure {
-                EnsureFailure::Unavailable => Vec::new(),
+                EnsureFailure::Unavailable | EnsureFailure::Terminal => Vec::new(),
                 EnsureFailure::Bash(error) => inputs.runtime.bash_error_line_once(&error),
                 EnsureFailure::AbiTimeout(seconds) => crate::progress_ui::warn_line(
                     inputs.palette,
@@ -798,6 +798,11 @@ pub(crate) fn update(
 
 enum EnsureFailure {
     Unavailable,
+    /// Bootstrap ended in a state that must not be retried: the
+    /// installer retained manual-recovery state (125), its
+    /// transaction was cancelled (129/130/143), or teardown could
+    /// not prove descendants stopped.
+    Terminal,
     Bash(crate::bash::Error),
     AbiTimeout(u64),
     CapabilityTimeout(u64),
@@ -887,6 +892,11 @@ fn ensure(
     // installer's shape checks cannot see.
     let mut bootstrap_env = env.clone();
     bootstrap_env.remove(OsStr::new("SHDEPS_FORCE"));
+    if !matches!(selected.source, Source::Explicit) {
+        // A hash-mismatched SHDEPS_LIB must not hijack bootstrap:
+        // the installer checks it before the selected tree.
+        bootstrap_env.remove(OsStr::new("SHDEPS_LIB"));
+    }
     if inputs.policy != "latest" {
         bootstrap_env.remove(OsStr::new("SHDEPS_BOOTSTRAP_FORCE"));
     }
@@ -1369,11 +1379,14 @@ fn bootstrap(
             return Err(EnsureFailure::Interrupted(signal));
         }
         crate::cleanup::SessionEnd::TimedOut | crate::cleanup::SessionEnd::CleanupIncomplete => {
-            return Err(EnsureFailure::Unavailable);
+            return Err(EnsureFailure::Terminal);
         }
     };
     if !status.success() {
-        return Err(EnsureFailure::Unavailable);
+        return Err(match status.code() {
+            Some(125 | 129 | 130 | 143) => EnsureFailure::Terminal,
+            _ => EnsureFailure::Unavailable,
+        });
     }
     let prefix = b"dot-shdeps-bootstrap-v1\0";
     let path = bytes

@@ -506,7 +506,12 @@ impl Worker {
             command.env("DOT_QUIET", "1").env("SHDEPS_QUIET", "1");
         }
         if self.force {
-            command.env("DOT_FORCE", "1").env("SHDEPS_FORCE", "1");
+            // DOT_FORCE only: synthesizing SHDEPS_FORCE here made any
+            // hook that bootstraps Shdeps reinstall the healthy
+            // provider tree on every forced run, defeating the
+            // bootstrap withholding in the provider coordinator. The
+            // provider run itself still receives the force.
+            command.env("DOT_FORCE", "1");
         }
         if self.verbose {
             command.env("DOT_VERBOSE", "1").env("SHDEPS_LOG_LEVEL", "2");
