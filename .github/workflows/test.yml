@@ -29,12 +29,19 @@ jobs:
       #
       # Run the Cargo suites and the native-backed shell acceptance suites as
       # parallel jobs on every platform. Serially they bounded the macOS leg
-      # at roughly their sum; the two halves are close to balanced. Each shard
-      # starts from a fresh runner, so the acceptance shard builds the debug
-      # `dot` binary that `bin/dot` and the suites execute.
+      # at roughly their sum. Each shard starts from a fresh runner, so the
+      # acceptance shard builds the debug `dot` binary that `bin/dot` and the
+      # suites execute.
+      #
+      # Cargo runs its test binaries one after another, so the integration
+      # tests are split again by the first letter of their file name. The two
+      # globs are complements: a new test file always lands in exactly one
+      # shard. The letters balance the macOS leg, where `shdeps_provider`,
+      # `config` and `doctor_checks` take about as long as everything else.
       test-shards: |
         [
-          {"name": "cargo", "command": "cargo test --locked"},
+          {"name": "cargo", "command": "cargo test --locked --lib --bins --test '[!cds]*'\ncargo test --locked --doc"},
+          {"name": "cargo-cds", "command": "cargo test --locked --test '[cds]*'"},
           {"name": "acceptance", "command": "cargo build --locked\nbash tests/run\nbash tests/release-scripts-test"}
         ]
       # Formatting is platform-independent, so check it once on the

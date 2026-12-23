@@ -38,7 +38,8 @@ packaging, and test-harness boundaries.
 
 What CI runs (`test.yml` plus the shared `rust-ci` and `shell-ci`):
 
-- Two parallel shards: `cargo test --locked`, and
+- `cargo test --locked`, split into two parallel shards by the first letter of
+  the integration test file, and a third shard:
   `cargo build --locked && bash tests/run && bash tests/release-scripts-test`
 - `bash tests/library-test` (shell matrix, no Rust toolchain)
 - `cargo fmt --check`, plus `rustfmt --edition 2024 --check` on the two
