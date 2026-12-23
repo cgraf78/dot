@@ -637,10 +637,12 @@ pub struct MoveTool {
 /// Process cache for [`MoveTool`]: the shell memoizes `DOT_MOVE_BIN` /
 /// `DOT_MOVE_MODE` and revalidates when the PATH lookup changes, so
 /// the port keys on the resolved binary too. Engine callers hold one
-/// per run; tests use a fresh cache per case for determinism.
+/// per run; tests use a fresh cache per case for determinism. Clones
+/// share the probed tool, so callbacks that nest can each own a handle
+/// to the run's cache instead of competing for one mutable borrow.
 #[derive(Debug, Clone, Default)]
 pub struct MoveCache {
-    tool: Option<MoveTool>,
+    tool: std::sync::Arc<std::sync::Mutex<Option<MoveTool>>>,
 }
 
 impl MoveCache {
@@ -651,14 +653,21 @@ impl MoveCache {
         let resolved = resolve_mv().ok_or(Error::Usage {
             message: "no mv on PATH",
         })?;
-        if let Some(tool) = &self.tool {
+        // Never held across the probe or the move: a clone further up the
+        // stack may be mid-call. Racing clones at worst probe twice.
+        let cached = self.slot().clone();
+        if let Some(tool) = cached {
             if tool.bin == resolved && is_executable(&tool.bin) {
-                return Ok(tool.clone());
+                return Ok(tool);
             }
         }
         let tool = detect_move_tool(&resolved)?;
-        self.tool = Some(tool.clone());
+        *self.slot() = Some(tool.clone());
         Ok(tool)
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<MoveTool>> {
+        self.tool.lock().unwrap_or_else(|error| error.into_inner())
     }
 }
 
@@ -992,6 +1001,34 @@ mod tests {
             0,
             "deterministic mkdir leaf must not pay a host-wide /proc walk"
         );
+    }
+
+    #[test]
+    fn move_cache_clones_share_one_probe() {
+        let mut cache = MoveCache::default();
+        let clone = cache.clone();
+        assert!(clone.slot().is_none(), "nothing probes before a move");
+        let tool = cache.tool().expect("host mv");
+        let shared = clone.slot().clone().expect("clone sees the probe");
+        assert_eq!(shared.bin, tool.bin);
+        assert_eq!(shared.no_target_dir, tool.no_target_dir);
+        assert!(
+            MoveCache::default().slot().is_none(),
+            "an unrelated cache still probes for itself"
+        );
+    }
+
+    #[test]
+    fn move_cache_replaces_a_shared_probe_of_another_binary() {
+        let mut cache = MoveCache::default();
+        let clone = cache.clone();
+        *clone.slot() = Some(MoveTool {
+            bin: PathBuf::from("/definitely/missing/mv"),
+            no_target_dir: true,
+        });
+        let tool = cache.tool().expect("host mv");
+        assert_ne!(tool.bin, Path::new("/definitely/missing/mv"));
+        assert_eq!(clone.slot().clone().expect("refreshed").bin, tool.bin);
     }
 
     #[test]
