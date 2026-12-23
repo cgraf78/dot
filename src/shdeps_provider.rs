@@ -869,7 +869,11 @@ fn ensure(
         set(&mut env, "SHDEPS_QUIET", "1");
     }
     if inputs.policy == "latest" {
-        set(&mut env, "SHDEPS_BOOTSTRAP_FORCE", "1");
+        // Latest freshness is a provider self-check on every update,
+        // not a bootstrap reinstall: a zero self-update TTL makes the
+        // provider compare against the newest release each run and
+        // install only when newer, leaving a current tree untouched.
+        set(&mut env, "SHDEPS_SELF_UPDATE_TTL", "0");
     }
     if !matches!(
         selected.source,
@@ -885,8 +889,8 @@ fn ensure(
     // Withhold both force spellings from bootstrap (ambient exports
     // included): the installer's damaged-tree and ABI-mismatch repair
     // is force-independent, stale-tree convergence happens in the
-    // provider run below (which still receives SHDEPS_FORCE), and the
-    // latest policy keeps its explicit bootstrap refresh. A bootstrap
+    // provider run below (which still receives SHDEPS_FORCE; the
+    // latest policy instead zeroes its self-update TTL above). A bootstrap
     // failure retries once with the refresh control, preserving the
     // self-heal a forced reinstall used to provide for damage the
     // installer's shape checks cannot see.
@@ -897,9 +901,7 @@ fn ensure(
         // the installer checks it before the selected tree.
         bootstrap_env.remove(OsStr::new("SHDEPS_LIB"));
     }
-    if inputs.policy != "latest" {
-        bootstrap_env.remove(OsStr::new("SHDEPS_BOOTSTRAP_FORCE"));
-    }
+    bootstrap_env.remove(OsStr::new("SHDEPS_BOOTSTRAP_FORCE"));
     let _temporary = TemporaryInstaller(selected.temporary.then(|| selected.path.clone()));
     let mut binary = bootstrap(
         inputs.runtime,
@@ -908,7 +910,7 @@ fn ensure(
         &bootstrap_env,
         preparation_stderr,
     );
-    if matches!(binary, Err(EnsureFailure::Unavailable)) && inputs.policy != "latest" {
+    if matches!(binary, Err(EnsureFailure::Unavailable)) {
         set(&mut bootstrap_env, "SHDEPS_BOOTSTRAP_FORCE", "1");
         binary = bootstrap(
             inputs.runtime,
@@ -929,7 +931,6 @@ fn ensure(
         crate::shdeps::lock_value(inputs.source_root, "abi").ok_or(EnsureFailure::Unavailable)?;
     let abi = require_abi(inputs.runtime, &snapshot.binary, &expected, &env);
     if matches!(abi, Err(EnsureFailure::Unavailable))
-        && inputs.policy != "latest"
         && !matches!(selected.source, Source::LatestDevelopment)
     {
         // Same stale-binary shape as the capability retry below, one
