@@ -179,12 +179,14 @@ fn hash_stdin_bytes(payload: &[u8]) -> Option<String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // Pinned Git builtin with no descendants: Detach skips the
+    // host-wide completion scan; cancellation still takes the strict path.
     let output = crate::cleanup::run_session_output_with_input(
         command,
         payload,
         None,
         crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
-        crate::cleanup::LingerPolicy::Strict,
+        crate::cleanup::LingerPolicy::Detach,
     )
     .ok()?;
     crate::cancellation::check().ok()?;
@@ -208,11 +210,13 @@ fn hash_live_file(path: &Path) -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // Pinned Git builtin with no descendants: Detach skips the
+    // host-wide completion scan; cancellation still takes the strict path.
     let output = crate::cleanup::run_session_output(
         command,
         None,
         crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
-        crate::cleanup::LingerPolicy::Strict,
+        crate::cleanup::LingerPolicy::Detach,
     )
     .ok()?;
     crate::cancellation::check().ok()?;
@@ -780,4 +784,31 @@ pub fn build_prior_and_conflicts(
         },
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dot_test_support::TempDir;
+
+    #[test]
+    fn content_hashes_run_without_host_process_snapshot() {
+        crate::cleanup::reset_global_process_snapshot_calls();
+        let dir = TempDir::new("candidate-hash-no-scan").expect("scratch");
+        let file = dir.path().join("empty");
+        std::fs::write(&file, b"").expect("file");
+        assert_eq!(
+            hash_stdin_bytes(b"").as_deref(),
+            Some("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+        );
+        assert_eq!(
+            hash_live_file(&file).as_deref(),
+            Some("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+        );
+        assert_eq!(
+            crate::cleanup::global_process_snapshot_calls(),
+            0,
+            "a content hash must not pay a host-wide process walk"
+        );
+    }
 }

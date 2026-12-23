@@ -386,12 +386,14 @@ fn git_hash_stdin(input: &[u8], home: &Path, work_dir: &Path) -> Result<String> 
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // Pinned Git builtin with no descendants: Detach skips the
+    // host-wide completion scan; cancellation still takes the strict path.
     let output = crate::cleanup::run_session_output_with_input(
         command,
         input,
         None,
         crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
-        crate::cleanup::LingerPolicy::Strict,
+        crate::cleanup::LingerPolicy::Detach,
     )
     .map_err(|_| Error::Usage {
         message: "cannot hash publish path",
@@ -829,5 +831,20 @@ mod tests {
         assert!(!under_root("x", ""));
         assert!(under_root("a*b", "a*b"));
         assert!(!under_root("axb", "a*b"));
+    }
+
+    #[test]
+    fn content_hash_runs_without_host_process_snapshot() {
+        crate::cleanup::reset_global_process_snapshot_calls();
+        let dir = dot_test_support::TempDir::new("publish-hash-no-scan").expect("scratch");
+        assert_eq!(
+            super::git_hash_stdin(b"", dir.path(), dir.path()).expect("hash"),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+        assert_eq!(
+            crate::cleanup::global_process_snapshot_calls(),
+            0,
+            "a content hash must not pay a host-wide process walk"
+        );
     }
 }
