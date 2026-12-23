@@ -474,7 +474,7 @@ pub fn handed_warnings(value: Option<&OsStr>) -> BTreeSet<String> {
 }
 
 impl EngineInputs<'_> {
-    /// Note one failing item for `update.last-failure` (see
+    /// Note one failing item for `update.last-failure` and the log (see
     /// [`crate::update_status::Failures::push`]). Collected for every run;
     /// written only when the run ends non-ok.
     fn fail(&self, stage: &'static str, name: &str, detail: &str) {
@@ -3938,10 +3938,10 @@ fn run_gathered(
         OUTCOME_FAIL
     };
     if inputs.flags.cron {
-        let detail = if outcome == OUTCOME_DEGRADED {
-            degraded.detail()
-        } else {
-            String::new()
+        let detail = match outcome {
+            OUTCOME_DEGRADED => degraded.detail(),
+            OUTCOME_FAIL => inputs.failures.borrow().log_detail(),
+            _ => String::new(),
         };
         crate::update_status::append_outcome(state_home, now_secs, outcome, "update", &detail);
         if outcome == OUTCOME_OK {

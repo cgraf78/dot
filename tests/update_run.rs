@@ -1232,7 +1232,7 @@ fn cron_base_pull_failure_records_fail_and_keeps_success_stamps() {
     let last = log.lines().last().expect("one cron outcome");
     assert_eq!(
         last.split(' ').skip(1).collect::<Vec<_>>(),
-        ["fail", "update"],
+        ["fail", "update", "repos:dotfiles"],
         "{log}"
     );
     assert_eq!(last_run_fields(&state), ["fail", "cron"]);

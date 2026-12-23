@@ -182,7 +182,7 @@ mod tests {
         let log = std::fs::read_to_string(crate::update_status::update_log_path(state.path()))
             .expect("cron outcome");
         let fields: Vec<&str> = log.trim_end().split(' ').skip(1).collect();
-        assert_eq!(fields, ["fail", "update"]);
+        assert_eq!(fields, ["fail", "update", "update:dot"]);
         // Like every other failure writer, it leaves the last-run stamp and
         // the cause doctor reads beside it.
         let last = crate::update_status::read_last_run(state.path()).expect("last run");
