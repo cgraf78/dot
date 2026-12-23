@@ -1090,6 +1090,8 @@ fn publish_at(world: &PublishWorld, commit: &str, mode: &str, oid: &str, path: &
     };
     let claim_remove =
         |stage: &Path, p: &str| entry::stage_claim_remove(stage, "entry", p, PUBLISH_NONCE);
+    let discard_unclaimed =
+        |stage: &Path, p: &str| entry::discard_unclaimed_stage(stage, "entry", p, PUBLISH_NONCE);
     let write_line = |file: &Path, line: &str, replace: bool| {
         entry::write_private_line(file, line, replace, &mut MoveCache::default())
     };
@@ -1111,6 +1113,7 @@ fn publish_at(world: &PublishWorld, commit: &str, mode: &str, oid: &str, path: &
         claim_matches: &matches,
         claim_write: &claim_write,
         claim_remove: &claim_remove,
+        discard_unclaimed: &discard_unclaimed,
         write_line: &write_line,
         candidate_matches: &candidate,
         journaled: None,
@@ -1335,4 +1338,113 @@ fn publish_prepared_rerun_refuses() {
         before
     );
     assert_target_bound(&world.home, "cfg/app.conf");
+}
+
+/// What an interruption can leave in a stage: nothing, or a draft of the claim
+/// that was written completely, partly, or not at all.
+fn claim_drafts(path: &str) -> Vec<Option<Vec<u8>>> {
+    let claim = format!(
+        "cgraf78 dot publication stage claim v1\nkind=entry\nnonce={PUBLISH_NONCE}\npath={path}\n"
+    )
+    .into_bytes();
+    vec![
+        None,
+        Some(Vec::new()),
+        Some(claim[..claim.len() / 2].to_vec()),
+        Some(claim),
+    ]
+}
+
+const DRAFT: &str = ".dot-init-stage-claim-v1.tmp.Ab12Cd";
+
+#[test]
+fn discard_unclaimed_stage_removes_its_own_leftovers() {
+    let dir = TempDir::new("discard-unclaimed").expect("temp dir");
+    let stage = dir.path().join("stage");
+    for draft in claim_drafts("cfg/app.conf") {
+        std::fs::create_dir(&stage).expect("stage");
+        if let Some(bytes) = &draft {
+            std::fs::write(stage.join(DRAFT), bytes).expect("draft");
+        }
+        assert!(
+            entry::discard_unclaimed_stage(&stage, "entry", "cfg/app.conf", PUBLISH_NONCE)
+                .expect("discard"),
+            "{draft:?}"
+        );
+        assert!(!stage.exists(), "{draft:?}");
+    }
+    assert!(
+        !entry::discard_unclaimed_stage(&stage, "entry", "cfg/app.conf", PUBLISH_NONCE)
+            .expect("absent stage")
+    );
+}
+
+#[test]
+fn discard_unclaimed_stage_keeps_anything_else() {
+    let dir = TempDir::new("discard-foreign").expect("temp dir");
+    let discard = |stage: &Path| {
+        entry::discard_unclaimed_stage(stage, "entry", "cfg/app.conf", PUBLISH_NONCE)
+            .expect("refusal is not an error")
+    };
+    let foreign = claim_drafts("other/path").pop().flatten().expect("draft");
+    for (name, bytes) in [
+        ("next", b"".as_slice()),
+        ("notes", b"mine\n"),
+        (DRAFT, b"mine\n"),
+        (DRAFT, &foreign),
+    ] {
+        let stage = dir.path().join("stage");
+        std::fs::create_dir(&stage).expect("stage");
+        // A real leftover beside it must survive too: all or nothing.
+        std::fs::write(stage.join(format!("{DRAFT}x")), b"").expect("leftover");
+        std::fs::write(stage.join(name), bytes).expect("foreign file");
+        assert!(!discard(&stage), "{name}");
+        assert_eq!(std::fs::read_dir(&stage).expect("kept").count(), 2);
+        std::fs::remove_dir_all(&stage).expect("reset");
+    }
+
+    let claimed = dir.path().join("claimed");
+    std::fs::create_dir(&claimed).expect("stage");
+    entry::stage_claim_write(
+        &claimed,
+        "entry",
+        "cfg/app.conf",
+        PUBLISH_NONCE,
+        &mut MoveCache::default(),
+    )
+    .expect("claim");
+    assert!(!discard(&claimed));
+    assert!(claimed.join(".dot-init-stage-claim-v1").exists());
+
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).expect("directory");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&empty, &link).expect("link");
+    assert!(!discard(&link));
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").expect("file");
+    assert!(!discard(&file));
+    assert!(empty.exists() && file.exists());
+}
+
+#[test]
+fn publish_restarts_an_unclaimed_stage() {
+    for draft in claim_drafts("cfg/app.conf") {
+        let world = publish_world("publish-unclaimed");
+        seed_pending(&world.home, "100644", &world.app_oid, "cfg/app.conf");
+        let stage = entry::entry_stage(&world.home, "cfg/app.conf", PUBLISH_NONCE).expect("stage");
+        std::fs::create_dir_all(&stage).expect("stage");
+        if let Some(bytes) = &draft {
+            std::fs::write(stage.join(DRAFT), bytes).expect("draft");
+        }
+        assert!(
+            publish(&world, "100644", &world.app_oid, "cfg/app.conf"),
+            "{draft:?}"
+        );
+        assert_eq!(
+            std::fs::read(world.home.join("cfg/app.conf")).expect("target"),
+            b"app-config-bytes\n"
+        );
+        assert!(stage_leftovers(&world.home).is_empty());
+    }
 }

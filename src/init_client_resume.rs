@@ -770,7 +770,7 @@ pub fn resume_transaction(inputs: &ResumeInputs<'_>, deps: &ResumeDeps<'_>) -> R
             // ignores removal failures (its bytes still diverge; see
             // the module docs), so discard the verdict here while the
             // tail below propagates it.
-            remove_forced(inputs.transaction).ok();
+            crate::init_client_transaction::retire_transaction(inputs.transaction).ok();
             return Ok(());
         }
         _ => {
@@ -784,7 +784,7 @@ pub fn resume_transaction(inputs: &ResumeInputs<'_>, deps: &ResumeDeps<'_>) -> R
     (deps.forward_converge)()?;
     (deps.record_phase)(inputs.record, "complete")?;
     (deps.publish_completed)(inputs.record)?;
-    remove_forced(inputs.transaction)
+    crate::init_client_transaction::retire_transaction(inputs.transaction)
 }
 
 #[cfg(test)]

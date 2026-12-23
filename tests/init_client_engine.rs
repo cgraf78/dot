@@ -1092,8 +1092,9 @@ fn finish_converged_leaves_a_transaction_before_its_checkout() {
 }
 
 #[test]
-fn finish_converged_reports_a_transaction_it_could_not_remove() {
-    // Resuming a `complete` record ignores a failed removal, like `dot init`.
+fn finish_converged_completes_although_a_deletion_fails() {
+    // The finished transaction leaves its name before its files are deleted, so
+    // a file that cannot be deleted no longer keeps the client incomplete.
     if dot::temp::current_uid() == Some(0) {
         eprintln!("SKIP: root removes entries from a read-only directory");
         return;
@@ -1106,10 +1107,16 @@ fn finish_converged_reports_a_transaction_it_could_not_remove() {
     let transaction = transaction_dir(&fixture.state);
     let mode = |bits| std::fs::Permissions::from_mode(bits);
     std::fs::set_permissions(&transaction, mode(0o500)).expect("read-only transaction");
-    let finished = finish(&fixture);
-    std::fs::set_permissions(&transaction, mode(0o700)).expect("restore transaction");
-    assert!(finished.is_err());
-    assert!(transaction.join("record").exists());
+    assert_eq!(finish(&fixture).expect("finish"), engine::Finish::Completed);
+    assert!(!transaction.exists());
+    let retired: Vec<PathBuf> = std::fs::read_dir(fixture.state.join("dot/init"))
+        .expect("init state")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path_str(path).contains("transaction.prepare."))
+        .collect();
+    assert_eq!(retired.len(), 1);
+    // Let the fixture delete itself.
+    std::fs::set_permissions(&retired[0], mode(0o700)).expect("restore mode");
 }
 
 #[test]

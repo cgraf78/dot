@@ -47,7 +47,6 @@
 
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::errors::{Error, Result};
@@ -86,6 +85,11 @@ pub type StageClaimOnly<'a> = dyn Fn(&Path) -> Result<()> + 'a;
 /// (`stage kind path`).
 pub type StageClaimRemove<'a> = dyn Fn(&Path, &str, &[u8]) -> Result<()> + 'a;
 
+/// Unclaimed-stage removal for the neighboring native entry contract, by
+/// position (`stage kind path`); see
+/// [`crate::init_client_entry::discard_unclaimed_stage`].
+pub type DiscardUnclaimedStage<'a> = dyn Fn(&Path, &str, &[u8]) -> Result<bool> + 'a;
+
 /// `_dot_init_private_directory_matches` by position
 /// (`path identity? mode?`), with `None` for the shell's absent
 /// arguments.
@@ -112,6 +116,8 @@ pub struct ParentHooks<'a> {
     pub stage_claim_only: Box<StageClaimOnly<'a>>,
     /// Runs `_dot_init_stage_claim_remove`.
     pub stage_claim_remove: Box<StageClaimRemove<'a>>,
+    /// Runs [`crate::init_client_entry::discard_unclaimed_stage`].
+    pub discard_unclaimed_stage: Box<DiscardUnclaimedStage<'a>>,
     /// Runs `_dot_init_private_directory_matches`.
     pub private_directory_matches: Box<PrivateDirectoryMatches<'a>>,
     /// Runs `_dot_init_private_empty_directory_matches`.
@@ -277,11 +283,15 @@ pub fn parent_directories(
         let stage = PathBuf::from(OsString::from_vec(stage_raw));
         // stage_rel=${stage#"$HOME"/}.
         let stage_rel = strip_home_prefix(home, path_bytes(&stage)).to_vec();
+        // Only a stage reserved by an earlier run can be one that it was
+        // interrupted in; whatever appears under a name reserved just now
+        // was put there by someone else.
+        let resumed = exists_lexical(&intent);
         let mut phase: Vec<u8>;
         let mut dev: Vec<u8>;
         let mut ino: Vec<u8>;
         let mut mode: Vec<u8>;
-        if exists_lexical(&intent) {
+        if resumed {
             let reply = (hooks.parent_record)(transaction, &parent_rel)?;
             let mut fields = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
             read_fields(&reply, &mut fields);
@@ -326,18 +336,11 @@ pub fn parent_directories(
                     message: "parent appeared during publication",
                 });
             }
-            if !exists_lexical(&stage) {
-                crate::cancellation::check_mutation()?;
-                std::fs::create_dir(&stage).map_err(|source| Error::Io {
-                    context: "create parent stage",
-                    source,
-                })?;
-                std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).map_err(
-                    |source| Error::Io {
-                        context: "chmod parent stage",
-                        source,
-                    },
-                )?;
+            if !exists_lexical(&stage)
+                || resumed
+                    && (hooks.discard_unclaimed_stage)(&stage, STAGE_CLAIM_KIND, &parent_rel)?
+            {
+                crate::init_client_entry::create_stage(&stage)?;
                 (hooks.stage_claim_write)(&stage, STAGE_CLAIM_KIND, &parent_rel)?;
             } else {
                 // The pending record reserves this pathname, but a

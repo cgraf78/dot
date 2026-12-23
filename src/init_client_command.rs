@@ -341,6 +341,20 @@ pub fn run(env: &CommandEnv<'_>, engine: &CommandEngine<'_>, argv: &[Vec<u8>]) -
                 return diagnostic(&message);
             }
         };
+        if crate::init_client_rollback::begun(&journal.phase) {
+            // The user chose to undo that run, so whatever this one is for,
+            // it starts from the state before it.
+            let undone = run_rollback(engine, env.home);
+            if undone.code != 0 {
+                return undone;
+            }
+            return (engine.fresh)(&FreshInputs {
+                origin,
+                identity,
+                branch,
+                yes: parsed.yes,
+            });
+        }
         if journal.identity != identity || journal.branch != branch {
             return diagnostic(b"existing transaction belongs to a different repository or branch");
         }
@@ -399,13 +413,14 @@ fn run_status(env: &CommandEnv<'_>) -> InitReport {
 }
 
 /// `_dot_init_rollback` through the engine closure: usage errors
-/// carry the shell diagnostic verbatim, anything else (a failed
-/// restore or removal, like the shell's trailing `|| return 1`
-/// sites) stays silent with code `1`.
+/// carry the shell diagnostic verbatim, and a failed restore or removal says
+/// what failed. Anything else already reported itself, or has nothing to
+/// add, and stays silent with code `1`.
 fn run_rollback(engine: &CommandEngine<'_>, home: &str) -> InitReport {
     match (engine.rollback)(Path::new(home)) {
         Ok(()) => silent(0),
         Err(Error::Usage { message }) => diagnostic(message.as_bytes()),
+        Err(error @ Error::Io { .. }) => diagnostic(error.to_string().as_bytes()),
         Err(_) => silent(1),
     }
 }
@@ -434,6 +449,8 @@ pub fn finish_step(phase: &str, origin: &str, branch: &str) -> String {
     let rerun = rerun_command(origin, branch);
     if crate::init_client_resume::committed(phase) {
         format!("rerun {rerun} to finish it")
+    } else if crate::init_client_rollback::begun(phase) {
+        format!("run 'dot init --rollback' to finish undoing it, or rerun {rerun} to start over")
     } else {
         format!("rerun {rerun} to finish it, or run 'dot init --rollback' to undo it")
     }

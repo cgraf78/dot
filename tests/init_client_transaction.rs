@@ -102,9 +102,97 @@ fn recover_keeps_only_unowned() {
     let (t, owned) = prepared(&r);
     let foreign = PathBuf::from(format!("{}.prepare.foreign", t.display()));
     std::fs::create_dir(&foreign).unwrap();
+    std::fs::write(foreign.join("evidence"), b"foreign\n").unwrap();
+    let empty = PathBuf::from(format!("{}.prepare.empty", t.display()));
+    std::fs::create_dir(&empty).unwrap();
     assert!(txn::recover_transaction_stages(&t));
     assert!(!owned.exists());
-    assert!(foreign.exists());
+    assert!(!empty.exists());
+    assert!(foreign.join("evidence").exists());
+}
+/// Names a published transaction can hold beside its record.
+const JOURNALS: [&str; 5] = [
+    "tree.tsv",
+    "prior.tsv",
+    "conflicts.tsv",
+    "publish-intent.0a",
+    "parent-intent.0a.tmp.Ab12Cd",
+];
+fn published(r: &TempDir) -> PathBuf {
+    let (t, s) = prepared(r);
+    std::fs::write(s.join("record"), b"record\n").unwrap();
+    for name in JOURNALS {
+        std::fs::write(s.join(name), b"journal\n").unwrap();
+    }
+    assert!(txn::publish_transaction(&s, &t, &mut MoveCache::default()));
+    t
+}
+fn siblings(t: &std::path::Path) -> usize {
+    std::fs::read_dir(t.parent().unwrap()).unwrap().count()
+}
+#[test]
+fn retire_removes_the_whole_transaction() {
+    let r = root("txn-retire");
+    let t = published(&r);
+    txn::retire_transaction(&t).unwrap();
+    assert_eq!(siblings(&t), 0);
+    txn::retire_transaction(&t).unwrap();
+}
+#[test]
+fn retire_that_stops_halfway_leaves_no_transaction() {
+    let r = root("txn-retire-halfway");
+    let t = published(&r);
+    // Not something Dot writes, so its deletion can be made to fail.
+    let stuck = t.join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("file"), b"x").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::write(stuck.join("probe"), b"").is_ok() {
+        return; // Root ignores the mode.
+    }
+    assert!(txn::retire_transaction(&t).is_err());
+    assert!(!t.exists(), "a half-deleted transaction must not be seen");
+    let left = std::fs::read_dir(t.parent().unwrap())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::set_permissions(left.join("stuck"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(txn::recover_transaction_stages(&t));
+    assert_eq!(siblings(&t), 0, "the next run finishes the deletion");
+}
+#[test]
+fn recover_finishes_an_interrupted_deletion() {
+    for kept in 0..=JOURNALS.len() {
+        let r = root("txn-recordless");
+        let t = published(&r);
+        std::fs::remove_file(t.join("record")).unwrap();
+        for name in &JOURNALS[kept..] {
+            std::fs::remove_file(t.join(name)).unwrap();
+        }
+        assert!(txn::recover_transaction_stages(&t));
+        assert_eq!(siblings(&t), 0, "{kept} journals left");
+    }
+}
+#[test]
+fn recover_keeps_a_transaction_that_needs_attention() {
+    // A malformed record is still a record, and without the marker nothing
+    // says that the directory is ours.
+    for (removed, planted) in [
+        ("record", Some("record")),
+        (txn::PREPARATION_MARKER_NAME, None),
+    ] {
+        let r = root("txn-attention");
+        let t = published(&r);
+        std::fs::remove_file(t.join("record")).unwrap();
+        let _ = std::fs::remove_file(t.join(removed));
+        if let Some(name) = planted {
+            std::fs::write(t.join(name), b"malformed\n").unwrap();
+        }
+        assert!(txn::recover_transaction_stages(&t));
+        assert!(t.join("tree.tsv").exists(), "{removed}");
+    }
 }
 #[test]
 fn recover_missing_parent_succeeds() {

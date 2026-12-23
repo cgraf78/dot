@@ -1466,6 +1466,20 @@ fn native_deps<'a>(home: &'a Path, xdg: &'a Path, rec: &'a Rec) -> rb::RollbackD
             })?;
             entry::stage_claim_remove(stage, kind, path, &rec.nonce)
         }),
+        discard_unclaimed_stage: Box::new(move |stage, kind, path| {
+            let path = path.to_str().ok_or(dot::Error::Usage {
+                message: "claim path is not UTF-8",
+            })?;
+            entry::discard_unclaimed_stage(stage, kind, path, &rec.nonce)
+        }),
+        git_stage_unfinished: Box::new(move |container| {
+            dot::init_client_git::stage_identity_unfinished(
+                container,
+                &rec.nonce,
+                &rec.commit,
+                &rec.identity,
+            )
+        }),
         parent_record: Box::new(move |transaction, parent| {
             let parent = parent.to_str().ok_or(dot::Error::Usage {
                 message: "parent path is not UTF-8",
@@ -1543,6 +1557,22 @@ fn native_deps<'a>(home: &'a Path, xdg: &'a Path, rec: &'a Rec) -> rb::RollbackD
                 commit: journal.commit,
                 git_identity: format!("{}:{}", journal.git_dev, journal.git_ino),
             })
+        }),
+        record_phase: Box::new(move |phase| {
+            let record = PathBuf::from(
+                transaction::transaction_dir(home_text, xdg_text).expect("transaction directory"),
+            )
+            .join("record");
+            let text = std::fs::read_to_string(&record).expect("read record");
+            let lines: Vec<String> = text
+                .lines()
+                .map(|line| match line.strip_prefix("phase=") {
+                    Some(_) => format!("phase={phase}"),
+                    None => line.to_owned(),
+                })
+                .collect();
+            std::fs::write(&record, lines.join("\n") + "\n").expect("write record");
+            Ok(())
         }),
         restore_backups: Box::new(move |backup| {
             let state_matches = |target: &Path,
@@ -2544,6 +2574,10 @@ fn stub_deps<'a>(log: &'a Log, behavior: &'a Behavior) -> rb::RollbackDeps<'a> {
                 Err(stub_error())
             }
         }),
+        // Not logged: these only answer whether an interruption left the
+        // stage unclaimed or the container unfinished, and here none did.
+        discard_unclaimed_stage: Box::new(|_, _, _| Ok(false)),
+        git_stage_unfinished: Box::new(|_| false),
         stage_claim_remove: Box::new(|stage, kind, path| {
             log.push(format!(
                 "stage_claim_remove {} {kind} {}",
@@ -2642,6 +2676,8 @@ fn stub_deps<'a>(log: &'a Log, behavior: &'a Behavior) -> rb::RollbackDeps<'a> {
                 .map(stub_record)
                 .ok_or_else(stub_error)
         }),
+        // Not logged: the native suite covers what it records.
+        record_phase: Box::new(|_| Ok(())),
         restore_backups: Box::new(|backup| {
             log.push(format!("restore_backups {}", backup.display()));
             if behavior.restore_ok {
@@ -2995,7 +3031,7 @@ fn stub_entry_unknown_phase_refuses_after_park() {
 }
 
 #[test]
-fn entry_pending_claimless_stage_refuses() {
+fn entry_pending_claimless_occupied_stage_refuses() {
     let case = Case::build("e13-claimless");
     let oid = hash_bytes(b"note body");
     let path = "docs/note.txt";
@@ -3018,7 +3054,7 @@ fn entry_pending_claimless_stage_refuses() {
             "-",
             "-",
         );
-        make_stage(home, &stage, None, &[]);
+        make_stage(home, &stage, None, &[("note", b"mine\n")]);
         sides.push((rec, transaction, ()));
     }
     let (_expected_rec, _expected_tx, _) = &sides[0];
@@ -3151,7 +3187,7 @@ fn parents_prepared_claimless_stage_cleans_up() {
 }
 
 #[test]
-fn parents_pending_claimless_stage_refuses() {
+fn parents_pending_claimless_occupied_stage_refuses() {
     let case = Case::build("p12-pending-no-claim");
     let parent = "docs";
     let mut sides = Vec::new();
@@ -3162,7 +3198,7 @@ fn parents_pending_claimless_stage_refuses() {
         let (rec, transaction, _) = entry_side(home, xdg, &"cd".repeat(20));
         let (_, stage_rel) = parent_stage(&rec.nonce, parent);
         write_parent_intent(&transaction, parent, "pending", &stage_rel, "-", "-", "-");
-        make_stage(home, &stage_rel, None, &[]);
+        make_stage(home, &stage_rel, None, &[("note", b"mine\n")]);
         sides.push((rec, transaction, ()));
     }
     let (_expected_rec, _expected_tx, _) = &sides[0];
@@ -3178,4 +3214,333 @@ fn parents_pending_claimless_stage_refuses() {
         &inventory(&[&case.expected_home]),
         &inventory(&[&case.actual_home]),
     );
+}
+
+/// An interruption leaves an entry stage without its claim right after it is
+/// created (`pending`) and right before it is removed (every later phase).
+#[test]
+fn entry_unclaimed_stage_is_removed_in_every_phase() {
+    let path = "note.txt";
+    let oid = hash_bytes(b"note body");
+    for phase in ["pending", "staged", "prepared"] {
+        let case = Case::build("entry-unclaimed");
+        let home = &case.actual_home;
+        let (rec, transaction, _) = entry_side(home, &case.actual_xdg, &"cd".repeat(20));
+        let (hash, stage_rel) = entry_stage(&rec.nonce, path);
+        let stage = make_stage(home, &stage_rel, None, &[]);
+        let identity = identity_of(&stage);
+        let (dev, ino) = identity.split_once(':').expect("identity");
+        let (stage_dev, stage_ino) = if phase == "pending" {
+            ("-", "-")
+        } else {
+            (dev, ino)
+        };
+        // The published file is already gone or was never published.
+        let next = if phase == "prepared" { "1" } else { "-" };
+        write_intent(
+            &transaction,
+            path,
+            "100644",
+            &oid,
+            &stage_rel,
+            phase,
+            stage_dev,
+            stage_ino,
+            next,
+            next,
+        );
+        let deps = native_deps(home, &case.actual_xdg, &rec);
+        rb::rollback_entry(
+            &deps,
+            home,
+            &entry_ctx(&rec),
+            &transaction.join(format!("publish-intent.{hash}")),
+            "100644",
+            &oid,
+            Path::new(path),
+        )
+        .unwrap_or_else(|error| panic!("{phase}: {error:?}"));
+        assert!(!stage.exists(), "{phase}");
+    }
+}
+
+/// A recorded stage that was replaced by another directory is not ours, even
+/// when it is empty.
+#[test]
+fn entry_unclaimed_stage_with_another_identity_refuses() {
+    let path = "note.txt";
+    let oid = hash_bytes(b"note body");
+    let case = Case::build("entry-unclaimed-foreign");
+    let home = &case.actual_home;
+    let (rec, transaction, _) = entry_side(home, &case.actual_xdg, &"cd".repeat(20));
+    let (hash, stage_rel) = entry_stage(&rec.nonce, path);
+    let stage = make_stage(home, &stage_rel, None, &[]);
+    write_intent(
+        &transaction,
+        path,
+        "100644",
+        &oid,
+        &stage_rel,
+        "staged",
+        "1",
+        "1",
+        "-",
+        "-",
+    );
+    let deps = native_deps(home, &case.actual_xdg, &rec);
+    let result = rb::rollback_entry(
+        &deps,
+        home,
+        &entry_ctx(&rec),
+        &transaction.join(format!("publish-intent.{hash}")),
+        "100644",
+        &oid,
+        Path::new(path),
+    );
+    assert!(result.is_err());
+    assert!(stage.exists());
+}
+
+#[test]
+fn parents_pending_with_unclaimed_stage_removes_it() {
+    for draft in [None, Some(b"cgraf78 dot".as_slice())] {
+        let case = Case::build("parent-unclaimed");
+        let home = &case.actual_home;
+        let (rec, transaction, _) = entry_side(home, &case.actual_xdg, &"cd".repeat(20));
+        let (_, stage_rel) = parent_stage(&rec.nonce, "docs");
+        write_parent_intent(&transaction, "docs", "pending", &stage_rel, "-", "-", "-");
+        let stage = make_stage(home, &stage_rel, None, &[]);
+        if let Some(bytes) = draft {
+            write(&stage, ".dot-init-stage-claim-v1.tmp.Ab12Cd", bytes);
+        }
+        let deps = native_deps(home, &case.actual_xdg, &rec);
+        rb::rollback_parents(&deps, home, &transaction)
+            .unwrap_or_else(|error| panic!("{draft:?}: {error:?}"));
+        assert!(!stage.exists(), "{draft:?}");
+    }
+}
+
+/// A directory we created is the user's once they put something in it or
+/// changed its mode: it stays, and the rest of the rollback goes on.
+#[test]
+fn parents_keep_a_directory_with_new_files() {
+    use std::os::unix::fs::MetadataExt as _;
+    let case = Case::build("parent-used");
+    let home = &case.actual_home;
+    let (rec, transaction, _) = entry_side(home, &case.actual_xdg, &"cd".repeat(20));
+    for (parent, used) in [("docs", true), ("empty", false), ("shared", false)] {
+        let (_, stage_rel) = parent_stage(&rec.nonce, parent);
+        let target = home.join(parent);
+        std::fs::create_dir(&target).expect("target");
+        chmod(&target, 0o700);
+        if used {
+            write(&target, "app", b"user\n");
+        }
+        if parent == "shared" {
+            chmod(&target, 0o755);
+        }
+        let meta = std::fs::metadata(&target).expect("stat");
+        let (dev, ino) = (meta.dev().to_string(), meta.ino().to_string());
+        write_parent_intent(
+            &transaction,
+            parent,
+            "prepared",
+            &stage_rel,
+            &dev,
+            &ino,
+            "700",
+        );
+    }
+    let deps = native_deps(home, &case.actual_xdg, &rec);
+    rb::rollback_parents(&deps, home, &transaction).expect("rollback");
+    assert_eq!(
+        std::fs::read(home.join("docs/app")).expect("app"),
+        b"user\n"
+    );
+    assert!(home.join("shared").exists());
+    assert!(!home.join("empty").exists());
+}
+
+/// An app can recreate a directory, at once or while ours is parked, before an
+/// interrupted rollback runs again. That one was never ours.
+#[test]
+fn parents_keep_a_directory_recreated_after_theirs_went() {
+    use std::os::unix::fs::MetadataExt as _;
+    for (parked, used) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = Case::build("parent-recreated");
+        let home = &case.actual_home;
+        let (rec, transaction, _) = entry_side(home, &case.actual_xdg, &"cd".repeat(20));
+        let deps = native_deps(home, &case.actual_xdg, &rec);
+        let (_, stage_rel) = parent_stage(&rec.nonce, "docs");
+        let target = home.join("docs");
+        // Ours stays alive beside the new one, so the two never share an inode.
+        let ours = if parked {
+            (deps.delete_park_path)(&target, "parent", b"docs").expect("park path")
+        } else {
+            home.join("ours")
+        };
+        for path in [&ours, &target] {
+            std::fs::create_dir(path).expect("directory");
+            chmod(path, 0o700);
+        }
+        if used {
+            write(&target, "app", b"user\n");
+        }
+        let meta = std::fs::metadata(&ours).expect("stat");
+        let (dev, ino) = (meta.dev().to_string(), meta.ino().to_string());
+        write_parent_intent(
+            &transaction,
+            "docs",
+            "prepared",
+            &stage_rel,
+            &dev,
+            &ino,
+            "700",
+        );
+        rb::rollback_parents(&deps, home, &transaction)
+            .unwrap_or_else(|error| panic!("parked {parked}, used {used}: {error:?}"));
+        assert_eq!(target.join("app").exists(), used);
+        assert!(target.exists());
+        assert_eq!(ours.exists(), !parked);
+    }
+}
+
+/// A full disk refuses the note that a rollback began. The rollback itself
+/// frees space, so it must still run; being cancelled must still stop it.
+#[test]
+fn rollback_starts_without_room_for_its_note() {
+    for full in [true, false] {
+        let case = Case::build("rollback-full");
+        let (rec, transaction) = interrupted_rollback(&case, "publishing");
+        std::fs::remove_file(transaction.join("tree.tsv")).expect("nothing published");
+        let home = &case.actual_home;
+        let mut deps = native_deps(home, &case.actual_xdg, &rec);
+        let record = deps.record_phase;
+        deps.record_phase = Box::new(move |phase| match (phase, full) {
+            (rb::ROLLING_BACK, true) => Err(dot::Error::Io {
+                context: "write record",
+                source: std::io::Error::from(std::io::ErrorKind::StorageFull),
+            }),
+            (rb::ROLLING_BACK, false) => Err(dot::Error::Usage {
+                message: "cancelled",
+            }),
+            _ => record(phase),
+        });
+        assert_eq!(rb::rollback(&deps, home).is_ok(), full);
+        assert_eq!(home.join("second").exists(), full);
+    }
+}
+
+#[test]
+fn published_unfinished_container_is_removed() {
+    for marker in [None, Some(b"cgraf78 dot Git".as_slice())] {
+        let case = Case::build("unfinished-container");
+        let home = &case.actual_home;
+        let (mut rec, transaction, _) = entry_side(home, &case.actual_xdg, &"cd".repeat(20));
+        rec.backup = home.join(".dot-backup").to_str().expect("utf8").to_string();
+        let container = home.join(".dot-backup/git-stage");
+        std::fs::create_dir_all(&container).expect("container");
+        if let Some(bytes) = marker {
+            write(&container, "identity", bytes);
+        }
+        let deps = native_deps(home, &case.actual_xdg, &rec);
+        rb::rollback_published(&deps, home, &full_ctx(&rec), &transaction)
+            .unwrap_or_else(|error| panic!("{marker:?}: {error:?}"));
+        assert!(!container.exists(), "{marker:?}");
+    }
+}
+
+/// A home whose rollback stopped after `phase` was recorded, with one of the
+/// user's files still in the backup and one already back where a published
+/// file was.
+fn interrupted_rollback(case: &Case, phase: &str) -> (Rec, PathBuf) {
+    let home = &case.actual_home;
+    let (mut rec, transaction, _) = entry_side(home, &case.actual_xdg, &"cd".repeat(20));
+    let backup = home.join(".dot-backup/run");
+    std::fs::create_dir_all(&backup).expect("backup");
+    rec.backup = backup.to_str().expect("utf8").to_string();
+    write_record(home, &transaction, &rec, phase);
+    let mut manifest = String::new();
+    for name in ["first", "second"] {
+        write(&backup, name, b"user\n");
+        let state = candidate::snapshot_path(&backup.join(name)).expect("state");
+        manifest.push_str(&format!("{name}\t{state}\n"));
+    }
+    write(&backup, "manifest", manifest.as_bytes());
+    // Restored before the interruption, beside a journal that says a
+    // published file is here.
+    std::fs::rename(backup.join("first"), home.join("first")).expect("restore");
+    let oid = hash_bytes(b"published");
+    let (_, stage) = entry_stage(&rec.nonce, "first");
+    std::fs::write(
+        transaction.join("tree.tsv"),
+        format!("100644\t{oid}\tfirst\n"),
+    )
+    .expect("tree");
+    write_intent(
+        &transaction,
+        "first",
+        "100644",
+        &oid,
+        &stage,
+        "prepared",
+        "1",
+        "1",
+        "1",
+        "1",
+    );
+    (rec, transaction)
+}
+
+#[test]
+fn rollback_continues_restoring_after_an_interruption() {
+    let case = Case::build("rollback-restoring");
+    let (rec, transaction) = interrupted_rollback(&case, rb::RESTORING);
+    let home = &case.actual_home;
+    rb::rollback(&native_deps(home, &case.actual_xdg, &rec), home).expect("rollback");
+    for name in ["first", "second"] {
+        assert_eq!(std::fs::read(home.join(name)).expect(name), b"user\n");
+    }
+    assert!(!transaction.exists());
+}
+
+/// Before the backups move, a file at a published path that is not the
+/// published one is still a reason to stop.
+#[test]
+fn rollback_refuses_a_foreign_file_until_it_restores() {
+    for phase in ["publishing", rb::ROLLING_BACK] {
+        let case = Case::build("rollback-foreign");
+        let (rec, transaction) = interrupted_rollback(&case, phase);
+        let home = &case.actual_home;
+        let result = rb::rollback(&native_deps(home, &case.actual_xdg, &rec), home);
+        assert!(result.is_err(), "{phase}");
+        assert_eq!(std::fs::read(home.join("first")).expect("first"), b"user\n");
+        assert!(!home.join("second").exists());
+        let record = std::fs::read_to_string(transaction.join("record")).expect("record");
+        assert!(record.contains("\nphase=rolling-back\n"), "{record}");
+    }
+}
+
+#[test]
+fn published_half_removed_container_is_removed() {
+    let case = Case::build("half-container");
+    let home = &case.actual_home;
+    let (mut rec, transaction, _) = entry_side(home, &case.actual_xdg, &"cd".repeat(20));
+    rec.backup = home.join(".dot-backup").to_str().expect("utf8").to_string();
+    let container = home.join(".dot-backup/git-stage");
+    let stuck = container.join("repo");
+    std::fs::create_dir_all(&stuck).expect("container");
+    write(&stuck, "HEAD", b"x");
+    let marker = format!("cgraf78 dot Git stage v1\nnonce={}\n", rec.nonce);
+    write(&container, "identity", marker.as_bytes());
+    chmod(&stuck, 0o500);
+    if std::fs::write(stuck.join("probe"), b"").is_ok() {
+        return; // Root ignores the mode.
+    }
+    let deps = native_deps(home, &case.actual_xdg, &rec);
+    let run = || rb::rollback_published(&deps, home, &full_ctx(&rec), &transaction);
+    assert!(run().is_err());
+    chmod(&stuck, 0o700);
+    run().expect("finish the removal");
+    assert!(!container.exists());
 }

@@ -504,6 +504,22 @@ fn generation_matches(
     chomp_newlines(&stdout) == commit.as_bytes()
 }
 
+/// Where a parked tree goes once it is verified and only its removal is left.
+pub fn verified_park(park: &Path) -> PathBuf {
+    let mut name = park.as_os_str().to_os_string();
+    name.push(".verified");
+    PathBuf::from(name)
+}
+
+/// Remove an approved tree; a missing one is already removed. A link or a
+/// file under its name is not what this engine put there.
+fn remove_verified_tree(verified: &Path) -> bool {
+    match std::fs::symlink_metadata(verified) {
+        Err(source) => source.kind() == std::io::ErrorKind::NotFound,
+        Ok(meta) => meta.is_dir() && std::fs::remove_dir_all(verified).is_ok(),
+    }
+}
+
 /// `_dot_init_delete_parked_generation`: remove exactly one validated
 /// generation. Deleting by pathname is unsafe after validation —
 /// another process can replace that pathname before `rm` runs — so
@@ -526,6 +542,11 @@ fn generation_matches(
 /// like the shell's trailing gate.
 ///
 /// `cache` backs both `_dot_move_noreplace` steps.
+///
+/// A tree takes many steps to remove, and one that is half gone no longer
+/// passes its verifier. A verified tree therefore moves once more, to
+/// [`verified_park`], before its files go; whatever has that name was already
+/// approved, so a later call just finishes removing it.
 pub fn delete_parked_generation(
     target: &Path,
     park: &Path,
@@ -533,6 +554,10 @@ pub fn delete_parked_generation(
     verifier: &dyn Fn(&Path) -> bool,
     cache: &mut temp::MoveCache,
 ) -> bool {
+    let verified = verified_park(park);
+    if remover == "tree" && !remove_verified_tree(&verified) {
+        return false;
+    }
     let mut parked_now = false;
     if !exists_lexical(park) {
         if !exists_lexical(target) {
@@ -578,10 +603,10 @@ pub fn delete_parked_generation(
             }
         }
         "tree" => {
-            if let Err(source) = std::fs::remove_dir_all(park) {
-                if source.kind() != std::io::ErrorKind::NotFound {
-                    return false;
-                }
+            if temp::move_noreplace_cached(park, &verified, cache).is_err()
+                || !remove_verified_tree(&verified)
+            {
+                return false;
             }
         }
         _ => return false,

@@ -116,6 +116,18 @@ pub type CandidateMatchesGit<'a> = dyn Fn(&Path, &str, &str, &str, &str) -> Resu
 /// (`stage kind path`).
 pub type StageClaimRemove<'a> = dyn Fn(&Path, &str, &Path) -> Result<()> + 'a;
 
+/// Unclaimed-stage removal for the neighboring native entry contract, by
+/// position (`stage kind path`); see
+/// [`crate::init_client_entry::discard_unclaimed_stage`].
+pub type DiscardUnclaimedStage<'a> = dyn Fn(&Path, &str, &Path) -> Result<bool> + 'a;
+
+/// Record writer for the neighboring native contract, by position (`phase`).
+pub type RecordPhase<'a> = dyn Fn(&str) -> Result<()> + 'a;
+
+/// Whether the Git stage container was interrupted before its identity was
+/// complete; see [`crate::init_client_git::stage_identity_unfinished`].
+pub type GitStageUnfinished<'a> = dyn Fn(&Path) -> bool + 'a;
+
 /// `_dot_init_parent_record` by position
 /// (`transaction parent`), returning the raw `$REPLY` bytes this
 /// module parses into the five record fields.
@@ -180,6 +192,10 @@ pub struct RollbackDeps<'a> {
     pub candidate_matches_git: Box<CandidateMatchesGit<'a>>,
     /// Runs `_dot_init_stage_claim_remove`.
     pub stage_claim_remove: Box<StageClaimRemove<'a>>,
+    /// Runs [`crate::init_client_entry::discard_unclaimed_stage`].
+    pub discard_unclaimed_stage: Box<DiscardUnclaimedStage<'a>>,
+    /// Runs [`crate::init_client_git::stage_identity_unfinished`].
+    pub git_stage_unfinished: Box<GitStageUnfinished<'a>>,
     /// Runs `_dot_init_parent_record`.
     pub parent_record: Box<ParentRecord<'a>>,
     /// Runs `_dot_init_safe_relative_path`.
@@ -200,6 +216,8 @@ pub struct RollbackDeps<'a> {
     pub transaction_dir: Box<TransactionDir<'a>>,
     /// Runs `_dot_init_read_record`.
     pub read_record: Box<ReadRecord<'a>>,
+    /// Rewrites the transaction record at a rollback phase.
+    pub record_phase: Box<RecordPhase<'a>>,
     /// Runs `_dot_init_restore_backups`.
     pub restore_backups: Box<RestoreBackups<'a>>,
 }
@@ -390,7 +408,8 @@ fn lossy(bytes: &[u8]) -> String {
 /// its next generation, and `prepared` revalidates a present next
 /// generation against the recorded identity and the git store
 /// before removing it. Anything else refuses, like the shell's
-/// trailing `*)` arm.
+/// trailing `*)` arm. In every phase an interruption can leave the stage
+/// without its claim; such a stage is empty and just goes.
 pub fn rollback_entry(
     deps: &RollbackDeps<'_>,
     home: &Path,
@@ -425,6 +444,12 @@ pub fn rollback_entry(
         )?;
     }
     if exists_lexical(&stage) {
+        if matches!(phase.as_str(), "staged" | "prepared") {
+            (deps.entry_stage_valid)(&stage, Some(&identity))?;
+        }
+        if (deps.discard_unclaimed_stage)(&stage, "entry", path)? {
+            return Ok(());
+        }
         match phase.as_str() {
             "pending" => {
                 (deps.entry_stage_valid)(&stage, None)?;
@@ -437,12 +462,10 @@ pub fn rollback_entry(
                 }
             }
             "staged" => {
-                (deps.entry_stage_valid)(&stage, Some(&identity))?;
                 (deps.stage_claim_matches)(&stage, "entry", path)?;
                 (deps.discard_staged_next)(&stage)?;
             }
             "prepared" => {
-                (deps.entry_stage_valid)(&stage, Some(&identity))?;
                 (deps.stage_claim_matches)(&stage, "entry", path)?;
                 (deps.entry_stage_only_next)(&stage)?;
                 let next = join2(&stage, "next");
@@ -566,7 +589,21 @@ pub fn rollback_parents(deps: &RollbackDeps<'_>, home: &Path, transaction: &Path
                     message: "rollback parent target is not a prepared generation",
                 });
             }
-            (deps.remove_parked_parent)(&target, &park, &identity, &mode)?;
+            // Only our directory, empty and unchanged, is ours to remove. One
+            // with the user's files or another mode, or one that an app made
+            // after an earlier attempt removed ours, stays; refusing it would
+            // only leave the rest undone.
+            if !exists_lexical(&park)
+                && (deps.private_empty_directory_matches)(&target, Some(&identity), Some(&mode))
+                    .is_err()
+            {
+                continue;
+            }
+            let removed = (deps.remove_parked_parent)(&target, &park, &identity, &mode);
+            // The same goes for whatever took the path while ours was parked.
+            if removed.is_err() && (exists_lexical(&park) || !exists_lexical(&target)) {
+                return removed;
+            }
         }
         if exists_lexical(&stage) {
             if exists_lexical(&target) {
@@ -582,6 +619,9 @@ pub fn rollback_parents(deps: &RollbackDeps<'_>, home: &Path, transaction: &Path
                 }
                 (deps.private_empty_directory_matches)(&stage, Some(&identity), Some(&mode))?;
             } else {
+                if (deps.discard_unclaimed_stage)(&stage, "parent", &parent)? {
+                    continue;
+                }
                 (deps.private_directory_matches)(&stage, None, None)?;
                 (deps.stage_claim_only)(&stage)?;
                 (deps.stage_claim_remove)(&stage, "parent", &parent)?;
@@ -594,6 +634,27 @@ pub fn rollback_parents(deps: &RollbackDeps<'_>, home: &Path, transaction: &Path
         }
     }
     Ok(())
+}
+
+/// Remove the Git stage container, the identity that proves it ours last, so
+/// an interrupted removal can be finished.
+fn remove_git_stage(container: &Path, identity: &Path) -> std::io::Result<()> {
+    for item in std::fs::read_dir(container)? {
+        let path = item?.path();
+        if path == identity {
+            continue;
+        }
+        if std::fs::symlink_metadata(&path)?.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    match std::fs::remove_file(identity) {
+        Err(source) if source.kind() != std::io::ErrorKind::NotFound => return Err(source),
+        _ => {}
+    }
+    std::fs::remove_dir(container)
 }
 
 /// `_dot_init_rollback_published`: roll back the published
@@ -633,34 +694,55 @@ pub fn rollback_published(
     }
     rollback_parents(deps, home, transaction)?;
     let park = (deps.delete_park_path)(&record.git_dir, "git", path_bytes(&record.git_dir))?;
-    if exists_lexical(&record.git_dir) || exists_lexical(&park) {
+    if [
+        &record.git_dir,
+        &park,
+        &crate::init_client_delete::verified_park(&park),
+    ]
+    .into_iter()
+    .any(|path| exists_lexical(path))
+    {
         (deps.remove_parked_tree)(&record.git_dir, &park, &record.git_identity)?;
     }
     let container = join2(&record.backup, "git-stage");
     if exists_lexical(&container) {
         let identity = join2(&container, "identity");
-        if !(is_real_dir(&container) && is_file_following(&identity)) {
-            return Err(Error::Usage {
-                message: "rollback git-stage container changed",
-            });
+        if !(deps.git_stage_unfinished)(&container) {
+            if !(is_real_dir(&container) && is_file_following(&identity)) {
+                return Err(Error::Usage {
+                    message: "rollback git-stage container changed",
+                });
+            }
+            let content = std::fs::read(&identity).map_err(|source| Error::Io {
+                context: "read git-stage identity",
+                source,
+            })?;
+            let mut nonce = b"nonce=".to_vec();
+            nonce.extend_from_slice(record.nonce.as_bytes());
+            if !file_has_exact_line(&content, &nonce) {
+                return Err(Error::Usage {
+                    message: "rollback git-stage container changed",
+                });
+            }
         }
-        let content = std::fs::read(&identity).map_err(|source| Error::Io {
-            context: "read git-stage identity",
-            source,
-        })?;
-        let mut nonce = b"nonce=".to_vec();
-        nonce.extend_from_slice(record.nonce.as_bytes());
-        if !file_has_exact_line(&content, &nonce) {
-            return Err(Error::Usage {
-                message: "rollback git-stage container changed",
-            });
-        }
-        std::fs::remove_dir_all(&container).map_err(|source| Error::Io {
+        remove_git_stage(&container, &identity).map_err(|source| Error::Io {
             context: "remove git-stage container",
             source,
         })?;
     }
     Ok(())
+}
+
+/// Phase of a transaction whose published files are being removed.
+pub const ROLLING_BACK: &str = "rolling-back";
+/// Phase of a transaction whose published files are gone and whose backups
+/// are moving home.
+pub const RESTORING: &str = "restoring";
+
+/// Whether a rollback of a transaction at `phase` began. Such a transaction
+/// cannot resume; its rollback must finish first.
+pub fn begun(phase: &str) -> bool {
+    matches!(phase, ROLLING_BACK | RESTORING)
 }
 
 /// `_dot_init_rollback`: roll back the recoverable transaction.
@@ -669,6 +751,11 @@ pub fn rollback_published(
 /// refuses too. A failing published rollback maps to the shell's
 /// diagnostic and stops before the backups move; otherwise the
 /// backups restore and the transaction directory goes.
+///
+/// The record says how far a rollback got. Once it begins, published files
+/// may be gone, so only finishing the rollback is safe ([`begun`]). Once the
+/// backups move, the user's own files are back at the published paths, and
+/// removing published files again would refuse them.
 pub fn rollback(deps: &RollbackDeps<'_>, home: &Path) -> Result<()> {
     let transaction = (deps.transaction_dir)()?;
     let record = match (deps.read_record)(&join2(&transaction, "record")) {
@@ -684,17 +771,25 @@ pub fn rollback(deps: &RollbackDeps<'_>, home: &Path) -> Result<()> {
             message: "checkout is committed; rerun the original init command to resume",
         });
     }
-    if rollback_published(deps, home, &record, &transaction).is_err() {
-        return Err(Error::Usage {
-            message: "transaction-owned paths changed; refusing rollback",
-        });
+    if record.phase != RESTORING {
+        if record.phase != ROLLING_BACK {
+            // On a full disk only the removals below make room again, so go on
+            // without the note. All it adds is that an interruption of this
+            // very run is recognized.
+            match (deps.record_phase)(ROLLING_BACK) {
+                Ok(()) | Err(Error::Io { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if rollback_published(deps, home, &record, &transaction).is_err() {
+            return Err(Error::Usage {
+                message: "transaction-owned paths changed; refusing rollback",
+            });
+        }
+        (deps.record_phase)(RESTORING)?;
     }
     (deps.restore_backups)(&record.backup)?;
-    std::fs::remove_dir_all(&transaction).map_err(|source| Error::Io {
-        context: "remove transaction",
-        source,
-    })?;
-    Ok(())
+    crate::init_client_transaction::retire_transaction(&transaction)
 }
 
 #[cfg(test)]

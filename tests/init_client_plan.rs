@@ -52,6 +52,11 @@ fn private_dir(path: &Path) -> dot::Result<()> {
     })
 }
 
+/// No path of this transaction was published yet.
+fn unpublished(_: &str) -> bool {
+    false
+}
+
 fn present(
     target: &Path,
     kind: &str,
@@ -368,6 +373,7 @@ fn move_conflicts_parks_live_tree() {
         &backup,
         &home,
         &present,
+        &unpublished,
         &private_dir,
         &mut cache,
     )
@@ -396,6 +402,7 @@ fn move_conflicts_parks_live_tree() {
         &backup,
         &home,
         &present,
+        &unpublished,
         &private_dir,
         &mut cache,
     )
@@ -416,6 +423,7 @@ fn move_conflicts_refuses() {
         &backup,
         &home,
         &present,
+        &unpublished,
         &private_dir,
         &mut cache,
     )
@@ -427,6 +435,7 @@ fn move_conflicts_refuses() {
             &backup,
             &home,
             &present,
+            &unpublished,
             &private_dir,
             &mut cache
         )
@@ -443,7 +452,16 @@ fn move_conflicts_refuses() {
     let never = |_: &Path, _: &str, _: &str, _: &str, _: &str, _: &str, _: &str| false;
     let mut cache = MoveCache::default();
     assert!(
-        plan::move_conflicts(&manifest, &backup, &home, &never, &private_dir, &mut cache).is_err()
+        plan::move_conflicts(
+            &manifest,
+            &backup,
+            &home,
+            &never,
+            &unpublished,
+            &private_dir,
+            &mut cache
+        )
+        .is_err()
     );
     assert_eq!(shape(&home.join("file1")), Some(b"tampered\n".to_vec()));
 
@@ -461,6 +479,7 @@ fn move_conflicts_refuses() {
             &backup,
             &home,
             &present,
+            &unpublished,
             &private_dir,
             &mut cache
         )
@@ -484,6 +503,7 @@ fn move_conflicts_refuses() {
             &backup,
             &home,
             &present,
+            &unpublished,
             &fail_private,
             &mut MoveCache::default()
         )
@@ -516,6 +536,7 @@ fn move_conflicts_refuses_a_live_file_rewritten_after_snapshot() {
         &backup,
         &home,
         &matches,
+        &unpublished,
         &private_dir,
         &mut MoveCache::default(),
     );
@@ -633,6 +654,7 @@ fn move_conflicts_record_rows() {
             &backup,
             &home,
             &recorder.matcher(),
+            &unpublished,
             &private_dir,
             &mut MoveCache::default(),
         );
@@ -725,18 +747,23 @@ fn restore_backups_gates_and_refusals() {
     write(&changed, "file1", b"tampered\n");
     write(&changed, "manifest", row("file1").as_bytes());
     let never = |_: &Path, _: &str, _: &str, _: &str, _: &str, _: &str, _: &str| false;
-    assert!(
-        plan::restore_backups(&changed, dir.path(), &never, &mut MoveCache::default()).is_err()
-    );
+    // Only the user can settle a refusal, so it names the path.
+    let refusal = |backup: &Path, matches: &plan::StateMatches<'_>| {
+        plan::restore_backups(backup, dir.path(), matches, &mut MoveCache::default())
+            .expect_err("restore")
+            .to_string()
+    };
+    let text = refusal(&changed, &never);
+    assert!(text.ends_with("/changed/file1"), "{text}");
     assert_eq!(shape(&changed.join("file1")), Some(b"tampered\n".to_vec()));
 
     let occupied = dir.path().join("occupied");
     write(&occupied, "file1", b"stash\n");
     write(&occupied, "manifest", row("file1").as_bytes());
     write(dir.path(), "file1", b"squatter\n");
-    assert!(
-        plan::restore_backups(&occupied, dir.path(), &present, &mut MoveCache::default()).is_err()
-    );
+    let text = refusal(&occupied, &present);
+    let live = dir.path().join("file1").display().to_string();
+    assert!(text.ends_with(&live), "{text}");
     assert_eq!(shape(&occupied.join("file1")), Some(b"stash\n".to_vec()));
     assert_eq!(
         shape(&dir.path().join("file1")),
@@ -884,4 +911,75 @@ fn publish_completed_refuses() {
         .is_err()
     );
     assert_eq!(shape(completed.parent().expect("root")), None);
+}
+
+#[test]
+fn move_conflicts_accepts_its_own_publication() {
+    let dir = TempDir::new("move-published").expect("fixture");
+    let home = dir.path().join("home");
+    write(&home, "file1", b"repository\n");
+    let manifest = write(dir.path(), "manifest", row("file1").as_bytes());
+    let backup = dir.path().join("backup");
+    write(&backup, "file1", b"user\n");
+    let run = |journaled: &dyn Fn(&str) -> bool| {
+        plan::move_conflicts(
+            &manifest,
+            &backup,
+            &home,
+            &present,
+            journaled,
+            &private_dir,
+            &mut MoveCache::default(),
+        )
+    };
+    assert!(run(&unpublished).is_err(), "an unknown file is not ours");
+    run(&|path| path == "file1").expect("published by this transaction");
+    assert_eq!(shape(&home.join("file1")), Some(b"repository\n".to_vec()));
+    assert_eq!(shape(&backup.join("file1")), Some(b"user\n".to_vec()));
+}
+
+#[test]
+fn move_conflicts_needs_the_backup_before_trusting_the_journal() {
+    // The user's file must be in the backup, whatever the journal says.
+    let dir = TempDir::new("move-unsaved").expect("fixture");
+    let home = dir.path().join("home");
+    write(&home, "file1", b"changed\n");
+    let manifest = write(dir.path(), "manifest", row("file1").as_bytes());
+    let never = |_: &Path, _: &str, _: &str, _: &str, _: &str, _: &str, _: &str| false;
+    let result = plan::move_conflicts(
+        &manifest,
+        &dir.path().join("backup"),
+        &home,
+        &never,
+        &|_| true,
+        &private_dir,
+        &mut MoveCache::default(),
+    );
+    assert!(result.is_err());
+    assert_eq!(shape(&home.join("file1")), Some(b"changed\n".to_vec()));
+}
+
+#[test]
+fn move_conflicts_finishes_an_interrupted_manifest_copy() {
+    let whole = row("file1");
+    for cut in [0, whole.len() / 2] {
+        let dir = TempDir::new("move-cut-manifest").expect("fixture");
+        let home = dir.path().join("home");
+        write(&home, "file1", b"user\n");
+        let manifest = write(dir.path(), "manifest", whole.as_bytes());
+        let backup = dir.path().join("backup");
+        let stored = write(&backup, "manifest", &whole.as_bytes()[..cut]);
+        plan::move_conflicts(
+            &manifest,
+            &backup,
+            &home,
+            &present,
+            &unpublished,
+            &private_dir,
+            &mut MoveCache::default(),
+        )
+        .expect("resume");
+        assert_eq!(shape(&stored), Some(whole.clone().into_bytes()));
+        assert_eq!(shape(&backup.join("file1")), Some(b"user\n".to_vec()));
+    }
 }

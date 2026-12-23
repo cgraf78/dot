@@ -301,6 +301,64 @@ fn as_arg(path: &Path) -> &std::ffi::OsStr {
     path.as_os_str()
 }
 
+/// Exact bytes of the stage identity marker for one run.
+fn stage_identity_body(nonce: &str, commit: &str, identity: &str) -> Vec<u8> {
+    let mut body = STAGE_HEADER.to_vec();
+    body.extend_from_slice(format!("nonce={nonce}\n").as_bytes());
+    body.extend_from_slice(format!("commit={commit}\n").as_bytes());
+    body.extend_from_slice(format!("identity={identity}\n").as_bytes());
+    body
+}
+
+/// Whether the stage `container` was interrupted before its identity marker
+/// was complete: it holds nothing, or only a marker that stops short. The
+/// marker comes before the clone, so such a container has no content yet and
+/// may be finished by a resume or removed by a rollback.
+pub fn stage_identity_unfinished(
+    container: &Path,
+    nonce: &str,
+    commit: &str,
+    identity: &str,
+) -> bool {
+    let marker = stage_marker(container);
+    let body = stage_identity_body(nonce, commit, identity);
+    is_real_dir(container)
+        && std::fs::read_dir(container)
+            .is_ok_and(|mut items| items.all(|item| item.is_ok_and(|item| item.path() == marker)))
+        && (!exists_lexical(&marker)
+            || is_real_file(&marker)
+                && std::fs::read(&marker)
+                    .is_ok_and(|bytes| bytes.len() < body.len() && body.starts_with(&bytes)))
+}
+
+/// Remove the lock files a killed `git` left in this run's own repository.
+/// Git never expires them, so each would fail every later attempt. The caller
+/// holds the update lock and has checked the generation marker, and before the
+/// checkout is committed only a `git` that outlived its killed `dot` could
+/// still write there. At worst the two collide, this attempt fails, and the
+/// next one repairs it.
+fn clear_stale_locks(git_dir: &Path, branch: &str) -> Result<()> {
+    for name in [
+        "config.lock".to_owned(),
+        "index.lock".to_owned(),
+        "HEAD.lock".to_owned(),
+        "packed-refs.lock".to_owned(),
+        format!("refs/heads/{branch}.lock"),
+        format!("refs/remotes/origin/{branch}.lock"),
+    ] {
+        match std::fs::remove_file(git_dir.join(name)) {
+            Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
+                return Err(Error::Io {
+                    context: "remove stale git lock",
+                    source,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// `_dot_init_stage_git`: clone the locked branch into the
 /// backup-root stage (or adopt the live or staged checkout when its
 /// generation already matches) and journal the run through
@@ -316,13 +374,12 @@ pub fn stage_git(inputs: &GitStageInputs<'_>, deps: &GitStageDeps<'_>) -> Result
     let repo = staged_repo(&container);
 
     (deps.ensure_private_dir)(inputs.backup)?;
-    if !exists_lexical(&container) {
+    if !exists_lexical(&container)
+        || stage_identity_unfinished(&container, inputs.nonce, inputs.commit, inputs.identity)
+    {
         crate::cancellation::check_mutation()?;
         (deps.ensure_private_dir)(&container)?;
-        let mut body = STAGE_HEADER.to_vec();
-        body.extend_from_slice(format!("nonce={}\n", inputs.nonce).as_bytes());
-        body.extend_from_slice(format!("commit={}\n", inputs.commit).as_bytes());
-        body.extend_from_slice(format!("identity={}\n", inputs.identity).as_bytes());
+        let body = stage_identity_body(inputs.nonce, inputs.commit, inputs.identity);
         crate::cancellation::check_mutation()?;
         std::fs::write(&marker, &body).map_err(|source| Error::Io {
             context: "write stage identity marker",
@@ -372,6 +429,7 @@ pub fn stage_git(inputs: &GitStageInputs<'_>, deps: &GitStageDeps<'_>) -> Result
                 message: "live git directory is a foreign generation",
             });
         }
+        clear_stale_locks(inputs.git_dir, inputs.branch)?;
         (deps.configure_metadata_modes)(inputs.git_dir)?;
         (deps.set_git_identity)(inputs.git_dir)?;
         (deps.record_phase)(inputs.record, "git-staged")?;
@@ -379,6 +437,7 @@ pub fn stage_git(inputs: &GitStageInputs<'_>, deps: &GitStageDeps<'_>) -> Result
     }
     if exists_lexical(&repo) {
         if (deps.generation_matches)(&repo) {
+            clear_stale_locks(&repo, inputs.branch)?;
             (deps.configure_metadata_modes)(&repo)?;
             (deps.set_git_identity)(&repo)?;
             (deps.record_phase)(inputs.record, "git-staged")?;

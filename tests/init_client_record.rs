@@ -168,6 +168,8 @@ fn read_record_all_phases() {
         "publishing",
         "checkout",
         "complete",
+        "rolling-back",
+        "restoring",
     ] {
         let f = Fix::new(phase);
         f.write(phase);
