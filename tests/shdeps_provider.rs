@@ -538,6 +538,9 @@ case ${1:-} in
     printf 'force=%s quiet=%s nested=%s jobs=%s\n' \
       "${SHDEPS_FORCE:-0}" "${SHDEPS_QUIET:-0}" "${SHDEPS_NESTED:-0}" "${SHDEPS_JOBS:-unset}" \
       >"$DOT_TEST_PROVIDER_RECORD"
+    if [[ ${DOT_TEST_PROVIDER_RECORD_TTL:-0} == 1 ]]; then
+      printf 'ttl=%s\n' "${SHDEPS_SELF_UPDATE_TTL:-unset}" >>"$DOT_TEST_PROVIDER_RECORD"
+    fi
     if [[ ${DOT_TEST_PROVIDER_RECORD_PATH:-0} == 1 ]]; then
       printf 'path=%s\n' "${PATH%%:*}" >>"$DOT_TEST_PROVIDER_RECORD"
     fi
@@ -3741,6 +3744,31 @@ fn bootstrap_failure_retries_once_with_refresh() {
         std::fs::read(&bootstraps).expect("bootstrap record"),
         b"0 0\n0 1\n",
         "ambient bootstrap force must be scrubbed, retry must refresh once"
+    );
+}
+
+#[test]
+fn latest_policy_checks_via_provider_not_bootstrap_reinstall() {
+    let rust = Fixture::new("shdeps-provider-latest-ttl");
+    let bootstraps = rust.home.join("provider-bootstraps");
+    let output = rust
+        .command()
+        .env("DOT_SHDEPS_UPDATE_POLICY", "latest")
+        .env("DOT_TEST_PROVIDER_BOOTSTRAP_RECORD", &bootstraps)
+        .env("DOT_TEST_PROVIDER_RECORD_TTL", "1")
+        .output()
+        .expect("latest update");
+    assert_cli(&output, 0, CHANGED, b"");
+    assert_eq!(
+        std::fs::read(&bootstraps).expect("bootstrap record"),
+        b"0 0\n",
+        "latest must not force a bootstrap reinstall"
+    );
+    assert!(
+        std::fs::read(rust.home.join("provider-record"))
+            .expect("provider record")
+            .ends_with(b"ttl=0\n"),
+        "latest must zero the provider self-update TTL"
     );
 }
 
