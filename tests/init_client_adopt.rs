@@ -213,7 +213,6 @@ fn run_adopt(
     let transaction_cache = RefCell::new(dot::temp::MoveCache::default());
     let publish_transaction = |stage: &Path, transaction: &Path| {
         dot::init_client_transaction::publish_transaction(
-            Path::new(env!("CARGO_MANIFEST_DIR")),
             stage,
             transaction,
             &mut transaction_cache.borrow_mut(),

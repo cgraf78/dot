@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use crate::cleanup::Registry;
+use crate::digest::ObjectFormat;
 use crate::log::Log;
 use crate::repos_base::run_git;
 use crate::repos_overlays::init_safe_relative_path;
@@ -21,7 +22,7 @@ use crate::repos_pull_queries::{
 };
 use crate::temp::{
     MoveCache, TMP_RETRIES, apply_git_metadata_modes, apply_tracked_file_mode, apply_umask_ceiling,
-    file_digest, file_text_digest, move_noreplace_cached, random_suffix,
+    move_noreplace_cached, random_suffix,
 };
 
 /// `git -C root` prefix for the staged helpers.
@@ -39,9 +40,8 @@ fn is_clone_oid(oid: &str) -> bool {
     (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Link-target bytes for `hash-object --stdin`, like command
-/// substitution stripping every trailing newline before the target
-/// reaches git.
+/// Link-target bytes to hash, like command substitution stripping every
+/// trailing newline.
 fn link_bytes(target: &Path) -> Option<Vec<u8>> {
     let raw = std::fs::read_link(target).ok()?;
     let mut bytes = raw.as_os_str().as_bytes();
@@ -80,6 +80,9 @@ pub fn cloned_overlay_path_modes(
         }
     }
     let target = root_path.join(relative);
+    let Some(format) = ObjectFormat::of(oid) else {
+        return false;
+    };
     if mode == "120000" {
         if !target.is_symlink() {
             return false;
@@ -88,19 +91,23 @@ pub fn cloned_overlay_path_modes(
             Some(bytes) => bytes,
             None => return false,
         };
-        return file_text_digest(root_path, &bytes).is_ok_and(|digest| digest == oid);
+        return format.blob_id(&bytes) == oid;
     }
     if !target.is_file() || target.is_symlink() {
         return false;
     }
-    match file_digest(root_path, &target) {
-        Ok(digest) if digest == oid => {}
-        _ => return false,
+    let matches = || {
+        format
+            .file_blob_id(&target)
+            .is_ok_and(|digest| digest == oid)
+    };
+    if !matches() {
+        return false;
     }
     if apply_tracked_file_mode(&target, mode, mask).is_err() {
         return false;
     }
-    file_digest(root_path, &target).is_ok_and(|digest| digest == oid)
+    matches()
 }
 
 /// Parse one NUL-terminated `ls-tree` record into

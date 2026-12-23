@@ -270,13 +270,8 @@ pub fn backup_pull_conflicts(
 
     if !failed {
         for adoption in &adoptions {
-            if commit_quarantined_link(
-                inputs.source_root,
-                &adoption.parked,
-                &adoption.stage,
-                &adoption.expected,
-            )
-            .is_err()
+            if commit_quarantined_link(&adoption.parked, &adoption.stage, &adoption.expected)
+                .is_err()
             {
                 failed = true;
                 break;
@@ -300,7 +295,6 @@ pub fn backup_pull_conflicts(
             }
             let restored = tool.as_ref().is_some_and(|tool| {
                 restore_quarantined_link(
-                    inputs.source_root,
                     &adoption.physical,
                     &adoption.parked,
                     &adoption.stage,
@@ -327,8 +321,6 @@ pub fn backup_pull_conflicts(
                         manifest: inputs.manifest,
                         legacy_manifest: inputs.legacy_manifest,
                         euid: inputs.euid,
-                        source_root: inputs.source_root,
-                        tmp: inputs.tmp,
                         tool,
                     })
                 });

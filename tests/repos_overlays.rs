@@ -279,7 +279,7 @@ fn replacement_identity_pins_file_and_symlink_generations_and_rejects_other_type
         &root.join("newline-link"),
         &root.join("dangling"),
     ] {
-        let identity = repos_overlays::replacement_identity(root, path).expect("identity");
+        let identity = repos_overlays::replacement_identity(path).expect("identity");
         assert_eq!(
             identity.split(':').count(),
             5,
@@ -287,17 +287,17 @@ fn replacement_identity_pins_file_and_symlink_generations_and_rejects_other_type
             path.display()
         );
     }
-    let newline = repos_overlays::replacement_identity(root, &root.join("newline-link")).unwrap();
+    let newline = repos_overlays::replacement_identity(&root.join("newline-link")).unwrap();
     assert_eq!(
         newline.rsplit(':').next().unwrap(),
-        dot::temp::file_text_digest(root, b"file").unwrap()
+        dot::temp::text_digest(b"file")
     );
     assert_ne!(
         newline.rsplit(':').next().unwrap(),
-        dot::temp::file_text_digest(root, b"file\n").unwrap()
+        dot::temp::text_digest(b"file\n")
     );
-    assert!(repos_overlays::replacement_identity(root, &root.join("directory")).is_err());
-    assert!(repos_overlays::replacement_identity(root, &root.join("missing")).is_err());
+    assert!(repos_overlays::replacement_identity(&root.join("directory")).is_err());
+    assert!(repos_overlays::replacement_identity(&root.join("missing")).is_err());
 }
 
 fn quarantine(root: &Path, target: &str) -> (PathBuf, PathBuf, PathBuf) {
@@ -322,7 +322,7 @@ fn quarantined_restore_preserves_exact_and_dangling_links_and_fails_closed_on_ra
             "missing-target".into()
         };
         let (physical, parked, slot) = quarantine(root, &target);
-        let expected = repos_overlays::replacement_identity(root, &parked).unwrap();
+        let expected = repos_overlays::replacement_identity(&parked).unwrap();
         if case == "destination-won" {
             stage(root, "physical", b"user\n");
         }
@@ -333,9 +333,8 @@ fn quarantined_restore_preserves_exact_and_dangling_links_and_fails_closed_on_ra
         };
         let mut moves = dot::temp::MoveCache::default();
         let tool = moves.tool().unwrap();
-        let result = repos_overlays::restore_quarantined_link(
-            root, &physical, &parked, &slot, supplied, &tool,
-        );
+        let result =
+            repos_overlays::restore_quarantined_link(&physical, &parked, &slot, supplied, &tool);
         let success = matches!(case, "exact" | "dangling");
         assert_eq!(result.is_ok(), success, "case {case}");
         if success {
@@ -359,9 +358,9 @@ fn quarantined_commit_removes_only_the_authorized_parked_generation() {
         let scope = TempDir::new("overlay-quarantine-commit").unwrap();
         let root = scope.path();
         let (_, parked, slot) = quarantine(root, "target");
-        let expected = repos_overlays::replacement_identity(root, &parked).unwrap();
+        let expected = repos_overlays::replacement_identity(&parked).unwrap();
         let supplied = if case == "exact" { &expected } else { "wrong" };
-        let result = repos_overlays::commit_quarantined_link(root, &parked, &slot, supplied);
+        let result = repos_overlays::commit_quarantined_link(&parked, &slot, supplied);
         assert_eq!(result.is_ok(), case == "exact");
         assert_eq!(parked.symlink_metadata().is_ok(), case != "exact");
         assert_eq!(slot.exists(), case != "exact");
@@ -419,25 +418,6 @@ fn local_source_and_entry_revalidation_report_stable_literal_failures() {
         )
         .is_err()
     );
-}
-
-#[test]
-fn hash_object_pins_stdin_empty_and_filter_free_file_bytes() {
-    let scope = TempDir::new("overlay-hash-object").unwrap();
-    let file = stage(scope.path(), "file", b"hash me\n");
-    let hello = repos_overlays::replacement_hash_object(scope.path(), &["--stdin"], Some(b"hello"))
-        .unwrap();
-    let empty =
-        repos_overlays::replacement_hash_object(scope.path(), &["--stdin"], Some(b"")).unwrap();
-    let file_hash = repos_overlays::replacement_hash_object(
-        scope.path(),
-        &["--no-filters", "--", file.to_str().unwrap()],
-        None,
-    )
-    .unwrap();
-    assert_eq!(hello, "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0");
-    assert_eq!(empty, "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
-    assert_eq!(file_hash, "0755c4d6308bfcba3e764535737ecc47c30cb26b");
 }
 
 fn restore_repo(root: &Path) {

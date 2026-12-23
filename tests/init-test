@@ -59,8 +59,11 @@ home=$REPLY
 state=$DOT_TEST_TMP/nonmain-state
 # The `mv` spelling is a property of the host, so an init probes it once,
 # however many files it moves. A probe per move used to dominate a first
-# init: even this one-path tree made 18. This logging `mv` counts them.
+# init: even this one-path tree made 18. This logging `mv` counts them. Content
+# hashes used to start a Git process each, about twelve per file, so the logging
+# `git` counts those.
 real_mv=$(type -P mv)
+real_git=$(type -P git)
 move_probe_bin=$DOT_TEST_TMP/move-probe-bin
 move_probe_log=$DOT_TEST_TMP/move-probes
 mkdir -p "$move_probe_bin"
@@ -70,9 +73,16 @@ cat >"$move_probe_bin/mv" <<'MV'
 case $* in *dot-move-tools-*) printf 'probe\n' >>"${DOT_TEST_MOVE_PROBES:?}" ;; esac
 exec "${DOT_TEST_REAL_MV:?}" "$@"
 MV
-chmod 0755 "$move_probe_bin/mv"
+cat >"$move_probe_bin/git" <<'GIT'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${DOT_TEST_GIT_CALLS:?}"
+exec "${DOT_TEST_REAL_GIT:?}" "$@"
+GIT
+chmod 0755 "$move_probe_bin/mv" "$move_probe_bin/git"
+git_call_log=$DOT_TEST_TMP/init-git-calls
 PATH="$move_probe_bin:$PATH" DOT_TEST_REAL_MV=$real_mv \
   DOT_TEST_MOVE_PROBES=$move_probe_log \
+  DOT_TEST_REAL_GIT=$real_git DOT_TEST_GIT_CALLS=$git_call_log \
   run_dot "$home" "$state" init --yes "file://$origin" >/dev/null
 move_probes=$(wc -l <"$move_probe_log")
 ((move_probes > 0)) || fail 'the logging mv saw no probe'
@@ -80,6 +90,10 @@ move_probes=$(wc -l <"$move_probe_log")
 # `mv` needs a second try per probe.
 ((move_probes <= 4)) ||
   fail "init probed mv $move_probes times instead of once per engine"
+grep -q 'fetch\|clone' "$git_call_log" || fail 'the logging git saw no fetch'
+if grep -q 'hash-object' "$git_call_log"; then
+  fail "init started Git to hash content: $(grep -c 'hash-object' "$git_call_log") times"
+fi
 assert_eq hello "$(<"$home/.testrc")" 'non-main checkout content'
 assert_eq false "$(git --git-dir="$home/.dotfiles" config core.bare)" \
   'canonical client is non-bare'
@@ -275,9 +289,9 @@ backup=$(find "$conflict_home/.dot-backup" -type f -name .bashrc -print -quit)
 assert_eq local "$(<"$backup")" 'conflict backup preserves prior bytes'
 
 # Initialization must not depend on a client-owned Git wrapper. A prior client
-# generation can move the wrapper's helper while the transaction is still
-# hashing later conflicts, so every init phase must retain one ordinary host
-# Git selected outside HOME and this Dot checkout.
+# generation's helper can move into the backup before the transaction is done
+# with Git, so every init phase must retain one ordinary host Git selected
+# outside HOME and this Dot checkout.
 fixture_repo host-git main \
   .local/lib/dotfiles/launcher-real.sh $': managed helper\n' 100644 \
   .local/lib/dotfiles/tests/README.md $'managed test docs\n' 100644
@@ -328,7 +342,8 @@ set -e
   fail 'failure fixture unexpectedly completed initialization'
 assert_eq 'called without helper' "$(<"$host_git_failure_marker")" \
   'failure fixture reached the moved-helper boundary'
-assert_contains 'phase=backing-up' \
+# The staging clone is the first Git command after the backups.
+assert_contains 'phase=git-staging' \
   "$(<"$host_git_state/dot/init/transaction/record")" \
   'failure fixture retained a resumable transaction'
 

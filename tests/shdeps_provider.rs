@@ -1442,6 +1442,11 @@ fn normalize_elapsed(bytes: &[u8]) -> Vec<u8> {
         let elapsed = elapsed_range(body);
         if let Some(range) = elapsed {
             out.extend_from_slice(&body[..range.start]);
+            // Rows right-align the time in a padded column, so on a busy host
+            // every digit after the first took the place of one space.
+            if body[..range.start].ends_with(b"  ") {
+                out.extend(std::iter::repeat_n(b' ', range.len() - 1));
+            }
             out.push(b'N');
             out.extend_from_slice(&body[range.end..]);
         } else {
@@ -2418,6 +2423,30 @@ fn assert_provider_signal(
         provider.process.identity.clone(),
         descendant.process.identity.clone(),
     )
+}
+
+#[test]
+fn elapsed_times_of_any_width_normalize_alike() {
+    for (row, want) in [
+        (
+            "[2/4] Tools      ok       done      7s\n",
+            "[2/4] Tools      ok       done      Ns\n",
+        ),
+        (
+            "[2/4] Tools      ok       done     12s\n",
+            "[2/4] Tools      ok       done      Ns\n",
+        ),
+        (
+            "[2/4] Tools      ok       done    123s\n",
+            "[2/4] Tools      ok       done      Ns\n",
+        ),
+        ("Done in 153s.\n", "Done in Ns.\n"),
+    ] {
+        assert_eq!(
+            String::from_utf8_lossy(&normalize_elapsed(row.as_bytes())),
+            want
+        );
+    }
 }
 
 const CHANGED: &[u8] =

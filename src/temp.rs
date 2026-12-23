@@ -2,9 +2,8 @@
 //! probes, private-file validation, umask-bounded modes, sanitized Git,
 //! content digests, and no-replace moves.
 //!
-//! Content hashes come from `git hash-object` (Git is already a required
-//! engine dependency), moves go through the `mv` binary with a
-//! `-nT`/`-nh` capability probe (GNU and BSD `mv` differ on late
+//! Content hashes are Git blob IDs (see [`crate::digest`]), moves go
+//! through the `mv` binary with a `-nT`/`-nh` capability probe (GNU and BSD `mv` differ on late
 //! directories), and the process umask is read without mutating process
 //! state. Callers thread `source_root`, the umask, and a [`MoveCache`]
 //! explicitly so tests can pin every knob without process-global
@@ -19,6 +18,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
+use crate::digest::ObjectFormat;
 use crate::errors::{Error, Result};
 
 fn cancellation_checkpoint() -> Result<()> {
@@ -509,123 +509,31 @@ pub(crate) fn bind_source_git(cmd: &mut std::process::Command, source_root: &Pat
     cmd.arg(source_root);
 }
 
-/// Run `git hash-object` under the sanitized binding; `stdin` feeds
-/// `--stdin` when present. Returns the raw hash line. Crate-visible
-/// for the `_overlay_replacement_hash_object` port, which is this
-/// same `_dot_hash_object` boundary under its overlay name.
-pub(crate) fn hash_object<S: AsRef<std::ffi::OsStr>>(
-    source_root: &Path,
-    args: &[S],
-    stdin: Option<&[u8]>,
-) -> Result<String> {
-    use std::process::Stdio;
-    // The subcommand lives here, not at the call sites: `sanitized_git`
-    // only builds the isolated `git -c/-C` prefix (like `_dot_sanitized_git`,
-    // which takes the subcommand as its first real argument).
-    let mut full: Vec<&std::ffi::OsStr> = vec![std::ffi::OsStr::new("hash-object")];
-    full.extend(args.iter().map(|arg| arg.as_ref()));
-    let mut cmd = sanitized_git(source_root, &full);
-    if stdin.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::null());
-    let output = match stdin {
-        Some(input) => crate::cleanup::run_session_output_with_input(
-            cmd,
-            input,
-            None,
-            crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
-            crate::cleanup::LingerPolicy::Detach,
-        ),
-        None => crate::cleanup::run_session_output(
-            cmd,
-            None,
-            crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
-            crate::cleanup::LingerPolicy::Detach,
-        ),
-    }
-    .map_err(|source| Error::Io {
-        context: "wait git hash-object",
-        source,
-    })?;
-    if !output.status.success() {
-        return Err(Error::Command {
-            command: "git hash-object".to_string(),
-            status: Some(output.status.to_string()),
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+/// Raw filter-free content hash of one file, as a SHA-1 blob ID.
+pub fn file_digest(path: &Path) -> Result<String> {
+    cancellation_checkpoint()?;
+    ObjectFormat::Sha1
+        .file_blob_id(path)
+        .map_err(|source| Error::Io {
+            context: "hash file content",
+            source,
+        })
 }
 
-/// `_dot_file_digest`: raw filter-free content hash of one file.
-pub fn file_digest(source_root: &Path, path: &Path) -> Result<String> {
-    hash_object(
-        source_root,
-        &[std::ffi::OsStr::new("--no-filters"), path.as_os_str()],
-        None,
-    )
+/// SHA-1 blob ID of in-memory bytes. It names journal entries and private
+/// stages, so it must stay stable between Dot versions and hosts.
+pub fn text_digest(text: &[u8]) -> String {
+    ObjectFormat::Sha1.blob_id(text)
 }
 
-/// `_dot_file_text_digest`: hash of short in-memory bytes, fed via
-/// `--stdin` exactly like `printf '%s' "$1" | _dot_hash_object --stdin`.
-pub fn file_text_digest(source_root: &Path, text: &[u8]) -> Result<String> {
-    hash_object(source_root, &[std::ffi::OsStr::new("--stdin")], Some(text))
+/// Whether two files hold the same content.
+pub fn files_equal(first: &Path, second: &Path) -> Result<bool> {
+    Ok(file_digest(first)? == file_digest(second)?)
 }
 
-/// Hash two files with one `git hash-object` call and report whether
-/// both digests are well-formed and equal (`_dot_files_equal`).
-pub fn files_equal(source_root: &Path, first: &Path, second: &Path) -> Result<bool> {
-    let output = hash_object(
-        source_root,
-        &[
-            std::ffi::OsStr::new("--no-filters"),
-            std::ffi::OsStr::new("--"),
-            first.as_os_str(),
-            second.as_os_str(),
-        ],
-        None,
-    )?;
-    Ok(hash_pair_equal(&output))
-}
-
-/// `_dot_stdin_matches_file`: hash piped bytes plus one file, then the
-/// same pair check.
-pub fn stdin_matches_file(source_root: &Path, stdin: &[u8], path: &Path) -> Result<bool> {
-    let output = hash_object(
-        source_root,
-        &[
-            std::ffi::OsStr::new("--no-filters"),
-            std::ffi::OsStr::new("--stdin"),
-            std::ffi::OsStr::new("--"),
-            path.as_os_str(),
-        ],
-        Some(stdin),
-    )?;
-    Ok(hash_pair_equal(&output))
-}
-
-/// `_dot_hash_pair_equal`: the `hash-object` output must be exactly two
-/// well-formed (40- or 64-hex) digests, one per line, and equal. The
-/// shell's `$(...)` strips trailing newlines, so `trim` mirrors the
-/// capture before splitting on the first newline; a second newline
-/// (three or more hashes) fails like the shell's `$second` check.
-pub fn hash_pair_equal(hashes: &str) -> bool {
-    fn is_sha(text: &str) -> bool {
-        // Lowercase only, like the shell's `[0-9a-f]` classes: git
-        // never emits uppercase, and crafted uppercase must fail.
-        (text.len() == 40 || text.len() == 64)
-            && text
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    }
-    let trimmed = hashes.trim_end_matches('\n');
-    let Some((first, second)) = trimmed.split_once('\n') else {
-        return false;
-    };
-    !second.contains('\n') && is_sha(first) && second == first
+/// Whether the file at `path` holds exactly `content`.
+pub fn content_matches_file(content: &[u8], path: &Path) -> Result<bool> {
+    Ok(file_digest(path)? == text_digest(content))
 }
 
 /// Which `mv` spelling moves without nesting into a late directory:

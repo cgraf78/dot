@@ -40,11 +40,14 @@ fn mode(p: &Path) -> String {
     format!("{:o}", temp::file_mode(p).unwrap())
 }
 fn git_init(p: &Path) {
+    git_init_with_format(p, "sha1");
+}
+fn git_init_with_format(p: &Path, format: &str) {
     std::fs::create_dir_all(p).unwrap();
     let s = dot_test_support::git()
         .arg("-C")
         .arg(p)
-        .args(["init", "-q", "-b", "main"])
+        .args(["init", "-q", "-b", "main", "--object-format", format])
         .status()
         .unwrap();
     assert!(s.success())
@@ -84,48 +87,33 @@ fn candidate_content_parity() {
     let p = h.join("file");
     std::fs::write(&p, b"data\n").unwrap();
     let oid = hash(&g.join(".git"), &p);
-    assert!(d::candidate_matches_git(
-        &g.join(".git"),
-        "ignored",
-        "100644",
-        &oid,
-        "file",
-        &h
-    ));
+    assert!(d::candidate_matches_git("100644", &oid, "file", &h));
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(!d::candidate_matches_git(
-        &g.join(".git"),
-        "ignored",
-        "100644",
-        &oid,
-        "file",
-        &h
-    ));
-    assert!(d::candidate_matches_git(
-        &g.join(".git"),
-        "ignored",
-        "100755",
-        &oid,
-        "file",
-        &h
-    ));
+    assert!(!d::candidate_matches_git("100644", &oid, "file", &h));
+    assert!(d::candidate_matches_git("100755", &oid, "file", &h));
     std::fs::write(&p, b"drift").unwrap();
-    assert!(!d::candidate_matches_git(
-        &g.join(".git"),
-        "ignored",
-        "100755",
-        &oid,
-        "file",
-        &h
-    ));
-    assert!(!d::candidate_matches_git(
-        &g.join(".git"),
-        "ignored",
-        "bad",
-        &oid,
-        "file",
-        &h
-    ));
+    assert!(!d::candidate_matches_git("100755", &oid, "file", &h));
+    assert!(!d::candidate_matches_git("bad", &oid, "file", &h));
+}
+#[test]
+fn candidate_content_matches_in_a_sha256_repository() {
+    let (_root, h) = fixture("delete-content-sha256");
+    let g = h.join("git");
+    git_init_with_format(&g, "sha256");
+    let p = h.join("file");
+    std::fs::write(&p, b"data\n").unwrap();
+    let oid = hash(&g.join(".git"), &p);
+    assert_eq!(oid.len(), 64);
+    assert!(d::candidate_matches_git("100644", &oid, "file", &h));
+    std::fs::write(&p, b"drift").unwrap();
+    assert!(!d::candidate_matches_git("100644", &oid, "file", &h));
+    // The link's own bytes are hashed, whether or not it resolves.
+    let target = h.join("target");
+    std::fs::write(&target, b"nowhere").unwrap();
+    let oid = hash(&g.join(".git"), &target);
+    symlink("nowhere", h.join("link")).unwrap();
+    assert!(d::candidate_matches_git("120000", &oid, "link", &h));
+    assert!(!d::candidate_matches_git("120000", &oid, "file", &h));
 }
 #[test]
 fn leaf_delete_parity() {
@@ -136,31 +124,11 @@ fn leaf_delete_parity() {
     std::fs::write(&p, b"data").unwrap();
     let oid = hash(&g.join(".git"), &p);
     let id = ident(&p);
-    assert!(d::leaf_delete_matches(
-        &p,
-        &id,
-        &g.join(".git"),
-        "ignored",
-        "100644",
-        &oid,
-        &h,
-        None
-    ));
-    assert!(!d::leaf_delete_matches(
-        &p,
-        "0:0",
-        &g.join(".git"),
-        "ignored",
-        "100644",
-        &oid,
-        &h,
-        None
-    ));
+    assert!(d::leaf_delete_matches(&p, &id, "100644", &oid, &h, None));
+    assert!(!d::leaf_delete_matches(&p, "0:0", "100644", &oid, &h, None));
     assert!(!d::leaf_delete_matches(
         &h.join("missing"),
         &id,
-        &g.join(".git"),
-        "ignored",
         "100644",
         &oid,
         &h,
@@ -321,7 +289,7 @@ fn parked_leaf_integration_parity() {
         &target,
         &park,
         "leaf",
-        &|p| d::leaf_delete_matches(p, &id, &g.join(".git"), "ignored", "100644", &oid, &h, None),
+        &|p| d::leaf_delete_matches(p, &id, "100644", &oid, &h, None),
         &mut c
     ));
     assert!(!target.exists() && !park.exists());
@@ -390,18 +358,7 @@ fn leaf_delete_survives_a_renumbered_device_only_for_an_older_leaf() {
     let (after, before) = around(born);
     let oid = hash(&g.join(".git"), &p);
     let id = renumbered(&p);
-    let leaf = |journaled| {
-        d::leaf_delete_matches(
-            &p,
-            &id,
-            &g.join(".git"),
-            "ignored",
-            "100644",
-            &oid,
-            &h,
-            journaled,
-        )
-    };
+    let leaf = |journaled| d::leaf_delete_matches(&p, &id, "100644", &oid, &h, journaled);
     assert!(leaf(after));
     assert!(!leaf(before));
     assert!(!leaf(None));

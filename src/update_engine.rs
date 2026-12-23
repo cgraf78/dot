@@ -332,8 +332,6 @@ fn snapshot_installed_links(
     if let Err(record) = repos_overlays::recover_replacements(
         inputs.manifest,
         inputs.euid,
-        inputs.source_root_git,
-        inputs.tmp,
         &inputs.dest.pwd,
         inputs.tool,
     ) {
@@ -947,8 +945,6 @@ fn restore_generation(
             manifest: inputs.manifest,
             legacy_manifest: inputs.legacy_manifest,
             euid: inputs.euid,
-            source_root: inputs.source_root_git,
-            tmp: inputs.tmp,
             tool: inputs.tool,
         },
     );
@@ -2159,8 +2155,6 @@ fn link_inputs<'a>(
         dest: inputs.dest,
         base: inputs.base,
         euid: inputs.euid,
-        source_root_git: inputs.source_root_git,
-        tmp: inputs.tmp,
         tool: inputs.tool,
         palette: inputs.palette,
         multibyte: inputs.multibyte,
@@ -4195,7 +4189,6 @@ fn quarantine_inputs(
         },
         context: inputs.dest.clone(),
         tool: inputs.tool.clone(),
-        source_root: inputs.source_root_git.to_path_buf(),
     }
 }
 

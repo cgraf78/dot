@@ -156,10 +156,8 @@ pub fn prepare_transaction(transaction: &Path) -> Result<PathBuf> {
 /// `_dot_init_transaction_stage_owned`: the stage is a real
 /// directory (never a symlink) owned by us with no group/other
 /// permission bits, and its marker is a 600 single-link file we own
-/// holding exactly [`PREPARATION_MARKER`]. `source_root` feeds the
-/// content hash (`_dot_source_git hash-object`), like every other
-/// [`temp::stdin_matches_file`] caller.
-pub fn transaction_stage_owned(source_root: &Path, stage: &Path) -> bool {
+/// holding exactly [`PREPARATION_MARKER`].
+pub fn transaction_stage_owned(stage: &Path) -> bool {
     if !stage.is_dir() || stage.is_symlink() {
         return false;
     }
@@ -181,7 +179,7 @@ pub fn transaction_stage_owned(source_root: &Path, stage: &Path) -> bool {
     if temp::private_control_file_validate(&marker).is_err() {
         return false;
     }
-    temp::stdin_matches_file(source_root, PREPARATION_MARKER, &marker).unwrap_or(false)
+    temp::content_matches_file(PREPARATION_MARKER, &marker).unwrap_or(false)
 }
 
 /// `_dot_init_recover_transaction_stages`: remove every
@@ -189,7 +187,7 @@ pub fn transaction_stage_owned(source_root: &Path, stage: &Path) -> bool {
 /// forged or foreign stages stay put. Only a failed removal fails,
 /// like the shell's `rm -rf ... || return 1`; an unreadable parent
 /// matches the shell's nullglob-empty expansion and succeeds.
-pub fn recover_transaction_stages(source_root: &Path, transaction: &Path) -> bool {
+pub fn recover_transaction_stages(transaction: &Path) -> bool {
     let parent = match transaction
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -217,7 +215,7 @@ pub fn recover_transaction_stages(source_root: &Path, transaction: &Path) -> boo
             continue;
         }
         let stage = entry.path();
-        if !transaction_stage_owned(source_root, &stage) {
+        if !transaction_stage_owned(&stage) {
             continue;
         }
         if std::fs::remove_dir_all(&stage).is_err() {
@@ -233,13 +231,8 @@ pub fn recover_transaction_stages(source_root: &Path, transaction: &Path) -> boo
 /// replacing a late arrival, like `_dot_move_noreplace`. `cache`
 /// carries the probed `mv` spelling, exactly as the file
 /// transaction publisher does.
-pub fn publish_transaction(
-    source_root: &Path,
-    stage: &Path,
-    transaction: &Path,
-    cache: &mut MoveCache,
-) -> bool {
-    if !transaction_stage_owned(source_root, stage) {
+pub fn publish_transaction(stage: &Path, transaction: &Path, cache: &mut MoveCache) -> bool {
+    if !transaction_stage_owned(stage) {
         return false;
     }
     // `[[ -f $stage/record && ! -L $stage/record ]]`: `-f` follows

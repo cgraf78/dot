@@ -35,6 +35,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
+use crate::digest::ObjectFormat;
 use crate::errors::{Error, Result};
 use crate::persisted_identity;
 use crate::repos_base;
@@ -321,7 +322,7 @@ fn live_generation(path: &Path) -> Result<(String, String)> {
 /// filter-free. Device and inode alone would miss an unlink-and-reuse
 /// race, so the before/after metadata recheck rejects a generation
 /// that changes while its fingerprint is being computed.
-pub fn replacement_identity(source_root: &Path, path: &Path) -> Result<String> {
+pub fn replacement_identity(path: &Path) -> Result<String> {
     let (identity, metadata) = live_generation(path)?;
     let kind = std::fs::symlink_metadata(path)
         .map_err(|source| Error::Io {
@@ -335,17 +336,14 @@ pub fn replacement_identity(source_root: &Path, path: &Path) -> Result<String> {
             source,
         })?;
         // `$(readlink)` strips every trailing newline before the
-        // target bytes reach `hash-object --stdin`.
+        // target bytes are hashed.
         let mut bytes = target.as_os_str().as_bytes();
         while let Some(rest) = bytes.strip_suffix(b"\n".as_slice()) {
             bytes = rest;
         }
-        temp::file_text_digest(source_root, bytes)?
+        temp::text_digest(bytes)
     } else if kind.is_file() {
-        // `_dot_source_git hash-object --no-filters -- path`: the
-        // `--` separator is unreachable for the absolute engine paths
-        // here, so [`temp::file_digest`] hashes identically.
-        temp::file_digest(source_root, path)?
+        temp::file_digest(path)?
     } else {
         return Err(Error::Usage {
             message: "replacement identity needs a file or symlink",
@@ -364,8 +362,8 @@ pub fn replacement_identity(source_root: &Path, path: &Path) -> Result<String> {
 /// `$(... 2>/dev/null || true)` reads a failed fingerprint as empty,
 /// which only matches a degenerate empty expectation — compare the
 /// same way instead of failing early.
-fn quarantined_unchanged(source_root: &Path, parked: &Path, expected: &str) -> Result<()> {
-    let actual = replacement_identity(source_root, parked).unwrap_or_default();
+fn quarantined_unchanged(parked: &Path, expected: &str) -> Result<()> {
+    let actual = replacement_identity(parked).unwrap_or_default();
     if actual != expected {
         return Err(Error::Usage {
             message: "quarantined link generation changed",
@@ -382,14 +380,13 @@ fn quarantined_unchanged(source_root: &Path, parked: &Path, expected: &str) -> R
 /// Move verification lstates like the shell, so a parked link whose
 /// target dangles still restores (its own identity verifies).
 pub fn restore_quarantined_link(
-    source_root: &Path,
     physical: &Path,
     parked: &Path,
     stage: &Path,
     expected: &str,
     tool: &temp::MoveTool,
 ) -> Result<()> {
-    quarantined_unchanged(source_root, parked, expected)?;
+    quarantined_unchanged(parked, expected)?;
     if std::fs::symlink_metadata(physical).is_ok() {
         return Err(Error::Usage {
             message: "quarantine destination reappeared",
@@ -407,13 +404,8 @@ pub fn restore_quarantined_link(
 /// `_overlay_commit_quarantined_link`: drop the parked generation
 /// once it still matches `expected`. Like `rm -f`, a missing parked
 /// link still removes; like `rmdir`, a non-empty stage fails loudly.
-pub fn commit_quarantined_link(
-    source_root: &Path,
-    parked: &Path,
-    stage: &Path,
-    expected: &str,
-) -> Result<()> {
-    quarantined_unchanged(source_root, parked, expected)?;
+pub fn commit_quarantined_link(parked: &Path, stage: &Path, expected: &str) -> Result<()> {
+    quarantined_unchanged(parked, expected)?;
     match std::fs::remove_file(parked) {
         Ok(()) => {}
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
@@ -454,10 +446,6 @@ pub struct RestoreInstalledInputs<'a> {
     pub legacy_manifest: &'a str,
     /// Caller uid for the private record writer.
     pub euid: u32,
-    /// Sanitized Git source root for fingerprints.
-    pub source_root: &'a Path,
-    /// Base for the legacy-hash throwaway repository.
-    pub tmp: &'a Path,
     /// Probed move tool.
     pub tool: &'a temp::MoveTool,
 }
@@ -517,8 +505,6 @@ fn restore_publish(
         inputs: inputs.dest,
         manifest: inputs.manifest,
         euid: inputs.euid,
-        source_root: inputs.source_root,
-        tmp: inputs.tmp,
         tool: inputs.tool,
     };
     if !publish_link(&link) {
@@ -559,7 +545,7 @@ fn restore_one(
             let mut replace_identity = None;
             let owned;
             if points_at(target) {
-                owned = match replacement_identity(inputs.source_root, dst_path) {
+                owned = match replacement_identity(dst_path) {
                     Ok(identity) => identity,
                     Err(_) => return false,
                 };
@@ -603,7 +589,7 @@ fn restore_one(
         if !tracked || !tracked_path_clean(inputs.base, rel) {
             return false;
         }
-        owned = match replacement_identity(inputs.source_root, dst_path) {
+        owned = match replacement_identity(dst_path) {
             Ok(identity) => identity,
             Err(_) => return false,
         };
@@ -736,9 +722,8 @@ impl QuarantineOutcome {
 }
 
 /// Owned inputs for [`quarantine_rollback_link`]: the installed-link
-/// snapshot, the destination environment, the probed move tool (the
-/// shell caches `DOT_MOVE_BIN`/`DOT_MOVE_MODE`), and the source root
-/// for the sanitized `hash-object` binding.
+/// snapshot, the destination environment, and the probed move tool (the
+/// shell caches `DOT_MOVE_BIN`/`DOT_MOVE_MODE`).
 #[derive(Debug, Clone)]
 pub struct QuarantineInputs {
     /// Installed managed links and their generations.
@@ -747,8 +732,6 @@ pub struct QuarantineInputs {
     pub context: DestinationInputs,
     /// Probed move tool.
     pub tool: temp::MoveTool,
-    /// Source root for the sanitized `hash-object` binding.
-    pub source_root: PathBuf,
 }
 
 /// `$(readlink)` bytes with every trailing newline stripped, or
@@ -832,7 +815,7 @@ pub fn quarantine_rollback_link(rel: &str, inputs: &QuarantineInputs) -> Quarant
     if !managed {
         return NotManaged;
     }
-    let expected = match replacement_identity(&inputs.source_root, physical) {
+    let expected = match replacement_identity(physical) {
         Ok(expected) => expected,
         Err(_) => return Unsafe,
     };
@@ -845,14 +828,14 @@ pub fn quarantine_rollback_link(rel: &str, inputs: &QuarantineInputs) -> Quarant
     if temp::move_noreplace_with(physical, &parked, &inputs.tool).is_err() {
         // The move reports failure, but a raced `mv` may still have
         // landed the source: only the fingerprint decides.
-        if replacement_identity(&inputs.source_root, &parked).unwrap_or_default() != expected {
-            if replacement_identity(&inputs.source_root, physical).unwrap_or_default() == expected {
+        if replacement_identity(&parked).unwrap_or_default() != expected {
+            if replacement_identity(physical).unwrap_or_default() == expected {
                 let _ = std::fs::remove_dir(&stage);
             }
             return Unsafe;
         }
     }
-    let stable = replacement_identity(&inputs.source_root, &parked).unwrap_or_default() == expected
+    let stable = replacement_identity(&parked).unwrap_or_default() == expected
         && std::fs::symlink_metadata(&parked).is_ok_and(|meta| meta.file_type().is_symlink())
         && readlink_stripped(&parked).is_some_and(|link| link == target.as_bytes())
         && matches!(
@@ -1652,13 +1635,8 @@ pub struct ReplaceRecord {
 /// `_overlay_replacement_record_path`: the record name for
 /// `destination` beside `manifest`. The derivation never fails —
 /// only a failed hash does.
-pub fn replacement_record_path(
-    destination: &str,
-    manifest: &str,
-    source_root: &Path,
-) -> Option<String> {
-    // `printf '%s' "$destination" | _overlay_replacement_hash_object --stdin`.
-    let hash = temp::file_text_digest(source_root, destination.as_bytes()).ok()?;
+pub fn replacement_record_path(destination: &str, manifest: &str) -> Option<String> {
+    let hash = temp::text_digest(destination.as_bytes());
     Some(format!("{manifest}.replace.{hash}"))
 }
 
@@ -1698,59 +1676,6 @@ fn stage_private_dir(tmp: &Path, prefix: &str) -> Option<PathBuf> {
     None
 }
 
-/// Feed `value` to `hash-object --stdin` inside the bare `repo`
-/// and return the trimmed hash line.
-fn hash_stdin_in(repo: &Path, value: &str) -> Option<String> {
-    replacement_hash_object(repo, &["--stdin"], Some(value.as_bytes()))
-}
-
-/// `_overlay_replacement_hash_object_format`: the exact Git hash of
-/// `value` under another object format, computed in a private
-/// throwaway bare repository. Only the two formats Git supports
-/// are accepted; the throwaway is always removed.
-pub fn replacement_hash_object_format(
-    object_format: &str,
-    value: &str,
-    tmp: &Path,
-) -> Option<String> {
-    if object_format != "sha1" && object_format != "sha256" {
-        return None;
-    }
-    let temporary = stage_private_dir(tmp, "dot-overlay-record-hash.")?;
-    // The subshell body as one closure so every path removes the
-    // throwaway and reports failure, like `status=1` does.
-    let outcome = (|| {
-        let format = format!("--object-format={object_format}");
-        let mut command = temp::sanitized_git(
-            tmp,
-            &[
-                "init",
-                "-q",
-                "--bare",
-                "--template=",
-                format.as_str(),
-                temporary.to_string_lossy().as_ref(),
-            ],
-        );
-        command
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let initialized =
-            crate::cleanup::run_session_status(command, crate::cleanup::LingerPolicy::Detach) == 0;
-        if !initialized {
-            return None;
-        }
-        let hash = hash_stdin_in(&temporary, value)?;
-        if hash.is_empty() {
-            return None;
-        }
-        Some(hash)
-    })();
-    let _ = std::fs::remove_dir_all(&temporary);
-    outcome
-}
-
 /// Lowercase hex only, like the shell `^[0-9a-f]{n}$` arms
 /// (uppercase never matches, unlike `is_ascii_hexdigit`).
 fn lower_hex(value: &str, len: usize) -> bool {
@@ -1769,7 +1694,6 @@ pub fn replacement_legacy_record_path_matches(
     destination: &str,
     current_hash: &str,
     manifest: &str,
-    tmp: &Path,
 ) -> bool {
     let prefix = format!("{manifest}.replace.");
     let suffix = match record.strip_prefix(prefix.as_str()) {
@@ -1781,17 +1705,9 @@ pub fn replacement_legacy_record_path_matches(
     if suffix.len() == current_hash.len() {
         return false;
     }
-    let object_format = if lower_hex(suffix, 40) {
-        "sha1"
-    } else if lower_hex(suffix, 64) {
-        "sha256"
-    } else {
-        return false;
-    };
     // The alternate hash derives from the destination itself,
     // so a same-length twin cannot collide.
-    replacement_hash_object_format(object_format, destination, tmp)
-        .is_some_and(|alternate| alternate == suffix)
+    ObjectFormat::of(suffix).is_some_and(|format| format.blob_id(destination.as_bytes()) == suffix)
 }
 
 /// `_overlay_replacement_generation_matches`: the live generation
@@ -1805,11 +1721,10 @@ pub fn replacement_generation_matches(
     path: &Path,
     expected: &str,
     identity_kind: &str,
-    source_root: &Path,
     journaled: Option<std::time::SystemTime>,
 ) -> bool {
     match identity_kind {
-        "content" => replacement_identity(source_root, path)
+        "content" => replacement_identity(path)
             .is_ok_and(|observed| fingerprint_matches(path, &observed, expected, journaled)),
         // Plain `stat` never takes `-L` in this domain: like the
         // content fingerprint's halves, the legacy pair is the
@@ -1908,13 +1823,7 @@ fn content_identity_shape(value: &str) -> bool {
 /// an empty remainder, absolute paths, a clean target, a shaped
 /// parent identity, a shaped expectation, the record-name binding
 /// (or its legacy proof), and the derived transaction path.
-pub fn replacement_read(
-    record: &Path,
-    manifest: &str,
-    euid: u32,
-    source_root: &Path,
-    tmp: &Path,
-) -> Option<ReplaceRecord> {
+pub fn replacement_read(record: &Path, manifest: &str, euid: u32) -> Option<ReplaceRecord> {
     if !private_regular_file(record, euid) {
         return None;
     }
@@ -1959,8 +1868,8 @@ pub fn replacement_read(
         return None;
     };
     // The record name binds the destination under the current
-    // hash; hashing failure fails like the shell `|| return 1`.
-    let current = temp::file_text_digest(source_root, destination.as_bytes()).ok()?;
+    // hash.
+    let current = temp::text_digest(destination.as_bytes());
     let expected_record = format!("{manifest}.replace.{current}");
     if record.as_os_str().as_bytes() != expected_record.as_bytes() {
         if identity_kind != ReplaceIdentityKind::Legacy {
@@ -1971,7 +1880,6 @@ pub fn replacement_read(
             destination,
             &current,
             manifest,
-            tmp,
         ) {
             return None;
         }
@@ -2197,12 +2105,10 @@ pub fn recover_replacement(
     record: &Path,
     manifest: &str,
     euid: u32,
-    source_root: &Path,
-    tmp: &Path,
     pwd: &str,
     tool: &temp::MoveTool,
 ) -> bool {
-    let fields = match replacement_read(record, manifest, euid, source_root, tmp) {
+    let fields = match replacement_read(record, manifest, euid) {
         Some(fields) => fields,
         None => return false,
     };
@@ -2241,7 +2147,6 @@ pub fn recover_replacement(
             &physical,
             &fields.expected,
             fields.identity_kind.as_str(),
-            source_root,
             fields.journaled,
         ) {
             return false;
@@ -2265,12 +2170,11 @@ pub fn recover_replacement(
             &previous,
             &fields.expected,
             fields.identity_kind.as_str(),
-            source_root,
             fields.journaled,
         ) {
             return false;
         }
-        let previous_identity = match replacement_identity(source_root, &previous) {
+        let previous_identity = match replacement_identity(&previous) {
             Ok(identity) => identity,
             Err(_) => return false,
         };
@@ -2280,8 +2184,7 @@ pub fn recover_replacement(
             }
             // `$(... || true)`: a failed recheck reads empty and
             // only matches a degenerate empty parked identity.
-            if replacement_identity(source_root, &physical).unwrap_or_default() != previous_identity
-            {
+            if replacement_identity(&physical).unwrap_or_default() != previous_identity {
                 return false;
             }
             return replacement_cleanup(record, &transaction, &fields.target);
@@ -2322,7 +2225,6 @@ pub fn recover_replacement(
         &physical,
         &fields.expected,
         fields.identity_kind.as_str(),
-        source_root,
         fields.journaled,
     ) || std::fs::symlink_metadata(&physical).is_ok_and(|meta| meta.file_type().is_symlink())
         && readlink_stripped(&physical).is_some_and(|link| link == fields.target.as_bytes())
@@ -2340,8 +2242,6 @@ pub fn recover_replacement(
 pub fn recover_replacements(
     manifest: &str,
     euid: u32,
-    source_root: &Path,
-    tmp: &Path,
     pwd: &str,
     tool: &temp::MoveTool,
 ) -> std::result::Result<(), String> {
@@ -2371,7 +2271,7 @@ pub fn recover_replacements(
         .unwrap_or_default();
     records.sort_by(|a, b| a.as_os_str().as_bytes().cmp(b.as_os_str().as_bytes()));
     for record in &records {
-        if !recover_replacement(record, manifest, euid, source_root, tmp, pwd, tool) {
+        if !recover_replacement(record, manifest, euid, pwd, tool) {
             return Err(record.to_string_lossy().into_owned());
         }
     }
@@ -2397,10 +2297,6 @@ pub struct PublishLinkInputs<'a> {
     pub manifest: &'a str,
     /// Caller uid for the private record writer.
     pub euid: u32,
-    /// Sanitized Git source root for fingerprints.
-    pub source_root: &'a Path,
-    /// Base for the legacy-hash throwaway repository.
-    pub tmp: &'a Path,
     /// Probed move tool.
     pub tool: &'a temp::MoveTool,
 }
@@ -2495,27 +2391,23 @@ fn publish_link_replace(
     let inputs = link.inputs;
     let manifest = link.manifest;
     let euid = link.euid;
-    let source_root = link.source_root;
-    let tmp = link.tmp;
     let tool = link.tool;
     let clean_stage = |stage: &Path| {
         let _ = std::fs::remove_dir(stage);
     };
     // `$(... || true)`: only a degenerate empty pin matches a
     // failed recheck, and pins are nonempty here.
-    if replacement_identity(source_root, Path::new(destination)).unwrap_or_default() != expected {
+    if replacement_identity(Path::new(destination)).unwrap_or_default() != expected {
         let _ = std::fs::remove_file(staged);
         clean_stage(stage);
         return false;
     }
-    let record = match replacement_record_path(destination, manifest, source_root) {
+    let record = match replacement_record_path(destination, manifest) {
         Some(record) => PathBuf::from(record),
         // Like the shell `|| return 1`, the stage leaks here.
         None => return false,
     };
-    if any_presence(&record)
-        && !recover_replacement(&record, manifest, euid, source_root, tmp, &inputs.pwd, tool)
-    {
+    if any_presence(&record) && !recover_replacement(&record, manifest, euid, &inputs.pwd, tool) {
         return false;
     }
     let physical_base = match physical.file_name() {
@@ -2555,12 +2447,12 @@ fn publish_link_replace(
     }
     let previous = transaction.join("previous");
     if temp::move_noreplace_with(physical, &previous, tool).is_err() {
-        let _ = recover_replacement(&record, manifest, euid, source_root, tmp, &inputs.pwd, tool);
+        let _ = recover_replacement(&record, manifest, euid, &inputs.pwd, tool);
         return false;
     }
     // A failed fingerprint aborts without recovery, like the
     // shell `|| return 1` (the parked generation stays).
-    let parked_identity = match replacement_identity(source_root, &previous) {
+    let parked_identity = match replacement_identity(&previous) {
         Ok(identity) => identity,
         Err(_) => return false,
     };
@@ -2572,7 +2464,7 @@ fn publish_link_replace(
         return false;
     }
     if temp::move_noreplace_with(&next, physical, tool).is_err() {
-        let _ = recover_replacement(&record, manifest, euid, source_root, tmp, &inputs.pwd, tool);
+        let _ = recover_replacement(&record, manifest, euid, &inputs.pwd, tool);
         return false;
     }
     if !(std::fs::symlink_metadata(physical).is_ok_and(|meta| meta.file_type().is_symlink())
@@ -2654,18 +2546,6 @@ pub fn local_inventory_entry_current(
 ) -> std::result::Result<(), String> {
     local_source_snapshot_matches(path, expected_root, expected_identity)?;
     crate::overlays::source_entry_validate(path, src, rel, expected_root, overlays, home)
-}
-
-/// `_overlay_replacement_hash_object`: `hash-object` behind the
-/// shared sanitized boundary (`_dot_hash_object` with its source
-/// root made explicit). `None` on any failure, like the
-/// `$(...) || return 1` call sites.
-pub fn replacement_hash_object<S: AsRef<std::ffi::OsStr>>(
-    source_root: &Path,
-    args: &[S],
-    stdin: Option<&[u8]>,
-) -> Option<String> {
-    temp::hash_object(source_root, args, stdin).ok()
 }
 
 /// Run one base `git` step, silenced like `2>/dev/null`: a

@@ -73,7 +73,6 @@ impl Fixture {
             snapshot,
             context: dest.clone(),
             tool: tool.clone(),
-            source_root: Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(),
         });
         let base = Base {
             topology: Topology::Ordinary,

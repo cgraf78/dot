@@ -622,15 +622,13 @@ fn lossy(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
 /// done and skips; otherwise the home path must hold the recorded
 /// state, the destination's parent is created, the destination must
 /// be absent, and the home path moves over with the exclusive
-/// same-filesystem rename both engines share. `source_root` feeds
-/// the manifest comparison, `state_matches` is the candidate lane's
+/// same-filesystem rename both engines share. `state_matches` is the candidate lane's
 /// predicate, `ensure_private_dir` is the transaction lane's
 /// provisioner, and `cache` backs the moves.
 pub fn move_conflicts(
     manifest: &Path,
     backup: &Path,
     home: &Path,
-    source_root: &Path,
     state_matches: &StateMatches<'_>,
     ensure_private_dir: &EnsurePrivateDir<'_>,
     cache: &mut temp::MoveCache,
@@ -649,7 +647,7 @@ pub fn move_conflicts(
                 source,
             },
         )?;
-    } else if !temp::files_equal(source_root, manifest, &stored).unwrap_or(false) {
+    } else if !temp::files_equal(manifest, &stored).unwrap_or(false) {
         return Err(Error::Usage {
             message: "conflict manifest changed",
         });

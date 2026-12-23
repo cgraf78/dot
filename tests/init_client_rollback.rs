@@ -1391,7 +1391,6 @@ fn parents_prepared_with_live_target_removes_it() {
 
 /// Bind rollback to the same native collaborators used by the production engine.
 fn native_deps<'a>(home: &'a Path, xdg: &'a Path, rec: &'a Rec) -> rb::RollbackDeps<'a> {
-    let source_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let home_text = home.to_str().expect("UTF-8 fixture home");
     let xdg_text = xdg.to_str().expect("UTF-8 fixture state root");
     let matched = |ok: bool, message: &'static str| {
@@ -1406,20 +1405,13 @@ fn native_deps<'a>(home: &'a Path, xdg: &'a Path, rec: &'a Rec) -> rb::RollbackD
             let path = path.to_str().ok_or(dot::Error::Usage {
                 message: "entry path is not UTF-8",
             })?;
-            entry::entry_intent(intent, mode, oid, path, home, &rec.nonce, source_root).map(
-                |found| {
-                    format!(
-                        "{}\t{}\t{}\t{}\t{}\t{}",
-                        found.phase,
-                        found.stage,
-                        found.dev,
-                        found.ino,
-                        found.next_dev,
-                        found.next_ino
-                    )
-                    .into_bytes()
-                },
-            )
+            entry::entry_intent(intent, mode, oid, path, home, &rec.nonce).map(|found| {
+                format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    found.phase, found.stage, found.dev, found.ino, found.next_dev, found.next_ino
+                )
+                .into_bytes()
+            })
         }),
         delete_park_path: Box::new(move |target, kind, key| {
             let key = std::str::from_utf8(key).map_err(|_| dot::Error::Usage {
@@ -1427,11 +1419,9 @@ fn native_deps<'a>(home: &'a Path, xdg: &'a Path, rec: &'a Rec) -> rb::RollbackD
             })?;
             delete::delete_park_path(target, kind, key, &rec.nonce)
         }),
-        remove_parked_leaf: Box::new(move |target, park, identity, git_dir, commit, mode, oid| {
+        remove_parked_leaf: Box::new(move |target, park, identity, _, _, mode, oid| {
             let verifier = |candidate: &Path| {
-                delete::leaf_delete_matches(
-                    candidate, identity, git_dir, commit, mode, oid, home, None,
-                )
+                delete::leaf_delete_matches(candidate, identity, mode, oid, home, None)
             };
             let mut cache = temp::MoveCache::default();
             matched(
@@ -1450,7 +1440,7 @@ fn native_deps<'a>(home: &'a Path, xdg: &'a Path, rec: &'a Rec) -> rb::RollbackD
                 message: "claim path is not UTF-8",
             })?;
             matched(
-                entry::stage_claim_matches(stage, kind, path, &rec.nonce, source_root),
+                entry::stage_claim_matches(stage, kind, path, &rec.nonce),
                 "stage claim does not match",
             )
         }),
@@ -1464,9 +1454,9 @@ fn native_deps<'a>(home: &'a Path, xdg: &'a Path, rec: &'a Rec) -> rb::RollbackD
         identity_matches: Box::new(|mode, path, recorded| {
             dot::persisted_identity::path_matches_mode(mode, path, recorded, None)
         }),
-        candidate_matches_git: Box::new(move |git_dir, commit, mode, oid, relative| {
+        candidate_matches_git: Box::new(move |_, _, mode, oid, relative| {
             matched(
-                delete::candidate_matches_git(git_dir, commit, mode, oid, relative, home),
+                delete::candidate_matches_git(mode, oid, relative, home),
                 "candidate does not match git",
             )
         }),
@@ -1474,13 +1464,13 @@ fn native_deps<'a>(home: &'a Path, xdg: &'a Path, rec: &'a Rec) -> rb::RollbackD
             let path = path.to_str().ok_or(dot::Error::Usage {
                 message: "claim path is not UTF-8",
             })?;
-            entry::stage_claim_remove(stage, kind, path, &rec.nonce, source_root)
+            entry::stage_claim_remove(stage, kind, path, &rec.nonce)
         }),
         parent_record: Box::new(move |transaction, parent| {
             let parent = parent.to_str().ok_or(dot::Error::Usage {
                 message: "parent path is not UTF-8",
             })?;
-            record::parent_record(transaction, parent, home, &rec.nonce, source_root).map(|found| {
+            record::parent_record(transaction, parent, home, &rec.nonce).map(|found| {
                 format!(
                     "{}\t{}\t{}\t{}\t{}",
                     found.phase, found.stage, found.dev, found.ino, found.mode

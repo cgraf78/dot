@@ -66,6 +66,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use crate::errors::{Error, Result};
+use crate::temp;
 
 /// Stage directory mode the publish family requires: the shell's
 /// literal `700` argument on every private-directory gate below.
@@ -369,50 +370,6 @@ fn stage_claim_file(stage: &Path) -> PathBuf {
     join2(stage, STAGE_CLAIM_NAME)
 }
 
-/// `git hash-object --stdin` over `input`, with `LC_ALL=C` pinned
-/// and `HOME` steered at the client root like the plan lane's
-/// probes. Reports the bare oid: command substitution strips the
-/// trailing newline on both engines. Any failure (missing git, a
-/// broken pipe) is a publication refusal, exactly like the shell's
-/// `|| return 1` on the substitution.
-fn git_hash_stdin(input: &[u8], home: &Path, work_dir: &Path) -> Result<String> {
-    let mut command = crate::init_client_identity::host_git_command();
-    command
-        .arg("hash-object")
-        .arg("--stdin")
-        .env("LC_ALL", "C")
-        .env("HOME", home)
-        .current_dir(work_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // Read-only Git builtin that starts no helpers: Detach skips the host-wide
-    // completion scan, while cancellation still takes the strict path. A Git
-    // wrapper's stragglers may outlive it, and no caller needs them gone.
-    let output = crate::cleanup::run_session_output_with_input(
-        command,
-        input,
-        None,
-        crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
-        crate::cleanup::LingerPolicy::Detach,
-    )
-    .map_err(|_| Error::Usage {
-        message: "cannot hash publish path",
-    })?;
-    if !output.status.success() {
-        return Err(Error::Usage {
-            message: "cannot hash publish path",
-        });
-    }
-    let mut oid = output.stdout;
-    while oid.last() == Some(&b'\n') {
-        oid.pop();
-    }
-    String::from_utf8(oid).map_err(|_| Error::Usage {
-        message: "cannot hash publish path",
-    })
-}
-
 /// `git --git-dir=<dir> <args>` with `LC_ALL=C` pinned and `HOME`
 /// steered at the client root, run from the engine-pinned working
 /// directory. Captures stdout; any failure is a publication refusal,
@@ -593,7 +550,7 @@ pub fn publish_worktree(
         read_row(&line, &mut fields);
         let [mode, oid, path] = fields;
         let record = (hooks.prior_record)(&prior, path)?;
-        let hash = git_hash_stdin(path.as_bytes(), home, git.work_dir)?;
+        let hash = temp::text_digest(path.as_bytes());
         let intent_file = suffixed(&intents, &format!(".{hash}"));
         if (hooks.candidate_matches_git)(mode, oid, path) {
             if (hooks.path_state_matches)(
@@ -832,20 +789,5 @@ mod tests {
         assert!(!under_root("x", ""));
         assert!(under_root("a*b", "a*b"));
         assert!(!under_root("axb", "a*b"));
-    }
-
-    #[test]
-    fn content_hash_runs_without_host_process_snapshot() {
-        crate::cleanup::reset_global_process_snapshot_calls();
-        let dir = dot_test_support::TempDir::new("publish-hash-no-scan").expect("scratch");
-        assert_eq!(
-            super::git_hash_stdin(b"", dir.path(), dir.path()).expect("hash"),
-            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
-        );
-        assert_eq!(
-            crate::cleanup::global_process_snapshot_calls(),
-            0,
-            "a content hash must not pay a host-wide process walk"
-        );
     }
 }

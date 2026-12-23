@@ -29,12 +29,7 @@ fn live_entry_stage(home: &Path) -> StageHook<'_> {
         let path = std::str::from_utf8(path).map_err(|_| dot::Error::Usage {
             message: "path is not UTF-8",
         })?;
-        dot::init_client_entry::entry_stage(
-            home,
-            path,
-            NONCE,
-            Path::new(env!("CARGO_MANIFEST_DIR")),
-        )
+        dot::init_client_entry::entry_stage(home, path, NONCE)
     })
 }
 
@@ -44,16 +39,7 @@ fn live_entry_intent(home: &Path) -> IntentHook<'_> {
         let path = std::str::from_utf8(path).map_err(|_| dot::Error::Usage {
             message: "path is not UTF-8",
         })?;
-        dot::init_client_entry::entry_intent(
-            file,
-            mode,
-            oid,
-            path,
-            home,
-            NONCE,
-            Path::new(env!("CARGO_MANIFEST_DIR")),
-        )
-        .map(|_| ())
+        dot::init_client_entry::entry_intent(file, mode, oid, path, home, NONCE).map(|_| ())
     })
 }
 

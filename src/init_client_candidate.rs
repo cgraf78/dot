@@ -95,13 +95,6 @@ fn is_candidate_oid(oid: &str) -> bool {
     (40..=64).contains(&oid.len()) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Commit-shape object id: exactly 40 or 64 hexadecimal digits, the
-/// shell's `^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$` alternation for live
-/// content hashes.
-fn is_commit_oid(oid: &str) -> bool {
-    (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 /// A real directory, never a symlink: the shell's
 /// `[[ -d $path && ! -L $path ]]`. `symlink_metadata` never follows,
 /// so a link reports its own type and fails the gate on both
@@ -166,68 +159,6 @@ fn run_repo_git(repo: &Path, args: &[&str]) -> Option<Vec<u8>> {
     Some(output.stdout)
 }
 
-/// `git hash-object --no-filters --stdin` over in-memory bytes: the
-/// digest half of `_dot_stdin_matches_file` without a file leg, so
-/// link targets (which live only in memory here) hash with the exact
-/// flags the shell's combined call uses. `None` when git fails.
-fn hash_stdin_bytes(payload: &[u8]) -> Option<String> {
-    crate::cancellation::check().ok()?;
-    let mut command = crate::init_client_identity::host_git_command();
-    command
-        .args(["hash-object", "--no-filters", "--stdin"])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // Read-only Git builtin that starts no helpers: Detach skips the host-wide
-    // completion scan, while cancellation still takes the strict path. A Git
-    // wrapper's stragglers may outlive it, and no caller needs them gone.
-    let output = crate::cleanup::run_session_output_with_input(
-        command,
-        payload,
-        None,
-        crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
-        crate::cleanup::LingerPolicy::Detach,
-    )
-    .ok()?;
-    crate::cancellation::check().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-/// `git hash-object --no-filters -- <path>`: the live-file digest
-/// for [`snapshot_path`]. Paths cross as raw bytes (never through a
-/// shell), so non-UTF8 names hash exactly like the shell's.
-/// `None` when git fails.
-fn hash_live_file(path: &Path) -> Option<String> {
-    crate::cancellation::check().ok()?;
-    let mut command = crate::init_client_identity::host_git_command();
-    command
-        .args(["hash-object", "--no-filters", "--"])
-        .arg(path.as_os_str())
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // Read-only Git builtin that starts no helpers: Detach skips the host-wide
-    // completion scan, while cancellation still takes the strict path. A Git
-    // wrapper's stragglers may outlive it, and no caller needs them gone.
-    let output = crate::cleanup::run_session_output(
-        command,
-        None,
-        crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
-        crate::cleanup::LingerPolicy::Detach,
-    )
-    .ok()?;
-    crate::cancellation::check().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
 /// `_dot_init_symlink_blob_safe`: the blob at `branch:path` is small
 /// (1 to 4096 bytes, both bounds inclusive — empty and oversized both
 /// fail) and carries no NUL, tab, newline, or carriage-return byte,
@@ -261,7 +192,7 @@ fn split_tree_record(entry: &[u8]) -> Option<(&[u8], &[u8])> {
 /// The client-launcher exception: only `.local/bin/dot` at 100755
 /// carrying the exact tracked launcher payload may overtake a
 /// reserved destination. The `show` payload must succeed and
-/// byte-match through [`temp::stdin_matches_file`], like the shell
+/// byte-match through [`temp::content_matches_file`], like the shell
 /// pipeline into `_dot_stdin_matches_file`.
 fn adapter_exception_allowed(
     repo: &Path,
@@ -279,7 +210,7 @@ fn adapter_exception_allowed(
         None => return false,
     };
     let launcher = scope.source_root.join("support/client-launcher.sh");
-    temp::stdin_matches_file(&scope.source_root, &payload, &launcher).unwrap_or(false)
+    temp::content_matches_file(&payload, &launcher).unwrap_or(false)
 }
 
 /// `_dot_init_candidate_tree`: enumerate `branch` into `output` as
@@ -420,18 +351,13 @@ pub fn candidate_matches_path(
             }
             // `readlink` bytes, not the inode: `$(...)` chomping
             // cannot apply (targets stay trusted only through
-            // `symlink_blob_safe`), so hash the raw target bytes.
+            // `symlink_blob_safe`), so compare the raw target bytes.
             let link = match std::fs::read_link(&target) {
                 Ok(link) => link,
                 Err(_) => return false,
             };
-            let (Some(want), Some(got)) = (
-                run_repo_git(repo, &["show", &spec]).and_then(|bytes| hash_stdin_bytes(&bytes)),
-                hash_stdin_bytes(link.as_os_str().as_bytes()),
-            ) else {
-                return false;
-            };
-            want == got
+            run_repo_git(repo, &["show", &spec])
+                .is_some_and(|want| want == link.as_os_str().as_bytes())
         }
         "100644" | "100755" => {
             if !is_real_file(&target) {
@@ -441,7 +367,7 @@ pub fn candidate_matches_path(
                 Some(shown) => shown,
                 None => return false,
             };
-            if !temp::stdin_matches_file(&scope.source_root, &shown, &target).unwrap_or(false) {
+            if !temp::content_matches_file(&shown, &target).unwrap_or(false) {
                 return false;
             }
             let mode_bits = match temp::file_mode(&target) {
@@ -516,14 +442,7 @@ pub fn snapshot_path(path: &Path) -> Result<String> {
     let mode_bits = temp::file_mode(path)?;
     let size = temp::file_size(path)?;
     if meta.is_file() {
-        let digest = match hash_live_file(path) {
-            Some(digest) if is_commit_oid(&digest) => digest,
-            _ => {
-                return Err(Error::Usage {
-                    message: "snapshot file digest is malformed",
-                });
-            }
-        };
+        let digest = temp::file_digest(path)?;
         return Ok(format!(
             "regular\t{device}\t{inode}\t{:o}\t{size}\t{digest}",
             mode_bits & 0o7777,
@@ -633,10 +552,7 @@ pub fn path_state_matches(
         return false;
     }
     if kind == "regular" {
-        match hash_live_file(path) {
-            Some(digest) => digest == value,
-            None => false,
-        }
+        temp::file_digest(path).is_ok_and(|digest| digest == value)
     } else {
         let raw = match std::fs::read_link(path) {
             Ok(raw) => raw,
@@ -786,31 +702,4 @@ pub fn build_prior_and_conflicts(
         },
     )?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use dot_test_support::TempDir;
-
-    #[test]
-    fn content_hashes_run_without_host_process_snapshot() {
-        crate::cleanup::reset_global_process_snapshot_calls();
-        let dir = TempDir::new("candidate-hash-no-scan").expect("scratch");
-        let file = dir.path().join("empty");
-        std::fs::write(&file, b"").expect("file");
-        assert_eq!(
-            hash_stdin_bytes(b"").as_deref(),
-            Some("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
-        );
-        assert_eq!(
-            hash_live_file(&file).as_deref(),
-            Some("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
-        );
-        assert_eq!(
-            crate::cleanup::global_process_snapshot_calls(),
-            0,
-            "a content hash must not pay a host-wide process walk"
-        );
-    }
 }

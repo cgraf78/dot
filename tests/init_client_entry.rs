@@ -14,10 +14,6 @@ const PUBLISH_NONCE: &str = "test-nonce-67";
 const MODE: &str = "100644";
 const OID: &str = "0123456789abcdef0123456789abcdef01234567";
 
-fn source_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
 fn home(tag: &str) -> TempDir {
     TempDir::new(tag).expect("temp dir")
 }
@@ -124,7 +120,7 @@ fn entry_stage_shapes() {
     let dir = home("stage-shapes");
     for path in ["dotfile", "a/b", "a/b/c"] {
         assert_eq!(
-            entry::entry_stage(dir.path(), path, NONCE, &source_root()).expect("stage"),
+            entry::entry_stage(dir.path(), path, NONCE).expect("stage"),
             expected_stage(dir.path(), path, NONCE)
         );
     }
@@ -134,7 +130,7 @@ fn entry_stage_shapes() {
 fn entry_stage_trailing_slash_home() {
     let dir = home("stage-slash");
     let root = PathBuf::from(format!("{}/", dir.path().display()));
-    let got = entry::entry_stage(&root, "top", NONCE, &source_root()).expect("stage");
+    let got = entry::entry_stage(&root, "top", NONCE).expect("stage");
     assert_eq!(
         got.as_os_str().as_bytes(),
         format!(
@@ -184,8 +180,7 @@ fn entry_intent_accepts_phases() {
         );
         let file = dir.path().join(phase);
         std::fs::write(&file, body).expect("fixture");
-        let got = entry::entry_intent(&file, MODE, OID, "a/b", dir.path(), NONCE, &source_root())
-            .expect("valid");
+        let got = entry::entry_intent(&file, MODE, OID, "a/b", dir.path(), NONCE).expect("valid");
         assert_eq!(got.phase, phase);
         assert_eq!(got.stage, stage);
     }
@@ -214,10 +209,7 @@ fn entry_intent_rejects_mismatch() {
         );
         let file = dir.path().join(git_digest(body.as_slice()));
         std::fs::write(&file, body).expect("fixture");
-        assert!(
-            entry::entry_intent(&file, MODE, OID, "a/b", dir.path(), NONCE, &source_root())
-                .is_err()
-        );
+        assert!(entry::entry_intent(&file, MODE, OID, "a/b", dir.path(), NONCE).is_err());
     }
 }
 
@@ -241,8 +233,7 @@ fn entry_intent_rejects_phases_and_shapes() {
         let file = dir.path().join(index.to_string());
         std::fs::write(&file, body).expect("fixture");
         assert!(
-            entry::entry_intent(&file, MODE, OID, "a/b", dir.path(), NONCE, &source_root())
-                .is_err(),
+            entry::entry_intent(&file, MODE, OID, "a/b", dir.path(), NONCE).is_err(),
             "shape {index}"
         );
     }
@@ -258,16 +249,13 @@ fn entry_intent_missing_and_directory() {
             OID,
             "a/b",
             dir.path(),
-            NONCE,
-            &source_root()
+            NONCE
         )
         .is_err()
     );
     let folder = dir.path().join("folder");
     std::fs::create_dir(&folder).expect("folder");
-    assert!(
-        entry::entry_intent(&folder, MODE, OID, "a/b", dir.path(), NONCE, &source_root()).is_err()
-    );
+    assert!(entry::entry_intent(&folder, MODE, OID, "a/b", dir.path(), NONCE).is_err());
 }
 
 #[test]
@@ -280,17 +268,13 @@ fn entry_intent_trailing_bytes() {
         body.extend_from_slice(suffix);
         let file = dir.path().join(git_digest(&body));
         std::fs::write(&file, body).expect("fixture");
-        assert!(
-            entry::entry_intent(&file, MODE, OID, "top", dir.path(), NONCE, &source_root()).is_ok()
-        );
+        assert!(entry::entry_intent(&file, MODE, OID, "top", dir.path(), NONCE).is_ok());
     }
     let mut bad = intent_body("pending", MODE, OID, "top", &stage, "-", "-", "-", "-");
     bad.extend_from_slice(b"second\n");
     let file = dir.path().join("bad");
     std::fs::write(&file, bad).expect("fixture");
-    assert!(
-        entry::entry_intent(&file, MODE, OID, "top", dir.path(), NONCE, &source_root()).is_err()
-    );
+    assert!(entry::entry_intent(&file, MODE, OID, "top", dir.path(), NONCE).is_err());
 }
 
 fn claim_body(kind: &str, nonce: &str, path: &str) -> Vec<u8> {
@@ -325,13 +309,7 @@ fn claim_matches_accepts() {
     for kind in ["entry", "parent"] {
         let stage = dir.path().join(kind);
         seed_claim(&stage, &claim_body(kind, NONCE, "a/b"));
-        assert!(entry::stage_claim_matches(
-            &stage,
-            kind,
-            "a/b",
-            NONCE,
-            &source_root()
-        ));
+        assert!(entry::stage_claim_matches(&stage, kind, "a/b", NONCE));
     }
 }
 
@@ -348,13 +326,7 @@ fn claim_matches_rejects_shape() {
             .path()
             .join(git_digest(format!("{kind}{path}").as_bytes()));
         seed_claim(&stage, &claim_body(kind, NONCE, path));
-        assert!(!entry::stage_claim_matches(
-            &stage,
-            kind,
-            path,
-            NONCE,
-            &source_root()
-        ));
+        assert!(!entry::stage_claim_matches(&stage, kind, path, NONCE));
     }
 }
 
@@ -363,41 +335,17 @@ fn claim_matches_rejects_marker() {
     let dir = home("claim-marker");
     let stage = dir.path().join("stage");
     std::fs::create_dir(&stage).expect("stage");
-    assert!(!entry::stage_claim_matches(
-        &stage,
-        "entry",
-        "a/b",
-        NONCE,
-        &source_root()
-    ));
+    assert!(!entry::stage_claim_matches(&stage, "entry", "a/b", NONCE));
     seed_claim(&stage, &claim_body("entry", "wrong", "a/b"));
-    assert!(!entry::stage_claim_matches(
-        &stage,
-        "entry",
-        "a/b",
-        NONCE,
-        &source_root()
-    ));
+    assert!(!entry::stage_claim_matches(&stage, "entry", "a/b", NONCE));
     chmod(&entry::stage_claim_file(&stage), 0o640);
-    assert!(!entry::stage_claim_matches(
-        &stage,
-        "entry",
-        "a/b",
-        NONCE,
-        &source_root()
-    ));
+    assert!(!entry::stage_claim_matches(&stage, "entry", "a/b", NONCE));
 
     let linked = dir.path().join("linked");
     seed_claim(&linked, &claim_body("entry", NONCE, "a/b"));
     std::fs::hard_link(entry::stage_claim_file(&linked), linked.join("alias"))
         .expect("hard-link marker");
-    assert!(!entry::stage_claim_matches(
-        &linked,
-        "entry",
-        "a/b",
-        NONCE,
-        &source_root()
-    ));
+    assert!(!entry::stage_claim_matches(&linked, "entry", "a/b", NONCE));
 
     let symlinked = dir.path().join("symlinked");
     std::fs::create_dir(&symlinked).expect("stage");
@@ -407,11 +355,7 @@ fn claim_matches_rejects_marker() {
     std::os::unix::fs::symlink(&target, entry::stage_claim_file(&symlinked))
         .expect("symlink marker");
     assert!(!entry::stage_claim_matches(
-        &symlinked,
-        "entry",
-        "a/b",
-        NONCE,
-        &source_root()
+        &symlinked, "entry", "a/b", NONCE
     ));
 }
 
@@ -420,15 +364,8 @@ fn claim_write_publishes() {
     let dir = home("claim-write");
     let stage = dir.path().join("stage");
     std::fs::create_dir(&stage).expect("stage");
-    entry::stage_claim_write(
-        &stage,
-        "entry",
-        "a/b",
-        NONCE,
-        &source_root(),
-        &mut MoveCache::default(),
-    )
-    .expect("write");
+    entry::stage_claim_write(&stage, "entry", "a/b", NONCE, &mut MoveCache::default())
+        .expect("write");
     let marker = entry::stage_claim_file(&stage);
     assert_eq!(
         std::fs::read(&marker).expect("bytes"),
@@ -443,29 +380,13 @@ fn claim_write_rejects_existing_and_bad_kind() {
     let lived = dir.path().join("lived");
     seed_claim(&lived, &claim_body("entry", NONCE, "a/b"));
     assert!(
-        entry::stage_claim_write(
-            &lived,
-            "entry",
-            "a/b",
-            NONCE,
-            &source_root(),
-            &mut MoveCache::default()
-        )
-        .is_err()
+        entry::stage_claim_write(&lived, "entry", "a/b", NONCE, &mut MoveCache::default()).is_err()
     );
     assert_eq!(tmp_residue(&lived), 0);
     let bad = dir.path().join("bad");
     std::fs::create_dir(&bad).expect("stage");
     assert!(
-        entry::stage_claim_write(
-            &bad,
-            "bogus",
-            "a/b",
-            NONCE,
-            &source_root(),
-            &mut MoveCache::default()
-        )
-        .is_err()
+        entry::stage_claim_write(&bad, "bogus", "a/b", NONCE, &mut MoveCache::default()).is_err()
     );
     assert_eq!(
         std::fs::read(entry::stage_claim_file(&bad)).expect("residue"),
@@ -497,9 +418,9 @@ fn claim_remove_lifecycle() {
     let dir = home("claim-remove");
     let stage = dir.path().join("stage");
     seed_claim(&stage, &claim_body("entry", NONCE, "a/b"));
-    assert!(entry::stage_claim_remove(&stage, "entry", "wrong", NONCE, &source_root()).is_err());
+    assert!(entry::stage_claim_remove(&stage, "entry", "wrong", NONCE).is_err());
     assert!(entry::stage_claim_file(&stage).exists());
-    entry::stage_claim_remove(&stage, "entry", "a/b", NONCE, &source_root()).expect("remove");
+    entry::stage_claim_remove(&stage, "entry", "a/b", NONCE).expect("remove");
     assert!(!entry::stage_claim_file(&stage).exists());
 }
 
@@ -508,23 +429,10 @@ fn claim_interop() {
     let dir = home("claim-roundtrip");
     let stage = dir.path().join("stage");
     std::fs::create_dir(&stage).expect("stage");
-    entry::stage_claim_write(
-        &stage,
-        "entry",
-        "shared",
-        NONCE,
-        &source_root(),
-        &mut MoveCache::default(),
-    )
-    .expect("write");
-    assert!(entry::stage_claim_matches(
-        &stage,
-        "entry",
-        "shared",
-        NONCE,
-        &source_root()
-    ));
-    entry::stage_claim_remove(&stage, "entry", "shared", NONCE, &source_root()).expect("remove");
+    entry::stage_claim_write(&stage, "entry", "shared", NONCE, &mut MoveCache::default())
+        .expect("write");
+    assert!(entry::stage_claim_matches(&stage, "entry", "shared", NONCE));
+    entry::stage_claim_remove(&stage, "entry", "shared", NONCE).expect("remove");
     assert!(!entry::stage_claim_file(&stage).exists());
 }
 
@@ -1112,7 +1020,7 @@ fn publish_world(tag: &str) -> PublishWorld {
 }
 
 fn seed_pending(home: &Path, mode: &str, oid: &str, path: &str) {
-    let stage = entry::entry_stage(home, path, PUBLISH_NONCE, &source_root()).expect("stage");
+    let stage = entry::entry_stage(home, path, PUBLISH_NONCE).expect("stage");
     let rel = stage
         .strip_prefix(home)
         .expect("relative")
@@ -1130,7 +1038,7 @@ fn seed_pending(home: &Path, mode: &str, oid: &str, path: &str) {
 fn seed_staged(home: &Path, mode: &str, oid: &str, path: &str) {
     let target = home.join(path);
     std::fs::create_dir_all(target.parent().expect("parent")).expect("parents");
-    let stage = entry::entry_stage(home, path, PUBLISH_NONCE, &source_root()).expect("stage");
+    let stage = entry::entry_stage(home, path, PUBLISH_NONCE).expect("stage");
     std::fs::create_dir(&stage).expect("stage");
     chmod(&stage, 0o700);
     entry::stage_claim_write(
@@ -1138,7 +1046,6 @@ fn seed_staged(home: &Path, mode: &str, oid: &str, path: &str) {
         "entry",
         path,
         PUBLISH_NONCE,
-        &source_root(),
         &mut MoveCache::default(),
     )
     .expect("claim");
@@ -1174,36 +1081,20 @@ fn publish_at(world: &PublishWorld, commit: &str, mode: &str, oid: &str, path: &
         Ok(())
     };
     let read = |file: &Path, m: &str, o: &str, p: &str| {
-        entry::entry_intent(file, m, o, p, home, PUBLISH_NONCE, &source_root())
+        entry::entry_intent(file, m, o, p, home, PUBLISH_NONCE)
     };
-    let matches = |stage: &Path, p: &str| {
-        entry::stage_claim_matches(stage, "entry", p, PUBLISH_NONCE, &source_root())
-    };
+    let matches =
+        |stage: &Path, p: &str| entry::stage_claim_matches(stage, "entry", p, PUBLISH_NONCE);
     let claim_write = |stage: &Path, p: &str| {
-        entry::stage_claim_write(
-            stage,
-            "entry",
-            p,
-            PUBLISH_NONCE,
-            &source_root(),
-            &mut MoveCache::default(),
-        )
+        entry::stage_claim_write(stage, "entry", p, PUBLISH_NONCE, &mut MoveCache::default())
     };
-    let claim_remove = |stage: &Path, p: &str| {
-        entry::stage_claim_remove(stage, "entry", p, PUBLISH_NONCE, &source_root())
-    };
+    let claim_remove =
+        |stage: &Path, p: &str| entry::stage_claim_remove(stage, "entry", p, PUBLISH_NONCE);
     let write_line = |file: &Path, line: &str, replace: bool| {
         entry::write_private_line(file, line, replace, &mut MoveCache::default())
     };
-    let candidate = |git_dir: &str, rev: &str, m: &str, expected_oid: &str, p: &str| {
-        dot::init_client_delete::candidate_matches_git(
-            Path::new(git_dir),
-            rev,
-            m,
-            expected_oid,
-            p,
-            home,
-        )
+    let candidate = |_: &str, _: &str, m: &str, expected_oid: &str, p: &str| {
+        dot::init_client_delete::candidate_matches_git(m, expected_oid, p, home)
     };
     let inputs = entry::PublishOneInputs {
         home,

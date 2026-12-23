@@ -140,8 +140,6 @@ impl Side {
             manifest: &self.manifest,
             legacy_manifest: &self.legacy,
             euid: dot::temp::current_uid().expect("uid"),
-            source_root: Path::new(env!("CARGO_MANIFEST_DIR")),
-            tmp: &self.home,
             tool,
         }
     }

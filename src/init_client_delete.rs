@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::SystemTime;
 
+use crate::digest::ObjectFormat;
 use crate::errors::{Error, Result};
 use crate::persisted_identity;
 use crate::temp;
@@ -140,13 +141,12 @@ fn chomp_newlines(bytes: &[u8]) -> &[u8] {
 
 /// Run `git --git-dir=<git_dir> <args>`, pinning `LC_ALL=C` like
 /// every other lane. The directory crosses as one `--git-dir=`
-/// argument built from raw bytes (never a lossy `display`), and
-/// `stdin_bytes` feeds the child's stdin when present. `None` when
+/// argument built from raw bytes (never a lossy `display`). `None` when
 /// git cannot start, fails, or (for callers that need stdout) emits
 /// nothing usable — the shell's `|| return 1` / empty-substitution
 /// failure modes. For read-only builtins only: it does not wait for
 /// processes that a command might leave behind.
-fn run_git_dir(git_dir: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Option<Vec<u8>> {
+fn run_git_dir(git_dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     crate::cancellation::check().ok()?;
     let mut dir_arg = OsString::from("--git-dir=");
     dir_arg.push(git_dir);
@@ -155,31 +155,18 @@ fn run_git_dir(git_dir: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Opt
         .arg(dir_arg)
         .args(args)
         .env("LC_ALL", "C")
-        .stdin(if stdin_bytes.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     // Read-only Git builtins that start no helpers: Detach skips the host-wide
     // completion scan, while cancellation still takes the strict path. A Git
     // wrapper's stragglers may outlive it, and no caller needs them gone.
-    let output = match stdin_bytes {
-        Some(payload) => crate::cleanup::run_session_output_with_input(
-            command,
-            payload,
-            None,
-            crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
-            crate::cleanup::LingerPolicy::Detach,
-        ),
-        None => crate::cleanup::run_session_output(
-            command,
-            None,
-            crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
-            crate::cleanup::LingerPolicy::Detach,
-        ),
-    }
+    let output = crate::cleanup::run_session_output(
+        command,
+        None,
+        crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
+        crate::cleanup::LingerPolicy::Detach,
+    )
     .ok()?;
     crate::cancellation::check().ok()?;
     if !output.status.success() {
@@ -188,53 +175,9 @@ fn run_git_dir(git_dir: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Opt
     Some(output.stdout)
 }
 
-/// `git hash-object --stdin` over raw bytes (content hashing is
-/// store-independent, so no `--git-dir`): the shell's
-/// `printf ... | git hash-object --stdin`.
-fn hash_stdin_bytes(payload: &[u8]) -> Result<String> {
-    let mut command = crate::init_client_identity::host_git_command();
-    command
-        .args(["hash-object", "--stdin"])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // Read-only Git builtin that starts no helpers: Detach skips the host-wide
-    // completion scan, while cancellation still takes the strict path. A Git
-    // wrapper's stragglers may outlive it, and no caller needs them gone.
-    let output = crate::cleanup::run_session_output_with_input(
-        command,
-        payload,
-        None,
-        crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
-        crate::cleanup::LingerPolicy::Detach,
-    )
-    .map_err(|source| Error::Io {
-        context: "reap git hash-object",
-        source,
-    })?;
-    crate::cancellation::check().map_err(|_| Error::Usage {
-        message: "git hash-object interrupted",
-    })?;
-    if !output.status.success() {
-        return Err(Error::Command {
-            command: "git hash-object --stdin".to_string(),
-            status: Some(output.status.to_string()),
-        });
-    }
-    Ok(String::from_utf8_lossy(chomp_newlines(&output.stdout)).into_owned())
-}
-
-/// `git --git-dir=<git_dir> hash-object --stdin` over raw bytes,
-/// chomped like the shell's `actual_oid=$(...)`.
-fn hash_stdin_git_dir(git_dir: &Path, payload: &[u8]) -> Option<String> {
-    run_git_dir(git_dir, &["hash-object", "--stdin"], Some(payload))
-        .map(|stdout| String::from_utf8_lossy(chomp_newlines(&stdout)).into_owned())
-}
-
 /// `_dot_init_delete_park_path`: the same-parent park name for one
 /// doomed path: `<parent>/.dot-init-delete.<nonce>.<kind>.<hash>`
-/// where `hash` is `git hash-object --stdin` over `"<kind>\t<key>"`
+/// where `hash` is [`temp::text_digest`] over `"<kind>\t<key>"`
 /// (no trailing newline, exactly like the shell's
 /// `printf '%s\t%s'`). Only `leaf`, `parent`, and `git` kinds park;
 /// anything else is a usage error, also like the shell's `case`
@@ -258,7 +201,7 @@ pub fn delete_park_path(target: &Path, kind: &str, key: &str, nonce: &str) -> Re
     payload.extend_from_slice(kind.as_bytes());
     payload.push(b'\t');
     payload.extend_from_slice(key.as_bytes());
-    let hash = hash_stdin_bytes(&payload)?;
+    let hash = temp::text_digest(&payload);
     let target = path_bytes(target);
     let slash = target.iter().rposition(|byte| *byte == b'/');
     let parent = match slash {
@@ -282,9 +225,7 @@ pub fn delete_park_path(target: &Path, kind: &str, key: &str, nonce: &str) -> Re
 }
 
 /// `_dot_init_candidate_matches_git`: the `$HOME/$path` worktree
-/// entry carries exactly the tracked `mode`/`oid` generation. The
-/// `commit` revision selects nothing here — the shell binds `$2` and
-/// never reads it — but the arity stays so callers map positionally.
+/// entry carries exactly the tracked `mode`/`oid` generation.
 ///
 /// Symlinks hash their bare `readlink` bytes: git stores a symlink
 /// blob as exactly the target bytes, with no trailing newline. The
@@ -298,19 +239,15 @@ pub fn delete_park_path(target: &Path, kind: &str, key: &str, nonce: &str) -> Re
 /// for byte. This engine deliberately breaks that parity: hashing
 /// the bare bytes makes a live symlink match its tree blob, the
 /// same convention `init_client_candidate` and the pull path
-/// (`file_text_digest` over raw link bytes) already use.
-/// Regular files hash through `git hash-object --no-filters` with an
+/// (a blob ID over raw link bytes) already use.
+/// Regular files hash their raw bytes, without filters, with an
 /// owner-execute check (`100755` needs any execute bit,
 /// `100644` needs none); any other mode fails outright.
-pub fn candidate_matches_git(
-    git_dir: &Path,
-    _commit: &str,
-    mode: &str,
-    oid: &str,
-    path: &str,
-    home: &Path,
-) -> bool {
+pub fn candidate_matches_git(mode: &str, oid: &str, path: &str, home: &Path) -> bool {
     let target = join_home(home, path);
+    let Some(format) = ObjectFormat::of(oid) else {
+        return false;
+    };
     match mode {
         "120000" => {
             if !is_symlink(&target) {
@@ -320,23 +257,16 @@ pub fn candidate_matches_git(
                 Ok(link) => link,
                 Err(_) => return false,
             };
-            let payload = link.as_os_str().as_bytes().to_vec();
-            match hash_stdin_git_dir(git_dir, &payload) {
-                Some(actual) => actual == oid,
-                None => false,
-            }
+            format.blob_id(link.as_os_str().as_bytes()) == oid
         }
         "100644" | "100755" => {
             if !is_real_file(&target) {
                 return false;
             }
-            match hash_live_file(git_dir, &target) {
-                Some(actual) => {
-                    if actual != oid {
-                        return false;
-                    }
-                }
-                None => return false,
+            if crate::cancellation::check().is_err()
+                || format.file_blob_id(&target).ok().as_deref() != Some(oid)
+            {
+                return false;
             }
             let raw = match temp::file_mode(&target) {
                 Ok(mode) => mode,
@@ -350,39 +280,6 @@ pub fn candidate_matches_git(
         }
         _ => false,
     }
-}
-
-/// `git --git-dir=<git_dir> hash-object --no-filters -- <target>`,
-/// chomped like the shell's `actual_oid=$(...)`.
-fn hash_live_file(git_dir: &Path, target: &Path) -> Option<String> {
-    crate::cancellation::check().ok()?;
-    let target = target.as_os_str().to_os_string();
-    let mut dir_arg = OsString::from("--git-dir=");
-    dir_arg.push(git_dir);
-    let mut command = crate::init_client_identity::host_git_command();
-    command
-        .arg(dir_arg)
-        .args(["hash-object", "--no-filters", "--"])
-        .arg(target)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // Read-only Git builtin that starts no helpers: Detach skips the host-wide
-    // completion scan, while cancellation still takes the strict path. A Git
-    // wrapper's stragglers may outlive it, and no caller needs them gone.
-    let output = crate::cleanup::run_session_output(
-        command,
-        None,
-        crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
-        crate::cleanup::LingerPolicy::Detach,
-    )
-    .ok()?;
-    crate::cancellation::check().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(chomp_newlines(&output.stdout)).into_owned())
 }
 
 /// `_dot_init_private_directory_matches`: a real directory owned by
@@ -453,8 +350,6 @@ pub fn private_empty_directory_matches(
 pub fn leaf_delete_matches(
     candidate: &Path,
     expected_identity: &str,
-    git_dir: &Path,
-    commit: &str,
     mode: &str,
     oid: &str,
     home: &Path,
@@ -467,7 +362,7 @@ pub fn leaf_delete_matches(
         Some(relative) => relative,
         None => return false,
     };
-    candidate_matches_git(git_dir, commit, mode, oid, relative, home)
+    candidate_matches_git(mode, oid, relative, home)
 }
 
 /// `_dot_init_parent_delete_matches`: the parked candidate is still
@@ -602,7 +497,7 @@ fn generation_matches(
         return false;
     }
     let reference = format!("refs/heads/{branch}");
-    let stdout = match run_git_dir(git_dir, &["rev-parse", &reference], None) {
+    let stdout = match run_git_dir(git_dir, &["rev-parse", &reference]) {
         Some(stdout) => stdout,
         None => return false,
     };
@@ -700,9 +595,9 @@ mod tests {
     use dot_test_support::TempDir;
 
     #[test]
-    fn content_hashes_run_without_host_process_snapshot() {
+    fn branch_check_runs_without_host_process_snapshot() {
         crate::cleanup::reset_global_process_snapshot_calls();
-        let dir = TempDir::new("delete-hash-no-scan").expect("scratch");
+        let dir = TempDir::new("delete-branch-no-scan").expect("scratch");
         let status = dot_test_support::git()
             .args(["init", "-q"])
             .current_dir(dir.path())
@@ -710,30 +605,15 @@ mod tests {
             .expect("git init fixture");
         assert!(status.success());
         let git_dir = dir.path().join(".git");
-        let file = dir.path().join("empty");
-        std::fs::write(&file, b"").expect("file");
+        // Runs before a parked repository is deleted.
         assert_eq!(
-            hash_stdin_bytes(b"").expect("hash"),
-            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
-        );
-        assert_eq!(
-            hash_stdin_git_dir(&git_dir, b"").as_deref(),
-            Some("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
-        );
-        assert_eq!(
-            hash_live_file(&git_dir, &file).as_deref(),
-            Some("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
-        );
-        // The branch check before a parked repository is deleted runs without
-        // input, which is a separate path through `run_git_dir`.
-        assert_eq!(
-            run_git_dir(&git_dir, &["rev-parse", "--git-dir"], None).map(|out| !out.is_empty()),
+            run_git_dir(&git_dir, &["rev-parse", "--git-dir"]).map(|out| !out.is_empty()),
             Some(true)
         );
         assert_eq!(
             crate::cleanup::global_process_snapshot_calls(),
             0,
-            "a content hash must not pay a host-wide process walk"
+            "a branch check must not pay a host-wide process walk"
         );
     }
 }

@@ -77,10 +77,6 @@ pub struct Inputs<'a> {
     pub source_identity: Option<&'a str>,
     /// Caller uid for the private record writer.
     pub euid: u32,
-    /// Sanitized Git source root for fingerprints.
-    pub source_root_git: &'a Path,
-    /// Base for the legacy-hash throwaway repository.
-    pub tmp: &'a Path,
     /// Probed move tool for the publish walk.
     pub tool: &'a crate::temp::MoveTool,
     /// Logger palette for rows and warnings.
@@ -483,10 +479,7 @@ fn link_one(
                     }
                     return Some(FileStep::Skipped);
                 }
-                match crate::repos_overlays::replacement_identity(
-                    inputs.source_root_git,
-                    Path::new(&dst),
-                ) {
+                match crate::repos_overlays::replacement_identity(Path::new(&dst)) {
                     Ok(identity) => replace = Some(identity),
                     Err(_) => return None,
                 }
@@ -520,10 +513,7 @@ fn link_one(
                     }
                     return Some(FileStep::Skipped);
                 }
-                match crate::repos_overlays::replacement_identity(
-                    inputs.source_root_git,
-                    Path::new(&dst),
-                ) {
+                match crate::repos_overlays::replacement_identity(Path::new(&dst)) {
                     Ok(identity) => replace = Some(identity),
                     Err(_) => return None,
                 }
@@ -573,8 +563,6 @@ fn link_one(
         inputs: inputs.dest,
         manifest: inputs.manifest,
         euid: inputs.euid,
-        source_root: inputs.source_root_git,
-        tmp: inputs.tmp,
         tool: inputs.tool,
     };
     if crate::cleanup::received_signal().is_some() || !crate::repos_overlays::publish_link(&publish)
