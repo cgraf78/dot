@@ -561,6 +561,8 @@ pub fn read_record(record: &Path, home: &Path) -> Result<TransactionRecord> {
             | b"checkout"
             | b"converging"
             | b"complete"
+            | b"rolling-back"
+            | b"restoring"
     ) {
         return Err(Error::Usage {
             message: "transaction record has an unknown phase",

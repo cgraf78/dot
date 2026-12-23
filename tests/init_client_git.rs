@@ -400,3 +400,69 @@ fn publish_git_refuses() {
     assert!(c.live.exists());
     assert!(!c.staged().exists());
 }
+#[test]
+fn stage_git_finishes_an_interrupted_marker() {
+    let whole = Case::new("whole-marker");
+    run_stage(&whole, &Deps::new()).unwrap();
+    let body = std::fs::read(whole.marker()).unwrap();
+    for cut in [None, Some(0), Some(body.len() / 2)] {
+        let c = Case::new("cut-marker");
+        std::fs::create_dir_all(c.marker().parent().unwrap()).unwrap();
+        // The bytes carry this fixture's own commit.
+        let own = String::from_utf8(body.clone())
+            .unwrap()
+            .replace(&whole.commit, &c.commit);
+        if let Some(cut) = cut {
+            std::fs::write(c.marker(), &own.as_bytes()[..cut]).unwrap();
+        }
+        run_stage(&c, &Deps::new()).unwrap();
+        assert_stage(&c);
+        assert_eq!(std::fs::read(c.marker()).unwrap(), own.as_bytes());
+    }
+}
+#[test]
+fn unfinished_stage_holds_nothing_but_its_marker() {
+    let c = Case::new("unfinished");
+    let container = c.backup.join("git-stage");
+    let unfinished =
+        || stage::stage_identity_unfinished(&container, &c.nonce, &c.commit, &c.identity);
+    assert!(!unfinished(), "absent");
+    std::fs::create_dir_all(&container).unwrap();
+    assert!(unfinished());
+    std::fs::write(c.marker(), b"cgraf78 dot Git").unwrap();
+    assert!(unfinished());
+    std::fs::write(container.join("note"), b"mine").unwrap();
+    assert!(!unfinished(), "another file");
+    std::fs::remove_file(container.join("note")).unwrap();
+    std::fs::write(c.marker(), b"mine").unwrap();
+    assert!(!unfinished(), "another marker");
+}
+#[test]
+fn stage_git_clears_locks_of_a_killed_git() {
+    let locks = [
+        "config.lock",
+        "index.lock",
+        "HEAD.lock",
+        "packed-refs.lock",
+        "refs/heads/main.lock",
+        "refs/remotes/origin/main.lock",
+    ];
+    for live in [false, true] {
+        let c = Case::new("stale-locks");
+        let d = Deps::new();
+        run_stage(&c, &d).unwrap();
+        let mut repo = c.staged();
+        if live {
+            std::fs::rename(&repo, &c.live).unwrap();
+            repo = c.live.clone();
+        }
+        for lock in locks {
+            std::fs::write(repo.join(lock), b"").unwrap();
+        }
+        run_stage(&c, &d).unwrap();
+        for lock in locks {
+            assert!(!repo.join(lock).exists(), "{lock} live={live}");
+        }
+        assert_eq!(c.tip(&repo, "main"), c.commit);
+    }
+}

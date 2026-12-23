@@ -27,7 +27,11 @@ cleanly: it re-verifies the client against the transaction record and
 completes it exactly as `dot init` would. A client that no longer matches
 keeps the transaction, which `dot doctor` then reports as stale, to be moved
 aside. A transaction that stopped before its checkout committed is
-left to `dot init`, which resumes it, or `dot init --rollback`.
+left to `dot init`, which resumes it, or `dot init --rollback`. A rollback
+that is itself interrupted is finished by running it again, or by the next
+`dot init`, which then starts over. It keeps a directory that initialization
+created if you have put files in it or changed its mode since, and one that
+something made anew.
 
 Initialization normally honors the committed dependency provider while it
 converges repositories, overlays, and extensions. Shared bootstrap environments

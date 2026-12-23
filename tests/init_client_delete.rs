@@ -378,3 +378,26 @@ fn git_delete_survives_a_renumbered_device_only_for_an_older_git_dir() {
     assert!(!tree(before));
     assert!(!tree(None));
 }
+
+#[test]
+fn half_removed_verified_tree_is_finished() {
+    let (_root, h) = fixture("delete-verified");
+    let target = h.join("repo");
+    let park = h.join("park");
+    let verified = d::verified_park(&park);
+    std::fs::create_dir_all(verified.join("objects")).unwrap();
+    std::fs::write(verified.join("objects/left"), b"x").unwrap();
+    // It no longer passes any verifier, and it does not have to.
+    let refuse = |_: &Path| false;
+    let run = |remover| {
+        d::delete_parked_generation(&target, &park, remover, &refuse, &mut MoveCache::default())
+    };
+    assert!(run("leaf"));
+    assert!(verified.exists(), "only a tree uses this name");
+    assert!(run("tree"));
+    assert!(!verified.exists());
+
+    std::fs::write(&verified, b"mine").unwrap();
+    assert!(!run("tree"));
+    assert_eq!(std::fs::read(&verified).unwrap(), b"mine");
+}

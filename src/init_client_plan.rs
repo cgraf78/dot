@@ -610,6 +610,16 @@ fn lossy(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
     String::from_utf8_lossy(bytes)
 }
 
+/// Whether `stored` is a copy of `manifest` that an interruption cut short.
+/// No path moves before the copy is complete.
+fn manifest_unfinished(stored: &Path, manifest: &Path) -> bool {
+    std::fs::symlink_metadata(stored).is_ok_and(|meta| meta.is_file())
+        && std::fs::read(stored).is_ok_and(|copy| {
+            std::fs::read(manifest)
+                .is_ok_and(|whole| copy.len() < whole.len() && whole.starts_with(&copy))
+        })
+}
+
 /// `_dot_init_move_conflicts`: stash every conflicting worktree path
 /// under `backup`, recording the manifest there first so a later run
 /// (or rollback) can tell whose backup it is. A stored manifest that
@@ -618,24 +628,29 @@ fn lossy(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
 ///
 /// Rows parse with `read_row` (`path kind dev ino mode size
 /// value`); blank paths skip. A row whose backup destination already
-/// holds the recorded state while the home path is still absent is
-/// done and skips; otherwise the home path must hold the recorded
-/// state, the destination's parent is created, the destination must
-/// be absent, and the home path moves over with the exclusive
-/// same-filesystem rename both engines share. `state_matches` is the candidate lane's
-/// predicate, `ensure_private_dir` is the transaction lane's
-/// provisioner, and `cache` backs the moves.
+/// holds the recorded state is done and skips while the home path is
+/// still absent, or once `journaled` says this transaction began to
+/// publish its own version there: the user's file is safe in the
+/// backup, and publication checks whatever is at the home path
+/// against the journal without ever overwriting it. Otherwise the
+/// home path must hold the recorded state, the destination's parent
+/// is created, the destination must be absent, and the home path
+/// moves over with the exclusive same-filesystem rename both engines
+/// share. `state_matches` is the candidate lane's predicate,
+/// `ensure_private_dir` is the transaction lane's provisioner, and
+/// `cache` backs the moves.
 pub fn move_conflicts(
     manifest: &Path,
     backup: &Path,
     home: &Path,
     state_matches: &StateMatches<'_>,
+    journaled: &dyn Fn(&str) -> bool,
     ensure_private_dir: &EnsurePrivateDir<'_>,
     cache: &mut temp::MoveCache,
 ) -> Result<()> {
     ensure_private_dir(backup)?;
     let stored = join2(backup, "manifest");
-    if !exists_lexical(&stored) {
+    if !exists_lexical(&stored) || manifest_unfinished(&stored, manifest) {
         crate::cancellation::check_mutation()?;
         std::fs::copy(manifest, &stored).map_err(|source| Error::Io {
             context: "stage conflicts manifest",
@@ -666,7 +681,8 @@ pub fn move_conflicts(
         }
         let destination = join2(backup, path);
         let live = join2(home, path);
-        if state_matches(&destination, kind, dev, ino, mode, size, value) && !exists_lexical(&live)
+        if state_matches(&destination, kind, dev, ino, mode, size, value)
+            && (!exists_lexical(&live) || journaled(path))
         {
             continue;
         }
@@ -691,6 +707,15 @@ pub fn move_conflicts(
         temp::move_noreplace_cached(&live, &destination, cache)?;
     }
     Ok(())
+}
+
+/// A refusal to restore that names `path`: only the user can settle it, and
+/// until then neither direction of the transaction moves.
+fn restore_refusal(context: &'static str, path: &Path) -> Error {
+    Error::Io {
+        context,
+        source: std::io::Error::other(path.display().to_string()),
+    }
 }
 
 /// `_dot_init_restore_backups`: move stashed conflicts home, newest
@@ -736,15 +761,17 @@ pub fn restore_backups(
             continue;
         }
         if !state_matches(&source, kind, dev, ino, mode, size, value) {
-            return Err(Error::Usage {
-                message: "stashed path changed during restore",
-            });
+            return Err(restore_refusal(
+                "this backup changed, so it was not restored",
+                &source,
+            ));
         }
         let live = join2(home, path);
         if exists_lexical(&live) {
-            return Err(Error::Usage {
-                message: "restore destination is occupied",
-            });
+            return Err(restore_refusal(
+                "this path is in the way of its backup; move it aside and try again",
+                &live,
+            ));
         }
         let parent = if let Some(position) = path.rfind('/') {
             join2(home, &path[..position])

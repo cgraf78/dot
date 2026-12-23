@@ -49,6 +49,7 @@
 //! tail's own diagnostic sites directly.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
@@ -132,6 +133,10 @@ pub struct Production<'a> {
     /// the `set_git_identity` adapters during staging, read by the
     /// record rewrites.
     git_identity: RefCell<(String, String)>,
+    /// Entry intents this process wrote. A stage directory that appears
+    /// under a name reserved just now was put there by someone else; only an
+    /// intent of an earlier run can explain one without a claim.
+    new_intents: RefCell<BTreeSet<PathBuf>>,
     /// When the open transaction's journals were last written before this
     /// run touched them (`persisted_identity::newest_journal_time`), set
     /// when [`Production::resume`] or [`Production::rollback`] opens the
@@ -197,6 +202,12 @@ impl<'a> Production<'a> {
                 })?;
                 entry::stage_claim_remove(stage, kind, path, &journal.nonce)
             }),
+            discard_unclaimed_stage: Box::new(|stage: &Path, kind: &str, path: &[u8]| {
+                let path = std::str::from_utf8(path).map_err(|_| Error::Usage {
+                    message: "claim path is not UTF-8",
+                })?;
+                entry::discard_unclaimed_stage(stage, kind, path, &journal.nonce)
+            }),
             private_directory_matches: Box::new(
                 |path: &Path, identity: Option<&str>, mode: Option<&str>| {
                     matched(
@@ -240,6 +251,7 @@ impl<'a> Production<'a> {
             shdeps_update_policy: ctx.shdeps_update_policy,
             cwd: ctx.cwd,
             git_identity: RefCell::new((String::from("-"), String::from("-"))),
+            new_intents: RefCell::default(),
             journal_epoch: Cell::new(None),
             moves: temp::MoveCache::default(),
             on_converge,
@@ -491,6 +503,12 @@ impl<'a> Production<'a> {
                              value: &str| {
             candidate::path_state_matches(target, kind, dev, ino, mode, size, value, journaled)
         };
+        let publication_journaled = |path: &str| {
+            let hash = temp::text_digest(path.as_bytes());
+            ["publish-intent", "parent-intent"]
+                .iter()
+                .any(|kind| transaction.join(format!("{kind}.{hash}")).is_file())
+        };
         let move_conflicts = |manifest: &Path, backup: &Path| {
             let mut cache = self.moves.clone();
             plan::move_conflicts(
@@ -498,6 +516,7 @@ impl<'a> Production<'a> {
                 backup,
                 &self.home,
                 &state_matches,
+                &publication_journaled,
                 &ensure_private_dir,
                 &mut cache,
             )
@@ -757,6 +776,12 @@ impl<'a> Production<'a> {
         let claim_remove = |stage: &Path, path: &str| {
             entry::stage_claim_remove(stage, "entry", path, &journal.nonce)
         };
+        let discard_unclaimed = |stage: &Path, path: &str| {
+            if self.new_intents.borrow().contains(intent_file) {
+                return Ok(false);
+            }
+            entry::discard_unclaimed_stage(stage, "entry", path, &journal.nonce)
+        };
         let write_line = |file: &Path, line: &str, replace: bool| {
             let mut cache = self.moves.clone();
             entry::write_private_line(file, line, replace, &mut cache)
@@ -781,6 +806,7 @@ impl<'a> Production<'a> {
             claim_matches: &claim_matches,
             claim_write: &claim_write,
             claim_remove: &claim_remove,
+            discard_unclaimed: &discard_unclaimed,
             write_line: &write_line,
             candidate_matches: &candidate_matches,
             journaled: self.journal_epoch.get(),
@@ -820,6 +846,9 @@ impl<'a> Production<'a> {
                 entry::write_private_line(file, line, false, &mut cache)
             }),
         };
+        if !exists_lexical(file) {
+            self.new_intents.borrow_mut().insert(file.to_owned());
+        }
         intent::publish_intent(&hooks, file, mode, oid, path.as_bytes(), &self.home)
     }
 
@@ -930,6 +959,13 @@ impl<'a> Production<'a> {
             let path = path_text(path)?;
             entry::stage_claim_remove(stage, kind, path, &ctx.nonce)
         };
+        let discard_unclaimed_stage = |stage: &Path, kind: &str, path: &Path| {
+            let path = path_text(path)?;
+            entry::discard_unclaimed_stage(stage, kind, path, &ctx.nonce)
+        };
+        let git_stage_unfinished = |container: &Path| {
+            git::stage_identity_unfinished(container, &ctx.nonce, &ctx.commit, &repo_identity)
+        };
         let parent_record = |transaction: &Path, parent: &Path| {
             let parent = path_text(parent)?;
             record::parent_record(transaction, parent, &self.home, &ctx.nonce)
@@ -993,9 +1029,15 @@ impl<'a> Production<'a> {
         let restore_backups = |backup: &Path| {
             let mut cache = self.moves.clone();
             plan::restore_backups(backup, &self.home, &state_matches, &mut cache)
-                .map_err(|_| silent_refusal("restore backups"))
+        };
+        let record_phase = |phase: &str| {
+            let record = transaction.join("record");
+            let journal = record::read_record(&record, &self.home)?;
+            self.seed_identity(&journal);
+            self.write_journal(&record, phase, &journal)
         };
         let deps = rollback::RollbackDeps {
+            record_phase: Box::new(record_phase),
             entry_intent: Box::new(entry_intent),
             delete_park_path: Box::new(delete_park_path),
             remove_parked_leaf: Box::new(remove_parked_leaf),
@@ -1006,6 +1048,8 @@ impl<'a> Production<'a> {
             identity_matches: Box::new(identity_matches),
             candidate_matches_git: Box::new(candidate_matches_git),
             stage_claim_remove: Box::new(stage_claim_remove),
+            discard_unclaimed_stage: Box::new(discard_unclaimed_stage),
+            git_stage_unfinished: Box::new(git_stage_unfinished),
             parent_record: Box::new(parent_record),
             safe_relative_path: Box::new(safe_relative_path),
             remove_parked_parent: Box::new(remove_parked_parent),
@@ -1017,7 +1061,12 @@ impl<'a> Production<'a> {
             read_record: Box::new(read_record),
             restore_backups: Box::new(restore_backups),
         };
-        rollback::rollback(&deps, at)
+        let result = rollback::rollback(&deps, at);
+        // A run that finishes an interrupted rollback continues as a fresh
+        // one, which must not inherit the undone transaction's bindings.
+        *self.git_identity.borrow_mut() = (String::from("-"), String::from("-"));
+        self.journal_epoch.set(None);
+        result
     }
 }
 

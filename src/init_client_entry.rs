@@ -440,6 +440,63 @@ pub fn stage_claim_remove(stage: &Path, kind: &str, path: &str, nonce: &str) -> 
     }
 }
 
+/// Remove a stage that an interruption left without its claim marker, and
+/// report whether it did. `false` means the stage is absent, claimed, or not
+/// recognizably this run's, and was not touched.
+///
+/// A stage has no marker for a moment after it is created and again just
+/// before it is removed. Its journaled name carries this run's nonce, and it
+/// holds nothing but, at most, unpublished drafts of the marker itself, so
+/// removing it can lose nothing; refusing it would leave the user's replaced
+/// files in the backup with neither a way forward nor back. Only call it for a
+/// stage that an earlier run journaled: one that appears after this run
+/// reserved its name is someone else's.
+pub fn discard_unclaimed_stage(stage: &Path, kind: &str, path: &str, nonce: &str) -> Result<bool> {
+    let owned_dir = std::fs::symlink_metadata(stage).is_ok_and(|meta| meta.is_dir());
+    if !owned_dir || !owned_by_us(stage) {
+        return Ok(false);
+    }
+    let io = |context| move |source| Error::Io { context, source };
+    let body = stage_claim_body(kind, nonce, path);
+    let draft_prefix = format!("{STAGE_CLAIM_NAME}.tmp.");
+    let mut drafts = Vec::new();
+    for item in std::fs::read_dir(stage).map_err(io("read unclaimed stage"))? {
+        let item = item.map_err(io("read unclaimed stage"))?;
+        let draft = item.path();
+        let ours = item
+            .file_name()
+            .as_bytes()
+            .starts_with(draft_prefix.as_bytes())
+            && item.file_type().is_ok_and(|kind| kind.is_file())
+            && std::fs::read(&draft).is_ok_and(|bytes| body.starts_with(&bytes));
+        if !ours {
+            return Ok(false);
+        }
+        drafts.push(draft);
+    }
+    crate::cancellation::check_mutation()?;
+    for draft in drafts {
+        std::fs::remove_file(&draft).map_err(io("remove stage claim draft"))?;
+    }
+    // Only ever removes an empty directory, whatever appeared meanwhile.
+    std::fs::remove_dir(stage).map_err(io("remove unclaimed stage"))?;
+    Ok(true)
+}
+
+/// Create a stage directory, private from the first moment. The explicit mode
+/// afterwards only matters under a umask that clears owner bits.
+pub fn create_stage(stage: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let io = |context| move |source| Error::Io { context, source };
+    crate::cancellation::check_mutation()?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(stage)
+        .map_err(io("create stage"))?;
+    std::fs::set_permissions(stage, std::fs::Permissions::from_mode(0o700))
+        .map_err(io("chmod stage"))
+}
+
 /// File name of the staged publication candidate inside a stage
 /// directory: the shell's `$stage/next`.
 pub const NEXT_NAME: &str = "next";
@@ -469,6 +526,10 @@ pub type ClaimWrite<'a> = dyn Fn(&Path, &str) -> Result<()> + 'a;
 /// marker after it revalidates. Injected so callers can bind the
 /// native claim contract.
 pub type ClaimRemove<'a> = dyn Fn(&Path, &str) -> Result<()> + 'a;
+
+/// [`discard_unclaimed_stage`] for kind `entry`, by (`stage`, `path`).
+/// Injected so callers can bind the native claim contract.
+pub type DiscardUnclaimed<'a> = dyn Fn(&Path, &str) -> Result<bool> + 'a;
 
 /// `_dot_init_write_private_line`: publish one line at `file`,
 /// replacing when `replace` is set. Injected so callers can bind
@@ -512,6 +573,8 @@ pub struct PublishOneInputs<'a> {
     pub claim_write: &'a ClaimWrite<'a>,
     /// Stage-claim release (the claim lane, kind `entry`).
     pub claim_remove: &'a ClaimRemove<'a>,
+    /// Removal of a stage interrupted before its claim (kind `entry`).
+    pub discard_unclaimed: &'a DiscardUnclaimed<'a>,
     /// Intent-line journal (the record lane).
     pub write_line: &'a WriteIntentLine<'a>,
     /// Published-content verification (the candidate lane).
@@ -709,7 +772,7 @@ pub fn publish_one(inputs: &PublishOneInputs<'_>, moves: &mut MoveCache) -> Resu
     let mut stage_journaled = inputs.journaled;
     let mut next_journaled = inputs.journaled;
     if phase == "pending" {
-        if any_presence(&stage) {
+        if any_presence(&stage) && !(inputs.discard_unclaimed)(&stage, inputs.path)? {
             if !entry_stage_valid(&stage, None, None) {
                 return Err(Error::Usage {
                     message: "entry stage is not valid",
@@ -731,17 +794,7 @@ pub fn publish_one(inputs: &PublishOneInputs<'_>, moves: &mut MoveCache) -> Resu
                 });
             }
         } else {
-            crate::cancellation::check_mutation()?;
-            std::fs::create_dir(&stage).map_err(|source| Error::Io {
-                context: "create entry stage",
-                source,
-            })?;
-            std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).map_err(
-                |source| Error::Io {
-                    context: "chmod entry stage",
-                    source,
-                },
-            )?;
+            create_stage(&stage)?;
             (inputs.claim_write)(&stage, inputs.path)?;
         }
         let (dev, ino) = temp::path_identity(&stage).map_err(|_| Error::Usage {

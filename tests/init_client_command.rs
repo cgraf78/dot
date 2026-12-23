@@ -346,3 +346,85 @@ fn empty_positionals_are_absent_not_origins() {
     assert_eq!(out.code, 2);
     assert_eq!(f, 0);
 }
+
+/// Run `dot init origin` over a transaction whose rollback began, and return
+/// the report with the order of the engine calls.
+fn run_over_begun_rollback(
+    phase: &str,
+    origin: &str,
+    undo: bool,
+) -> (InitReport, Vec<&'static str>) {
+    let (_d, home, state) = paths("begun-rollback");
+    plant(
+        &state,
+        &home,
+        "transaction/record",
+        phase,
+        "https://github.com/a/b.git",
+    );
+    let calls = std::cell::RefCell::new(Vec::new());
+    let rollback = |_: &Path| {
+        calls.borrow_mut().push("rollback");
+        if undo {
+            Ok(())
+        } else {
+            Err(dot::Error::Usage {
+                message: "transaction-owned paths changed; refusing rollback",
+            })
+        }
+    };
+    let fresh = |inputs: &FreshInputs| {
+        assert_eq!(inputs.origin, origin);
+        calls.borrow_mut().push("fresh");
+        report(0)
+    };
+    let engine = CommandEngine {
+        remote_default_branch: &|_| Some("main".to_owned()),
+        resume: &|_, _, _| panic!("a rolled-back transaction must not resume"),
+        rollback: &rollback,
+        fresh: &fresh,
+    };
+    let env = CommandEnv {
+        home: home.to_str().unwrap(),
+        xdg_state_home: state.to_str().unwrap(),
+        skip_provider: None,
+        source_root: Path::new(env!("CARGO_MANIFEST_DIR")),
+    };
+    let out = c::run(&env, &engine, &words(&["--yes", origin]));
+    let calls = calls.into_inner();
+    (out, calls)
+}
+#[test]
+fn a_begun_rollback_finishes_before_a_new_run() {
+    for phase in ["rolling-back", "restoring"] {
+        // The undone transaction does not decide what comes next.
+        for origin in ["https://github.com/a/b.git", "https://github.com/c/d.git"] {
+            let (out, calls) = run_over_begun_rollback(phase, origin, true);
+            assert_eq!(out.code, 0);
+            assert_eq!(calls, ["rollback", "fresh"], "{phase} {origin}");
+        }
+        let (out, calls) = run_over_begun_rollback(phase, "https://github.com/a/b.git", false);
+        assert_eq!(out.code, 1);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("refusing rollback"));
+        assert_eq!(
+            calls,
+            ["rollback"],
+            "nothing may start over a failed rollback"
+        );
+    }
+}
+#[test]
+fn finish_step_follows_the_phase() {
+    let step = |phase| c::finish_step(phase, "https://github.com/a/b.git", "main");
+    let rerun = "dot init --branch main https://github.com/a/b.git";
+    assert!(step("publishing").contains("to undo it"));
+    assert!(!step("converging").contains("--rollback"));
+    for phase in ["rolling-back", "restoring"] {
+        let text = step(phase);
+        assert!(text.starts_with("run 'dot init --rollback' to finish undoing it"));
+        assert!(
+            text.contains(rerun) && text.ends_with("to start over"),
+            "{text}"
+        );
+    }
+}
