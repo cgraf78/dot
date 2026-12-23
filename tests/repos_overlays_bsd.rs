@@ -123,7 +123,7 @@ fn bsd_stat_octal_mode_agrees() {
     // branch would render `81a4` / `a1ff` here.
     for (name, mode_pin) in [("doc.txt", ":100644:8:"), ("link", ":120777:7:")] {
         let target = home.join(name);
-        let identity = repos_overlays::replacement_identity(home, &target)
+        let identity = repos_overlays::replacement_identity(&target)
             .unwrap_or_else(|error| panic!("BSD replacement identity for {name:?}: {error:?}"));
         assert!(
             identity.contains(mode_pin),

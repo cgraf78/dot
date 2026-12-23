@@ -12,7 +12,7 @@
 //! gates live in their focused modules. Those call sites cross as closures in
 //! [`ParentHooks`], one per shell call
 //! site with the verifier arguments bound positionally, the way the
-//! rollback lane binds its verifiers. The `git hash-object --stdin`
+//! rollback lane binds its verifiers. The blob-ID
 //! digest, the `mkdir`/`chmod` provisioning, the identity and mode
 //! reads, and the exclusive rename are engine mechanics, not ported
 //! functions: they run natively here through [`crate::temp`], like
@@ -49,7 +49,6 @@ use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use crate::errors::{Error, Result};
 use crate::temp;
@@ -211,50 +210,6 @@ fn read_fields(line: &[u8], out: &mut [Vec<u8>]) {
     *last = rest.to_vec();
 }
 
-/// Strip every trailing newline, exactly like command substitution.
-fn chomp_newlines(bytes: &[u8]) -> &[u8] {
-    let mut text = bytes;
-    while text.last() == Some(&b'\n') {
-        text = &text[..text.len() - 1];
-    }
-    text
-}
-
-/// `git hash-object --stdin` over raw bytes (content hashing is
-/// store-independent, so no `--git-dir`): the shell's
-/// `printf '%s' ... | git hash-object --stdin`, run natively like
-/// the rollback lane's twin. `LC_ALL=C` is pinned, never `envs`.
-fn hash_stdin_bytes(payload: &[u8]) -> Result<String> {
-    let mut command = crate::init_client_identity::host_git_command();
-    command
-        .args(["hash-object", "--stdin"])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // Read-only Git builtin that starts no helpers: Detach skips the host-wide
-    // completion scan, while cancellation still takes the strict path. A Git
-    // wrapper's stragglers may outlive it, and no caller needs them gone.
-    let output = crate::cleanup::run_session_output_with_input(
-        command,
-        payload,
-        None,
-        crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
-        crate::cleanup::LingerPolicy::Detach,
-    )
-    .map_err(|source| Error::Io {
-        context: "reap git hash-object",
-        source,
-    })?;
-    if !output.status.success() {
-        return Err(Error::Command {
-            command: "git hash-object --stdin".to_string(),
-            status: Some(output.status.to_string()),
-        });
-    }
-    Ok(String::from_utf8_lossy(chomp_newlines(&output.stdout)).into_owned())
-}
-
 /// Lossy scalar for record words: intent words are engine
 /// vocabulary the record gates to tab/newline-free text (the
 /// candidate lane precedent).
@@ -304,7 +259,7 @@ pub fn parent_directories(
         current_raw.push(b'/');
         current_raw.extend_from_slice(&parent_rel);
         let current = PathBuf::from(OsString::from_vec(current_raw));
-        let hash = hash_stdin_bytes(&parent_rel)?;
+        let hash = temp::text_digest(&parent_rel);
         // intent=$transaction/parent-intent.$hash.
         let mut intent_raw = transaction_raw.to_vec();
         intent_raw.extend_from_slice(b"/parent-intent.");
@@ -492,19 +447,5 @@ mod tests {
         );
         assert_eq!(strip_home_prefix(home, b"/home/other/x"), b"/home/other/x",);
         assert_eq!(strip_home_prefix(home, b"/home/op"), b"/home/op");
-    }
-
-    #[test]
-    fn content_hash_runs_without_host_process_snapshot() {
-        crate::cleanup::reset_global_process_snapshot_calls();
-        assert_eq!(
-            hash_stdin_bytes(b"").expect("hash"),
-            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
-        );
-        assert_eq!(
-            crate::cleanup::global_process_snapshot_calls(),
-            0,
-            "a content hash must not pay a host-wide process walk"
-        );
     }
 }

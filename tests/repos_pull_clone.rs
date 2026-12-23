@@ -61,10 +61,13 @@ struct Repo {
 }
 impl Repo {
     fn new(tag: &str) -> Self {
+        Self::with_format(tag, "sha1")
+    }
+    fn with_format(tag: &str, format: &str) -> Self {
         let dir = TempDir::new(tag).unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
-        git(&root, &["init", "-q"]);
+        git(&root, &["init", "-q", "--object-format", format]);
         stage(&root, "file.txt", b"data\n");
         stage(&root, "sub/nested.txt", b"nested\n");
         std::os::unix::fs::symlink("file.txt", root.join("link")).unwrap();
@@ -150,6 +153,25 @@ fn path_modes_validate_content_shape_and_safe_paths() {
         &file_oid,
         mask()
     ));
+}
+
+#[test]
+fn path_modes_check_sha256_repositories() {
+    let repo = Repo::with_format("clone-path-modes-sha256", "sha256");
+    let committed =
+        |relative: &str| git_line(&repo.root, &["rev-parse", &format!("HEAD:{relative}")]);
+    let (file_oid, link_oid) = (committed("file.txt"), committed("link"));
+    assert_eq!((file_oid.len(), link_oid.len()), (64, 64));
+    let matches = |relative: &str, mode: &str, oid: &str| {
+        cloned_overlay_path_modes(&repo.text, relative, mode, oid, mask())
+    };
+    assert!(matches("file.txt", "100644", &file_oid));
+    assert!(matches("link", "120000", &link_oid));
+    stage(&repo.root, "file.txt", b"dirty\n");
+    assert!(!matches("file.txt", "100644", &file_oid));
+    std::fs::remove_file(repo.root.join("link")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", repo.root.join("link")).unwrap();
+    assert!(!matches("link", "120000", &link_oid));
 }
 
 #[test]

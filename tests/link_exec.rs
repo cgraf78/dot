@@ -97,8 +97,6 @@ impl Fixture {
             source_root: None,
             source_identity: None,
             euid: dot::temp::current_uid().unwrap(),
-            source_root_git: &self.root,
-            tmp: &self.root,
             tool: &tool,
             palette: &palette,
             multibyte: false,

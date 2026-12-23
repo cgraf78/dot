@@ -367,7 +367,6 @@ fn move_conflicts_parks_live_tree() {
         &manifest,
         &backup,
         &home,
-        dir.path(),
         &present,
         &private_dir,
         &mut cache,
@@ -396,7 +395,6 @@ fn move_conflicts_parks_live_tree() {
         &manifest,
         &backup,
         &home,
-        dir.path(),
         &present,
         &private_dir,
         &mut cache,
@@ -417,7 +415,6 @@ fn move_conflicts_refuses() {
         &manifest,
         &backup,
         &home,
-        dir.path(),
         &present,
         &private_dir,
         &mut cache,
@@ -429,7 +426,6 @@ fn move_conflicts_refuses() {
             &manifest,
             &backup,
             &home,
-            dir.path(),
             &present,
             &private_dir,
             &mut cache
@@ -447,16 +443,7 @@ fn move_conflicts_refuses() {
     let never = |_: &Path, _: &str, _: &str, _: &str, _: &str, _: &str, _: &str| false;
     let mut cache = MoveCache::default();
     assert!(
-        plan::move_conflicts(
-            &manifest,
-            &backup,
-            &home,
-            dir.path(),
-            &never,
-            &private_dir,
-            &mut cache
-        )
-        .is_err()
+        plan::move_conflicts(&manifest, &backup, &home, &never, &private_dir, &mut cache).is_err()
     );
     assert_eq!(shape(&home.join("file1")), Some(b"tampered\n".to_vec()));
 
@@ -473,7 +460,6 @@ fn move_conflicts_refuses() {
             &manifest,
             &backup,
             &home,
-            dir.path(),
             &present,
             &private_dir,
             &mut cache
@@ -497,7 +483,6 @@ fn move_conflicts_refuses() {
             &manifest,
             &backup,
             &home,
-            dir.path(),
             &present,
             &fail_private,
             &mut MoveCache::default()
@@ -530,7 +515,6 @@ fn move_conflicts_refuses_a_live_file_rewritten_after_snapshot() {
         &manifest,
         &backup,
         &home,
-        dir.path(),
         &matches,
         &private_dir,
         &mut MoveCache::default(),
@@ -648,7 +632,6 @@ fn move_conflicts_record_rows() {
             &manifest,
             &backup,
             &home,
-            dir.path(),
             &recorder.matcher(),
             &private_dir,
             &mut MoveCache::default(),

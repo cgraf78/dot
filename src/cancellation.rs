@@ -14,6 +14,12 @@ impl Interrupted {
     pub(crate) fn status(self) -> i32 {
         128 + self.0
     }
+
+    /// A signal that no process received, for tests of code that stops on one.
+    #[cfg(test)]
+    pub(crate) fn for_test(signal: i32) -> Self {
+        Self(signal)
+    }
 }
 
 /// Refuse the next operation after the process signal owner has latched a

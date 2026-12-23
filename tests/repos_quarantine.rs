@@ -82,7 +82,6 @@ fn inputs(
         snapshot: repos_overlays::RollbackSnapshot { paths, targets },
         context: context(root, configured),
         tool: tool.clone(),
-        source_root: root.to_path_buf(),
     }
 }
 
@@ -145,7 +144,7 @@ fn quarantine_rollback_link_preserves_the_named_outcome_and_filesystem_contract(
                         PathBuf::from(&target)
                     );
                     assert_eq!(
-                        repos_overlays::replacement_identity(root, &adoption.parked).unwrap(),
+                        repos_overlays::replacement_identity(&adoption.parked).unwrap(),
                         adoption.expected
                     );
                     assert_eq!(

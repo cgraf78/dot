@@ -1,5 +1,6 @@
 //! Native contracts for durable overlay replacement records.
 
+use dot::digest::ObjectFormat;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -47,47 +48,12 @@ fn replacement_record_path_binds_the_absolute_destination() {
     for relative in ["app.conf", "deep/nested.conf"] {
         let destination = scope.path().join(relative).to_string_lossy().into_owned();
         assert_eq!(
-            repos_overlays::replacement_record_path(
-                &destination,
-                &manifest.to_string_lossy(),
-                scope.path()
-            ),
+            repos_overlays::replacement_record_path(&destination, &manifest.to_string_lossy()),
             Some(format!(
                 "{}.replace.{}",
                 manifest.display(),
                 hash(&destination)
             ))
-        );
-    }
-}
-
-#[test]
-fn replacement_hash_object_format_has_literal_git_blob_values() {
-    let scope = TempDir::new("replacement-format").unwrap();
-    for (format, value, expected) in [
-        (
-            "sha1",
-            "alpha",
-            Some("7e74e68b2a782a3aead46d987a63ca1c91091c13"),
-        ),
-        (
-            "sha256",
-            "alpha",
-            Some("a127e6ce46f35284822de1324a3ed0d3430cb75e4417061c719749a26d59a364"),
-        ),
-        ("sha1", "", Some("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")),
-        (
-            "sha256",
-            "",
-            Some("473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"),
-        ),
-        ("bogus", "alpha", None),
-        ("", "alpha", None),
-    ] {
-        assert_eq!(
-            repos_overlays::replacement_hash_object_format(format, value, scope.path()).as_deref(),
-            expected,
-            "{format:?} {value:?}"
         );
     }
 }
@@ -99,8 +65,7 @@ fn legacy_record_path_accepts_only_the_alternate_object_format_for_the_destinati
     let manifest = root.join("manifest.tsv").to_string_lossy().into_owned();
     let destination = root.join("app.conf").to_string_lossy().into_owned();
     let current = hash(&destination);
-    let alternate =
-        repos_overlays::replacement_hash_object_format("sha256", &destination, root).unwrap();
+    let alternate = ObjectFormat::Sha256.blob_id(destination.as_bytes());
     let legacy = format!("{manifest}.replace.{alternate}");
     for (name, record, candidate, expected) in [
         ("legacy-sha256", legacy.clone(), destination.clone(), true),
@@ -131,7 +96,7 @@ fn legacy_record_path_accepts_only_the_alternate_object_format_for_the_destinati
     ] {
         assert_eq!(
             repos_overlays::replacement_legacy_record_path_matches(
-                &record, &candidate, &current, &manifest, root
+                &record, &candidate, &current, &manifest
             ),
             expected,
             "{name}"
@@ -146,8 +111,8 @@ fn replacement_generation_matches_content_and_nofollow_legacy_identity() {
     let file = stage(root, "app.conf", b"body\n", 0o600);
     let link = root.join("link.conf");
     std::os::unix::fs::symlink("app.conf", &link).unwrap();
-    let file_content = repos_overlays::replacement_identity(root, &file).unwrap();
-    let link_content = repos_overlays::replacement_identity(root, &link).unwrap();
+    let file_content = repos_overlays::replacement_identity(&file).unwrap();
+    let link_content = repos_overlays::replacement_identity(&link).unwrap();
     let file_meta = std::fs::symlink_metadata(&file).unwrap();
     let link_meta = std::fs::symlink_metadata(&link).unwrap();
     let file_legacy = format!("{}:{}", file_meta.dev(), file_meta.ino());
@@ -187,7 +152,7 @@ fn replacement_generation_matches_content_and_nofollow_legacy_identity() {
         ),
     ] {
         assert_eq!(
-            repos_overlays::replacement_generation_matches(&path, &expected, kind, root, None),
+            repos_overlays::replacement_generation_matches(&path, &expected, kind, None),
             answer,
             "{name}"
         );
@@ -219,13 +184,11 @@ fn replacement_generation_survives_a_renumbered_device_only_for_older_objects() 
         let second = std::time::Duration::from_secs(1);
         let (after, before) = (Some(born + second), born.checked_sub(second));
         let meta = std::fs::symlink_metadata(&path).unwrap();
-        let content = renumbered(&repos_overlays::replacement_identity(root, &path).unwrap());
+        let content = renumbered(&repos_overlays::replacement_identity(&path).unwrap());
         let legacy = renumbered(&format!("{}:{}", meta.dev(), meta.ino()));
         for (expected, kind) in [(&content, "content"), (&legacy, "legacy")] {
             let matches = |journaled| {
-                repos_overlays::replacement_generation_matches(
-                    &path, expected, kind, root, journaled,
-                )
+                repos_overlays::replacement_generation_matches(&path, expected, kind, journaled)
             };
             let name = format!("{} {kind}", path.display());
             assert!(matches(after), "{name}");
@@ -236,7 +199,7 @@ fn replacement_generation_survives_a_renumbered_device_only_for_older_objects() 
         let mut stale = content.clone();
         stale.push('0');
         assert!(!repos_overlays::replacement_generation_matches(
-            &path, &stale, "content", root, after
+            &path, &stale, "content", after
         ));
     }
 }
@@ -316,7 +279,7 @@ fn record_fixture(root: &Path) -> RecordFixture {
     let parent = physical.parent().unwrap();
     let transaction = parent.join(".app.conf.dot-overlay-replace-v1");
     std::fs::create_dir(&transaction).unwrap();
-    let expected = repos_overlays::replacement_identity(root, &physical).unwrap();
+    let expected = repos_overlays::replacement_identity(&physical).unwrap();
     let meta = std::fs::symlink_metadata(&physical).unwrap();
     let legacy = format!("{}:{}", meta.dev(), meta.ino());
     let parent_meta = std::fs::symlink_metadata(parent).unwrap();
@@ -366,12 +329,7 @@ fn replacement_read_validates_privacy_shape_name_identity_and_transaction_bindin
             fixture.expected.clone()
         };
         let record_name = if case == "legacy" {
-            let alternate = repos_overlays::replacement_hash_object_format(
-                "sha256",
-                &fixture.destination,
-                root,
-            )
-            .unwrap();
+            let alternate = ObjectFormat::Sha256.blob_id(fixture.destination.as_bytes());
             format!("{manifest}.replace.{alternate}")
         } else if case == "wrong-name" {
             root.join("renamed").to_string_lossy().into_owned()
@@ -406,13 +364,8 @@ fn replacement_read_validates_privacy_shape_name_identity_and_transaction_bindin
             std::fs::Permissions::from_mode(if case == "open-record" { 0o644 } else { 0o600 }),
         )
         .unwrap();
-        let read = repos_overlays::replacement_read(
-            &record,
-            &manifest,
-            dot::temp::current_uid().unwrap(),
-            root,
-            root,
-        );
+        let read =
+            repos_overlays::replacement_read(&record, &manifest, dot::temp::current_uid().unwrap());
         let accepted = matches!(case, "content" | "legacy");
         assert_eq!(read.is_some(), accepted, "{case}");
         if let Some(record) = read {

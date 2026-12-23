@@ -162,14 +162,12 @@ pub fn write_private_line(
 
 /// `_dot_init_entry_stage`: the transaction-derived stage path
 /// for `path`: `$HOME/[$parent/].dot-init-entry.$nonce.$hash`
-/// where `hash` is `git hash-object --stdin` over the raw path
+/// where `hash` is [`temp::text_digest`] over the raw path
 /// bytes and `parent` is empty for a top-level entry, exactly as
 /// the shell's `${path%/*}` (a trailing slash keeps its empty
 /// leaf parent, since only tree paths ever arrive here).
-/// `source_root` is the `DOT_SOURCE_ROOT` binding the hash
-/// subprocess runs under; the digest depends only on the bytes.
-pub fn entry_stage(home: &Path, path: &str, nonce: &str, source_root: &Path) -> Result<PathBuf> {
-    let hash = temp::file_text_digest(source_root, path.as_bytes())?;
+pub fn entry_stage(home: &Path, path: &str, nonce: &str) -> Result<PathBuf> {
+    let hash = temp::text_digest(path.as_bytes());
     let parent = match path.rfind('/') {
         Some(index) => &path[..index],
         None => "",
@@ -215,7 +213,6 @@ pub fn entry_intent(
     expected_path: &str,
     home: &Path,
     nonce: &str,
-    source_root: &Path,
 ) -> Result<EntryIntent> {
     if !is_real_file(file) {
         return Err(Error::Usage {
@@ -244,7 +241,7 @@ pub fn entry_intent(
             });
         }
     };
-    let expected_stage = entry_stage(home, expected_path, nonce, source_root)?;
+    let expected_stage = entry_stage(home, expected_path, nonce)?;
     let mut prefix = home.as_os_str().as_bytes().to_vec();
     prefix.push(b'/');
     let expected_rel: &[u8] = match expected_stage
@@ -325,13 +322,7 @@ fn stage_claim_body(kind: &str, nonce: &str, path: &str) -> Vec<u8> {
 /// `stage_claim_body()`. A failed read or hash run fails the
 /// match rather than erroring, like the shell's `[[ ... ]]`
 /// chain past a failed substitution.
-pub fn stage_claim_matches(
-    stage: &Path,
-    kind: &str,
-    path: &str,
-    nonce: &str,
-    source_root: &Path,
-) -> bool {
+pub fn stage_claim_matches(stage: &Path, kind: &str, path: &str, nonce: &str) -> bool {
     if !matches!(kind, "entry" | "parent") {
         return false;
     }
@@ -354,7 +345,7 @@ pub fn stage_claim_matches(
         return false;
     }
     let expected = stage_claim_body(kind, nonce, path);
-    temp::stdin_matches_file(source_root, &expected, &marker).unwrap_or(false)
+    temp::content_matches_file(&expected, &marker).unwrap_or(false)
 }
 
 /// `_dot_init_stage_claim_write`: publish the claim marker for
@@ -373,7 +364,6 @@ pub fn stage_claim_write(
     kind: &str,
     path: &str,
     nonce: &str,
-    source_root: &Path,
     cache: &mut temp::MoveCache,
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -398,7 +388,7 @@ pub fn stage_claim_write(
         },
     )?;
     temp::move_noreplace_cached(&temporary, &marker, cache)?;
-    if !stage_claim_matches(stage, kind, path, nonce, source_root) {
+    if !stage_claim_matches(stage, kind, path, nonce) {
         return Err(Error::Usage {
             message: "stage claim does not match after write",
         });
@@ -433,14 +423,8 @@ pub fn stage_claim_only(stage: &Path) -> bool {
 /// without touching the marker, like the shell's gate before
 /// `rm -f`; a marker already gone reads as removed, like `rm
 /// -f` on a missing path.
-pub fn stage_claim_remove(
-    stage: &Path,
-    kind: &str,
-    path: &str,
-    nonce: &str,
-    source_root: &Path,
-) -> Result<()> {
-    if !stage_claim_matches(stage, kind, path, nonce, source_root) {
+pub fn stage_claim_remove(stage: &Path, kind: &str, path: &str, nonce: &str) -> Result<()> {
+    if !stage_claim_matches(stage, kind, path, nonce) {
         return Err(Error::Usage {
             message: "stage claim does not match",
         });

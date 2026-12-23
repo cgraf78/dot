@@ -186,10 +186,9 @@ fn crash(root: &Path, relative: &str, manifest: &str) -> Crash {
     let transaction = parent.join(".app.conf.dot-overlay-replace-v1");
     let parent_meta = std::fs::symlink_metadata(parent).unwrap();
     let parent_identity = format!("{}:{}", parent_meta.dev(), parent_meta.ino());
-    let expected = repos_overlays::replacement_identity(root, &physical).unwrap();
-    let record = PathBuf::from(
-        repos_overlays::replacement_record_path(&destination, manifest, root).unwrap(),
-    );
+    let expected = repos_overlays::replacement_identity(&physical).unwrap();
+    let record =
+        PathBuf::from(repos_overlays::replacement_record_path(&destination, manifest).unwrap());
     Crash {
         destination,
         physical,
@@ -306,8 +305,6 @@ fn recover_replacement_converges_settled_parked_and_linked_crash_states() {
             &fixture.record,
             &manifest,
             dot::temp::current_uid().unwrap(),
-            root,
-            root,
             &root.to_string_lossy(),
             &tool,
         );
@@ -379,8 +376,6 @@ fn recover_renumbered(backdate: bool) -> Option<(bool, String)> {
         &fixture.record,
         &manifest,
         dot::temp::current_uid().unwrap(),
-        root,
-        root,
         &root.to_string_lossy(),
         &tool,
     );
@@ -433,8 +428,6 @@ fn recover_replacements_uses_byte_order_and_stops_at_the_first_bad_record() {
         let result = repos_overlays::recover_replacements(
             &manifest,
             dot::temp::current_uid().unwrap(),
-            root,
-            root,
             &root.to_string_lossy(),
             &tool,
         );
@@ -483,7 +476,7 @@ fn publish_link_preserves_fresh_and_replacement_failure_boundaries() {
             std::fs::write(&destination, b"old").unwrap();
         }
         let expected =
-            replacing.then(|| repos_overlays::replacement_identity(root, &destination).unwrap());
+            replacing.then(|| repos_overlays::replacement_identity(&destination).unwrap());
         if case == "replace-stale" {
             std::fs::write(&destination, b"new").unwrap();
         }
@@ -492,12 +485,8 @@ fn publish_link_preserves_fresh_and_replacement_failure_boundaries() {
             std::fs::create_dir(&transaction).unwrap();
         }
         let record = PathBuf::from(
-            repos_overlays::replacement_record_path(
-                &destination.to_string_lossy(),
-                &manifest,
-                root,
-            )
-            .unwrap(),
+            repos_overlays::replacement_record_path(&destination.to_string_lossy(), &manifest)
+                .unwrap(),
         );
         if matches!(
             case,
@@ -507,7 +496,7 @@ fn publish_link_preserves_fresh_and_replacement_failure_boundaries() {
                 std::fs::write(&record, b"garbage\n").unwrap();
             } else {
                 let parent_meta = std::fs::symlink_metadata(&parent).unwrap();
-                let identity = repos_overlays::replacement_identity(root, &destination).unwrap();
+                let identity = repos_overlays::replacement_identity(&destination).unwrap();
                 std::fs::write(
                     &record,
                     format!(
@@ -533,8 +522,6 @@ fn publish_link_preserves_fresh_and_replacement_failure_boundaries() {
             inputs: &environment,
             manifest: &manifest,
             euid: dot::temp::current_uid().unwrap(),
-            source_root: root,
-            tmp: root,
             tool: &tool,
         });
         let expected_ok = matches!(

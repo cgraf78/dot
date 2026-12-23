@@ -7,9 +7,6 @@ use std::path::{Path, PathBuf};
 fn root(tag: &str) -> TempDir {
     TempDir::new(tag).expect("fixture root")
 }
-fn source() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
 fn mode(path: &Path) -> u32 {
     std::fs::symlink_metadata(path)
         .unwrap()
@@ -77,7 +74,7 @@ fn prepare_creates_owned_stage() {
     );
     assert_eq!(mode(&s), 0o700);
     assert_eq!(mode(&s.join(txn::PREPARATION_MARKER_NAME)), 0o600);
-    assert!(txn::transaction_stage_owned(source(), &s));
+    assert!(txn::transaction_stage_owned(&s));
 }
 #[test]
 fn prepare_fails_when_parent_unmakable() {
@@ -90,14 +87,14 @@ fn prepare_fails_when_parent_unmakable() {
 fn owned_gate_accepts_prepared_stage() {
     let r = root("txn-owned");
     let (_, s) = prepared(&r);
-    assert!(txn::transaction_stage_owned(source(), &s));
+    assert!(txn::transaction_stage_owned(&s));
 }
 #[test]
 fn owned_gate_rejects_forgery() {
     let r = root("txn-forgery");
     let (_, s) = prepared(&r);
     std::fs::write(s.join(txn::PREPARATION_MARKER_NAME), b"forged\n").unwrap();
-    assert!(!txn::transaction_stage_owned(source(), &s));
+    assert!(!txn::transaction_stage_owned(&s));
 }
 #[test]
 fn recover_keeps_only_unowned() {
@@ -105,7 +102,7 @@ fn recover_keeps_only_unowned() {
     let (t, owned) = prepared(&r);
     let foreign = PathBuf::from(format!("{}.prepare.foreign", t.display()));
     std::fs::create_dir(&foreign).unwrap();
-    assert!(txn::recover_transaction_stages(source(), &t));
+    assert!(txn::recover_transaction_stages(&t));
     assert!(!owned.exists());
     assert!(foreign.exists());
 }
@@ -113,7 +110,6 @@ fn recover_keeps_only_unowned() {
 fn recover_missing_parent_succeeds() {
     let r = root("txn-recover-missing");
     assert!(txn::recover_transaction_stages(
-        source(),
         &r.path().join("missing/transaction")
     ));
 }
@@ -123,7 +119,7 @@ fn publish_moves_stage() {
     let (t, s) = prepared(&r);
     std::fs::write(s.join("record"), b"record\n").unwrap();
     let mut c = MoveCache::default();
-    assert!(txn::publish_transaction(source(), &s, &t, &mut c));
+    assert!(txn::publish_transaction(&s, &t, &mut c));
     assert!(!s.exists());
     assert_eq!(std::fs::read(t.join("record")).unwrap(), b"record\n");
 }
@@ -132,7 +128,7 @@ fn publish_rejects_missing_record() {
     let r = root("txn-publish-missing");
     let (t, s) = prepared(&r);
     let mut c = MoveCache::default();
-    assert!(!txn::publish_transaction(source(), &s, &t, &mut c));
+    assert!(!txn::publish_transaction(&s, &t, &mut c));
     assert!(s.exists());
 }
 #[test]
@@ -142,7 +138,7 @@ fn publish_rejects_late_transaction() {
     std::fs::write(s.join("record"), b"record\n").unwrap();
     std::fs::create_dir(&t).unwrap();
     let mut c = MoveCache::default();
-    assert!(!txn::publish_transaction(source(), &s, &t, &mut c));
+    assert!(!txn::publish_transaction(&s, &t, &mut c));
     assert!(s.exists());
 }
 #[test]
@@ -152,6 +148,6 @@ fn publish_rejects_forged_stage() {
     std::fs::write(s.join("record"), b"record\n").unwrap();
     std::fs::write(s.join(txn::PREPARATION_MARKER_NAME), b"forged\n").unwrap();
     let mut c = MoveCache::default();
-    assert!(!txn::publish_transaction(source(), &s, &t, &mut c));
+    assert!(!txn::publish_transaction(&s, &t, &mut c));
     assert!(s.exists());
 }

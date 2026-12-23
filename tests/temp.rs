@@ -162,28 +162,21 @@ fn reading_umask_never_changes_concurrent_creation_modes() {
 }
 
 #[test]
-fn git_digests_equality_and_hash_pair_contracts_are_byte_exact() {
+fn content_digests_compare_exact_bytes() {
     let dir = TempDir::new("temp-digest").unwrap();
     let a = file(dir.path(), "a", b"same\n", 0o644);
     let b = file(dir.path(), "b", b"same\n", 0o644);
     let c = file(dir.path(), "c", b"different\n", 0o644);
-    let digest = temp::file_digest(dir.path(), &a).unwrap();
-    assert!(matches!(digest.len(), 40 | 64));
-    assert!(
-        digest
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    );
-    assert_eq!(
-        digest,
-        temp::file_text_digest(dir.path(), b"same\n").unwrap()
-    );
-    assert!(temp::files_equal(dir.path(), &a, &b).unwrap());
-    assert!(!temp::files_equal(dir.path(), &a, &c).unwrap());
-    assert!(temp::stdin_matches_file(dir.path(), b"same\n", &a).unwrap());
-    assert!(temp::hash_pair_equal(&format!("{digest}\n{digest}\n")));
-    assert!(!temp::hash_pair_equal(&format!("{digest}\n0{digest}")));
-    assert!(!temp::hash_pair_equal("not-a-hash\nnot-a-hash"));
+    let missing = dir.path().join("missing");
+    assert_eq!(temp::file_digest(&a).unwrap(), temp::text_digest(b"same\n"));
+    assert!(temp::files_equal(&a, &b).unwrap());
+    assert!(!temp::files_equal(&a, &c).unwrap());
+    assert!(temp::content_matches_file(b"same\n", &a).unwrap());
+    assert!(!temp::content_matches_file(b"same", &a).unwrap());
+    // A file that cannot be read is an error, never "different".
+    assert!(temp::file_digest(&missing).is_err());
+    assert!(temp::files_equal(&a, &missing).is_err());
+    assert!(temp::content_matches_file(b"", &missing).is_err());
 }
 
 #[test]

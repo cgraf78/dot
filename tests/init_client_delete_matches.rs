@@ -77,8 +77,7 @@ fn match_repo(dir: &Path) -> (PathBuf, String) {
 #[test]
 fn symlink_matches_its_tree_blob() {
     let dir = TempDir::new("delete-matches-link").expect("temp dir");
-    let (repo, oid) = match_repo(dir.path());
-    let git_dir = repo.join(".git");
+    let (_repo, oid) = match_repo(dir.path());
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).expect("home dir");
     std::fs::write(home.join("plain.txt"), b"plain\n").expect("home plain");
@@ -86,7 +85,7 @@ fn symlink_matches_its_tree_blob() {
 
     // A live symlink carrying the tracked target matches its blob.
     assert!(
-        candidate_matches_git(&git_dir, "main", "120000", &oid, "ptr", &home),
+        candidate_matches_git("120000", &oid, "ptr", &home),
         "live symlink matches its tree blob"
     );
 
@@ -94,7 +93,7 @@ fn symlink_matches_its_tree_blob() {
     std::fs::remove_file(home.join("ptr")).expect("remove link");
     std::os::unix::fs::symlink("other", home.join("ptr")).expect("retarget");
     assert!(
-        !candidate_matches_git(&git_dir, "main", "120000", &oid, "ptr", &home),
+        !candidate_matches_git("120000", &oid, "ptr", &home),
         "retargeted link does not match"
     );
 
@@ -102,19 +101,19 @@ fn symlink_matches_its_tree_blob() {
     std::fs::remove_file(home.join("ptr")).expect("remove link");
     std::fs::write(home.join("ptr"), b"plain.txt").expect("plain file");
     assert!(
-        !candidate_matches_git(&git_dir, "main", "120000", &oid, "ptr", &home),
+        !candidate_matches_git("120000", &oid, "ptr", &home),
         "regular file does not match as a link"
     );
 
     // A mode-120000 probe of a regular candidate also fails.
     assert!(
-        !candidate_matches_git(&git_dir, "main", "120000", &oid, "plain.txt", &home),
+        !candidate_matches_git("120000", &oid, "plain.txt", &home),
         "regular candidate does not match as a link"
     );
 
     // Unknown modes never match.
     assert!(
-        !candidate_matches_git(&git_dir, "main", "100600", &oid, "ptr", &home),
+        !candidate_matches_git("100600", &oid, "ptr", &home),
         "unknown mode never matches"
     );
 }

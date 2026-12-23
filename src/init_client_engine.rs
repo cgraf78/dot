@@ -159,14 +159,8 @@ impl<'a> Production<'a> {
                 let relative = std::str::from_utf8(relative).map_err(|_| Error::Usage {
                     message: "parent path is not UTF-8",
                 })?;
-                record::parent_record(
-                    transaction,
-                    relative,
-                    &self.home,
-                    &journal.nonce,
-                    self.source_root,
-                )
-                .map(|found| parent_reply(&found))
+                record::parent_record(transaction, relative, &self.home, &journal.nonce)
+                    .map(|found| parent_reply(&found))
             }),
             write_private_line: Box::new(|file: &Path, line: &[u8], replace: bool| {
                 let line = std::str::from_utf8(line).map_err(|_| Error::Usage {
@@ -180,21 +174,14 @@ impl<'a> Production<'a> {
                     message: "claim path is not UTF-8",
                 })?;
                 let mut cache = self.moves.clone();
-                entry::stage_claim_write(
-                    stage,
-                    kind,
-                    path,
-                    &journal.nonce,
-                    self.source_root,
-                    &mut cache,
-                )
+                entry::stage_claim_write(stage, kind, path, &journal.nonce, &mut cache)
             }),
             stage_claim_matches: Box::new(|stage: &Path, kind: &str, path: &[u8]| {
                 let path = std::str::from_utf8(path).map_err(|_| Error::Usage {
                     message: "claim path is not UTF-8",
                 })?;
                 matched(
-                    entry::stage_claim_matches(stage, kind, path, &journal.nonce, self.source_root),
+                    entry::stage_claim_matches(stage, kind, path, &journal.nonce),
                     "stage claim does not match",
                 )
             }),
@@ -208,7 +195,7 @@ impl<'a> Production<'a> {
                 let path = std::str::from_utf8(path).map_err(|_| Error::Usage {
                     message: "claim path is not UTF-8",
                 })?;
-                entry::stage_claim_remove(stage, kind, path, &journal.nonce, self.source_root)
+                entry::stage_claim_remove(stage, kind, path, &journal.nonce)
             }),
             private_directory_matches: Box::new(
                 |path: &Path, identity: Option<&str>, mode: Option<&str>| {
@@ -510,7 +497,6 @@ impl<'a> Production<'a> {
                 manifest,
                 backup,
                 &self.home,
-                self.source_root,
                 &state_matches,
                 &ensure_private_dir,
                 &mut cache,
@@ -616,29 +602,22 @@ impl<'a> Production<'a> {
             })
         };
         let candidate_matches_git = |mode: &str, oid: &str, path: &str| {
-            delete::candidate_matches_git(git_dir, &journal.commit, mode, oid, path, &self.home)
+            delete::candidate_matches_git(mode, oid, path, &self.home)
         };
         let publish_one =
             |transaction: &Path, intent_file: &Path, mode: &str, oid: &str, path: &str| {
                 self.publish_one_step(transaction, intent_file, mode, oid, path, journal)
             };
         let entry_intent = |file: &Path, mode: &str, oid: &str, path: &str| {
-            entry::entry_intent(
-                file,
-                mode,
-                oid,
-                path,
-                &self.home,
-                &journal.nonce,
-                self.source_root,
-            )
-            .map(|intent| publish::IntentRecord {
-                phase: intent.phase,
-                stage: intent.stage,
-                dev: intent.dev,
-                ino: intent.ino,
-                next_dev: intent.next_dev,
-                next_ino: intent.next_ino,
+            entry::entry_intent(file, mode, oid, path, &self.home, &journal.nonce).map(|intent| {
+                publish::IntentRecord {
+                    phase: intent.phase,
+                    stage: intent.stage,
+                    dev: intent.dev,
+                    ino: intent.ino,
+                    next_dev: intent.next_dev,
+                    next_ino: intent.next_ino,
+                }
             })
         };
         let private_directory_matches = |path: &Path, identity: &str, mode: &str| {
@@ -646,7 +625,7 @@ impl<'a> Production<'a> {
         };
         let stage_only_next = |stage: &Path| entry::entry_stage_only_next(stage);
         let stage_claim_matches = |stage: &Path, kind: &str, path: &str| {
-            entry::stage_claim_matches(stage, kind, path, &journal.nonce, self.source_root)
+            entry::stage_claim_matches(stage, kind, path, &journal.nonce)
         };
         let private_empty_directory_matches = |path: &Path, identity: &str, mode: &str| {
             delete::private_empty_directory_matches(
@@ -657,7 +636,7 @@ impl<'a> Production<'a> {
             )
         };
         let stage_claim_remove = |stage: &Path, kind: &str, path: &str| {
-            entry::stage_claim_remove(stage, kind, path, &journal.nonce, self.source_root)
+            entry::stage_claim_remove(stage, kind, path, &journal.nonce)
         };
         let publish_intent = |file: &Path, mode: &str, oid: &str, path: &str| {
             self.publish_intent_step(file, mode, oid, path, journal)
@@ -766,42 +745,26 @@ impl<'a> Production<'a> {
             )
         };
         let read_intent = |file: &Path, mode: &str, oid: &str, path: &str| {
-            entry::entry_intent(
-                file,
-                mode,
-                oid,
-                path,
-                &self.home,
-                &journal.nonce,
-                self.source_root,
-            )
+            entry::entry_intent(file, mode, oid, path, &self.home, &journal.nonce)
         };
         let claim_matches = |stage: &Path, path: &str| {
-            entry::stage_claim_matches(stage, "entry", path, &journal.nonce, self.source_root)
+            entry::stage_claim_matches(stage, "entry", path, &journal.nonce)
         };
         let claim_write = |stage: &Path, path: &str| {
             let mut cache = self.moves.clone();
-            entry::stage_claim_write(
-                stage,
-                "entry",
-                path,
-                &journal.nonce,
-                self.source_root,
-                &mut cache,
-            )
+            entry::stage_claim_write(stage, "entry", path, &journal.nonce, &mut cache)
         };
         let claim_remove = |stage: &Path, path: &str| {
-            entry::stage_claim_remove(stage, "entry", path, &journal.nonce, self.source_root)
+            entry::stage_claim_remove(stage, "entry", path, &journal.nonce)
         };
         let write_line = |file: &Path, line: &str, replace: bool| {
             let mut cache = self.moves.clone();
             entry::write_private_line(file, line, replace, &mut cache)
         };
-        // Positional order is `(git_dir, commit, mode, oid,
-        // path)`: the entry lane threads its own coordinates, so
-        // the journal stays out of it.
-        let candidate_matches = |git_dir: &str, commit: &str, mode: &str, oid: &str, path: &str| {
-            delete::candidate_matches_git(Path::new(git_dir), commit, mode, oid, path, &self.home)
+        // The lane passes its Git directory and commit too. The object ID
+        // alone says what the content must be.
+        let candidate_matches = |_: &str, _: &str, mode: &str, oid: &str, path: &str| {
+            delete::candidate_matches_git(mode, oid, path, &self.home)
         };
         let inputs = entry::PublishOneInputs {
             home: &self.home,
@@ -841,22 +804,13 @@ impl<'a> Production<'a> {
                 let path = std::str::from_utf8(path).map_err(|_| Error::Usage {
                     message: "entry path is not UTF-8",
                 })?;
-                entry::entry_stage(&self.home, path, &journal.nonce, self.source_root)
+                entry::entry_stage(&self.home, path, &journal.nonce)
             }),
             entry_intent: Box::new(|file: &Path, mode: &str, oid: &str, path: &[u8]| {
                 let path = std::str::from_utf8(path).map_err(|_| Error::Usage {
                     message: "entry path is not UTF-8",
                 })?;
-                entry::entry_intent(
-                    file,
-                    mode,
-                    oid,
-                    path,
-                    &self.home,
-                    &journal.nonce,
-                    self.source_root,
-                )
-                .map(|_| ())
+                entry::entry_intent(file, mode, oid, path, &self.home, &journal.nonce).map(|_| ())
             }),
             write_private_line: Box::new(|file: &Path, line: &[u8]| {
                 let line = std::str::from_utf8(line).map_err(|_| Error::Usage {
@@ -918,16 +872,8 @@ impl<'a> Production<'a> {
         };
         let entry_intent = |intent: &Path, mode: &str, oid: &str, path: &Path| {
             let path = path_text(path)?;
-            entry::entry_intent(
-                intent,
-                mode,
-                oid,
-                path,
-                &self.home,
-                &ctx.nonce,
-                self.source_root,
-            )
-            .map(|found| intent_reply(&found))
+            entry::entry_intent(intent, mode, oid, path, &self.home, &ctx.nonce)
+                .map(|found| intent_reply(&found))
         };
         let delete_park_path = |target: &Path, kind: &str, key: &[u8]| {
             let key = std::str::from_utf8(key).map_err(|_| Error::Usage {
@@ -938,14 +884,12 @@ impl<'a> Production<'a> {
         let remove_parked_leaf = |target: &Path,
                                   park: &Path,
                                   identity: &str,
-                                  git_dir: &Path,
-                                  commit: &str,
+                                  _: &Path,
+                                  _: &str,
                                   mode: &str,
                                   oid: &str| {
             let verifier = |park: &Path| {
-                delete::leaf_delete_matches(
-                    park, identity, git_dir, commit, mode, oid, &self.home, journaled,
-                )
+                delete::leaf_delete_matches(park, identity, mode, oid, &self.home, journaled)
             };
             let mut cache = self.moves.clone();
             matched(
@@ -962,7 +906,7 @@ impl<'a> Production<'a> {
         let stage_claim_matches = |stage: &Path, kind: &str, path: &Path| {
             let path = path_text(path)?;
             matched(
-                entry::stage_claim_matches(stage, kind, path, &ctx.nonce, self.source_root),
+                entry::stage_claim_matches(stage, kind, path, &ctx.nonce),
                 "stage claim does not match",
             )
         };
@@ -976,27 +920,20 @@ impl<'a> Production<'a> {
         let identity_matches = |mode: &str, path: &Path, recorded: &str| {
             persisted_identity::path_matches_mode(mode, path, recorded, journaled)
         };
-        let candidate_matches_git =
-            |git_dir: &Path, commit: &str, mode: &str, oid: &str, relative: &str| {
-                matched(
-                    delete::candidate_matches_git(git_dir, commit, mode, oid, relative, &self.home),
-                    "candidate does not match git",
-                )
-            };
+        let candidate_matches_git = |_: &Path, _: &str, mode: &str, oid: &str, relative: &str| {
+            matched(
+                delete::candidate_matches_git(mode, oid, relative, &self.home),
+                "candidate does not match git",
+            )
+        };
         let stage_claim_remove = |stage: &Path, kind: &str, path: &Path| {
             let path = path_text(path)?;
-            entry::stage_claim_remove(stage, kind, path, &ctx.nonce, self.source_root)
+            entry::stage_claim_remove(stage, kind, path, &ctx.nonce)
         };
         let parent_record = |transaction: &Path, parent: &Path| {
             let parent = path_text(parent)?;
-            record::parent_record(
-                transaction,
-                parent,
-                &self.home,
-                &ctx.nonce,
-                self.source_root,
-            )
-            .map(|found| parent_reply(&found))
+            record::parent_record(transaction, parent, &self.home, &ctx.nonce)
+                .map(|found| parent_reply(&found))
         };
         let safe_relative_path = |parent: &Path| {
             matched(
@@ -1164,7 +1101,7 @@ impl<'a> Production<'a> {
         };
         let publish_transaction = |stage: &Path, transaction: &Path| {
             let mut cache = self.moves.clone();
-            transaction::publish_transaction(self.source_root, stage, transaction, &mut cache)
+            transaction::publish_transaction(stage, transaction, &mut cache)
         };
         let forward_converge = |_topology: Topology, _git_dir: &Path| self.converge().is_ok();
         let ensure_private_dir = |path: &Path| {
@@ -1590,7 +1527,7 @@ impl<'a> Production<'a> {
         if record::write_record(&stage.join("record"), "prepared", &fields, &mut cache).is_err() {
             return carried(out_stderr);
         }
-        if !transaction::publish_transaction(self.source_root, &stage, &transaction, &mut cache) {
+        if !transaction::publish_transaction(&stage, &transaction, &mut cache) {
             return carried(out_stderr);
         }
         let _ = remove_forced(&candidate);
@@ -2164,8 +2101,7 @@ mod parent_hook_tests {
             std::fs::create_dir(&stage).unwrap();
             std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
             let mut cache = temp::MoveCache::default();
-            entry::stage_claim_write(&stage, "parent", "a", &r.nonce, p.source_root, &mut cache)
-                .unwrap();
+            entry::stage_claim_write(&stage, "parent", "a", &r.nonce, &mut cache).unwrap();
             let metadata = std::fs::metadata(&stage).unwrap();
             intent(
                 tx,

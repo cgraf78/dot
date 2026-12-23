@@ -157,7 +157,7 @@ pub fn candidate_adapter_allowed(
         return false;
     }
     let launcher = Path::new(&env.source_root).join("support/client-launcher.sh");
-    temp::stdin_matches_file(Path::new(&env.source_root), &stdout, &launcher).unwrap_or(false)
+    temp::content_matches_file(&stdout, &launcher).unwrap_or(false)
 }
 
 /// Verdict of [`validate_candidate_entry`] for one Git leaf.

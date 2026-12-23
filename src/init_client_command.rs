@@ -328,7 +328,7 @@ pub fn run(env: &CommandEnv<'_>, engine: &CommandEngine<'_>, argv: &[Vec<u8>]) -
         Ok(directory) => PathBuf::from(directory),
         Err(_) => return silent(1),
     };
-    if !transaction::recover_transaction_stages(env.source_root, &transaction) {
+    if !transaction::recover_transaction_stages(&transaction) {
         return silent(1);
     }
     if exists_lexical(&transaction) {

@@ -651,8 +651,7 @@ fn contains_sub(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// `_dot_init_parent_record`: validate the parent intent at
 /// `$transaction/parent-intent.$hash` (the hash is
-/// `git hash-object --stdin` over the raw relative bytes, via
-/// the shared text digest) and report its five fields. The file
+/// [`temp::text_digest`] over the raw relative bytes) and report its five fields. The file
 /// must be a real file holding one line (trailing newlines strip
 /// like the shell's command substitution, an interior newline
 /// fails) with at most six tab fields — a seventh empty field
@@ -670,9 +669,8 @@ pub fn parent_record(
     relative: &str,
     home: &Path,
     nonce: &str,
-    source_root: &Path,
 ) -> Result<ParentRecord> {
-    let hash = temp::file_text_digest(source_root, relative.as_bytes())?;
+    let hash = temp::text_digest(relative.as_bytes());
     let file = join_slash(transaction, &format!("parent-intent.{hash}"));
     if !is_real_file(&file) {
         return Err(Error::Usage {

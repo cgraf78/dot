@@ -55,11 +55,11 @@ fn replace(file: &Path, from: &str, to: &str) {
     std::fs::write(file, text.replacen(from, to, 1)).unwrap();
 }
 fn parent_file(tx: &Path, rel: &str) -> PathBuf {
-    let h = dot::temp::file_text_digest(source(), rel.as_bytes()).unwrap();
+    let h = dot::temp::text_digest(rel.as_bytes());
     tx.join(format!("parent-intent.{h}"))
 }
 fn parent_stage(_home: &Path, rel: &str, nonce: &str) -> String {
-    let h = dot::temp::file_text_digest(source(), rel.as_bytes()).unwrap();
+    let h = dot::temp::text_digest(rel.as_bytes());
     let dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
     if dir.is_empty() {
         format!(".dot-init-parent.{nonce}.{h}")
@@ -275,7 +275,7 @@ fn parent_record_pending_and_prepared() {
             format!("{phase}\t{rel}\t{stage}\t{dev}\t{ino}\t{mode}\n"),
         )
         .unwrap();
-        let got = record::parent_record(&tx, rel, &f.home, "n1", source()).unwrap();
+        let got = record::parent_record(&tx, rel, &f.home, "n1").unwrap();
         assert_eq!((got.phase.as_str(), got.dev.as_str()), (phase, dev));
     }
 }
@@ -290,13 +290,13 @@ fn parent_record_rejects() {
         let tx = f.home.join("tx");
         std::fs::create_dir(&tx).unwrap();
         std::fs::write(parent_file(&tx, "a"), line).unwrap();
-        assert!(record::parent_record(&tx, "a", &f.home, "n1", source()).is_err());
+        assert!(record::parent_record(&tx, "a", &f.home, "n1").is_err());
     }
 }
 #[test]
 fn parent_record_missing_intent_fails() {
     let f = Fix::new("parent-missing");
-    assert!(record::parent_record(&f.home, "a", &f.home, "n1", source()).is_err());
+    assert!(record::parent_record(&f.home, "a", &f.home, "n1").is_err());
 }
 #[test]
 fn prior_record_first_match_wins() {

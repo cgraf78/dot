@@ -81,10 +81,6 @@ pub struct Inputs<'a> {
     pub base: Option<&'a Base>,
     /// Caller uid for the private record writer.
     pub euid: u32,
-    /// Sanitized Git source root for fingerprints.
-    pub source_root_git: &'a Path,
-    /// Base for the legacy-hash throwaway repository.
-    pub tmp: &'a Path,
     /// Probed move tool for the manifest publication.
     pub tool: &'a MoveTool,
     /// Logger palette for rows and warnings.
@@ -348,8 +344,6 @@ fn recover_replacements(inputs: &Inputs<'_>) -> Result<(), String> {
     repos_overlays::recover_replacements(
         inputs.manifest,
         inputs.euid,
-        inputs.source_root_git,
-        inputs.tmp,
         &inputs.dest.pwd,
         inputs.tool,
     )
@@ -931,8 +925,6 @@ fn link_phase(
             source_root: prepared.source_roots.get(&name).map(String::as_str),
             source_identity: prepared.source_identities.get(&name).map(String::as_str),
             euid: inputs.euid,
-            source_root_git: inputs.source_root_git,
-            tmp: inputs.tmp,
             tool: inputs.tool,
             palette: inputs.palette,
             multibyte: inputs.multibyte,

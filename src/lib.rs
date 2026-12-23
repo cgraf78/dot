@@ -16,6 +16,7 @@ pub mod cleanup;
 pub mod cli;
 pub mod config;
 pub mod constants;
+pub mod digest;
 pub mod doctor;
 pub mod doctor_checks;
 pub mod doctor_coordinator;
