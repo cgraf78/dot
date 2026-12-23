@@ -1262,6 +1262,17 @@ pub(crate) fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Bash fixture: start a process that leaves the leader's group, closes every
+/// inherited descriptor (an open one would keep the session's lease and turn a
+/// refusal into an unproven cleanup), and writes its PID to the file `$1`. It
+/// outlasts any teardown, so the test has to kill it.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) const ESCAPED_MEMBER: &str = r#"python3 -c 'import os, sys, time
+os.setpgid(0, 0)
+os.closerange(3, 4096)
+open(sys.argv[1], "w").write(str(os.getpid()))
+time.sleep(60)' "$1" </dev/null >/dev/null 2>&1 & until [[ -s $1 ]]; do sleep 0.01; done"#;
+
 /// Conservative foreign-process liveness for stale-directory pruning.
 pub(crate) fn alive(pid: i32) -> bool {
     // SAFETY: positive PID and signal zero only probe existence.
@@ -4449,6 +4460,7 @@ pub(crate) struct Survivor {
 /// Portable fail-closed refusal: live session members outside the leader's
 /// process group have no stable signal authority on this platform, so
 /// teardown leaves them running rather than signal a possibly reused PID.
+/// It gives them the length of the teardown to end by themselves first.
 ///
 /// Carried as the `std::io::Error` payload of the supervision call's error
 /// so existing `io::Result` plumbing is unchanged; callers that explain
@@ -8513,7 +8525,14 @@ struct Session {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     members: std::collections::BTreeMap<u32, OwnedMember>,
     error: Option<std::io::Error>,
+    /// Members outside the leader's group that the last walk saw alive. The
+    /// next walk owns them by PID alone: without a pidfd, the process that tied
+    /// one to this session (a parent, say) can be gone by then, and the member
+    /// would pass for a stranger. They are never signaled, so a reused PID could
+    /// at worst fail the call.
+    escaped: std::collections::BTreeSet<u32>,
     // Portable fail-closed: an unpinned live member refuses unsafe delivery.
+    // Holds what the last walk saw; see `unpinned_refusal`.
     // Unlike `error` (which suppresses the outcome into CleanupIncomplete),
     // this surfaces as the supervision call's error so callers must handle
     // the refusal explicitly.
@@ -8675,6 +8694,7 @@ impl Session {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             members: std::collections::BTreeMap::new(),
             error: None,
+            escaped: std::collections::BTreeSet::new(),
             authority_error: None,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             pending_since: None,
@@ -8747,6 +8767,8 @@ impl Session {
                 .find(|process| process.pid == leader)
                 .and_then(|process| process.identity.start),
         });
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        owned.extend(self.escaped_identities(processes));
         // Underscored (not cfg-gated): the lookup keeps the session
         // registry helpers live on every platform; only the Linux/Android
         // reconciliation pass below consumes the result.
@@ -9034,6 +9056,8 @@ impl Session {
                 }
             }
         }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        self.judge_unpinned();
         let current_empty = self.current.values().all(|process| !process.live);
         // An undecided mid-exec candidate keeps the walk open: certifying
         // empty now would end teardown before exec finishes and leave a
@@ -9224,30 +9248,6 @@ impl Session {
         // unchanged TERM handler in the group. Pidfd-capable platforms give
         // late members one exact delivery above; portable/old-kernel cleanup
         // leaves an unpinned late member for the anchored group KILL phase.
-
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        if self.authority_error.is_none()
-            && self
-                .current
-                .values()
-                .any(|process| requires_direct_signal_authority(process, self.leader))
-        {
-            // Fail closed as the call's error (not a suppressed incomplete
-            // outcome): an unpinned member must never be delivered unsafely,
-            // and the caller must handle the refusal explicitly. The refusal
-            // travels the deferred-error channel via merge_authority_errors;
-            // it must not set the incomplete atomic, which would rewrite
-            // the caller's explicit failure into a global 125. Genuine
-            // teardown failures still fail closed through decide_after_cleanup
-            // and the stop-owned-sessions verifiers. The refusal names the
-            // unpinned members so a caller can say which process outlived
-            // its command instead of reporting a bare failure.
-            let leader = self.leader;
-            self.authority_error =
-                Some(unpinned_survivor_error(self.current.values().filter(
-                    |process| requires_direct_signal_authority(process, leader),
-                )));
-        }
     }
 
     fn signal_all(&mut self, signal: i32) {
@@ -9278,6 +9278,46 @@ impl Session {
                 self.record_error(error);
             }
         }
+    }
+
+    /// Decide anew whether members outside the leader's process group, as the
+    /// last walk saw them, refuse this teardown.
+    ///
+    /// Platforms without pidfds cannot signal such a member safely, so it only
+    /// goes away by itself. Many do within milliseconds: a tool's telemetry
+    /// logger, say. So only a member that outlasts the whole teardown fails the
+    /// call, together with anything it left running.
+    ///
+    /// Fail closed as the call's error (not a suppressed incomplete outcome):
+    /// an unpinned member must never be delivered unsafely, and the caller must
+    /// handle the refusal explicitly. The refusal travels the deferred-error
+    /// channel via `merge_authority_errors`; it must not set the incomplete
+    /// atomic, which would rewrite the caller's explicit failure into a global
+    /// 125. Genuine teardown failures still fail closed through
+    /// `decide_after_cleanup` and the stop-owned-sessions verifiers. The
+    /// refusal names the unpinned members so a caller can say which process
+    /// outlived its command instead of reporting a bare failure.
+    #[cfg_attr(any(target_os = "linux", target_os = "android"), allow(dead_code))]
+    fn judge_unpinned(&mut self) {
+        let unpinned = self
+            .current
+            .values()
+            .filter(|process| requires_direct_signal_authority(process, self.leader))
+            .collect::<Vec<_>>();
+        self.escaped = unpinned.iter().map(|process| process.pid).collect();
+        self.authority_error =
+            (!unpinned.is_empty()).then(|| unpinned_survivor_error(unpinned.into_iter()));
+    }
+
+    /// The members in `processes` that the previous walk saw outside the
+    /// leader's group; see [`Self::escaped`].
+    #[cfg_attr(any(target_os = "linux", target_os = "android"), allow(dead_code))]
+    fn escaped_identities(&self, processes: &[ProcessInfo]) -> Vec<ProcessIdentity> {
+        processes
+            .iter()
+            .filter(|process| process.live && self.escaped.contains(&process.pid))
+            .map(|process| process.identity.clone())
+            .collect()
     }
 
     fn note_survivors(&mut self) {
@@ -16058,36 +16098,32 @@ int kill(pid_t pid, int sig) {
         assert!(next <= Instant::now());
     }
 
-    #[test]
+    /// Run `script` under Bash, with the marker file that its escaped process
+    /// writes its PID to, and expect a refusal that names just that process.
     #[cfg(target_os = "macos")]
-    fn supervisor_fails_closed_for_an_unpinned_escaped_member() {
+    fn refuse_escaped_process(script: &str) {
         let scope = dot_test_support::TempDir::new("supervisor-unpinned-member").unwrap();
         let marker = scope.path().join("descendant");
         let mut command = Command::new(dot_test_support::bash());
         command
-            .args([
-                "-c",
-                // `exec` keeps the escaped member one process: a forked
-                // `sleep` would be a second unpinned survivor.
-                "set -m; (trap '' TERM; echo $BASHPID >\"$1\"; exec sleep 3) </dev/null >/dev/null 2>&1 & until [[ -s $1 ]]; do sleep 0.01; done",
-                "supervisor-unpinned-member",
-            ])
+            .args(["-c", script, "supervisor-unpinned-member"])
             .arg(&marker)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let started = Instant::now();
-        let error = supervise_session(command, None, |_| Ok(())).unwrap_err();
+        let outcome = supervise_session(command, None, |_| Ok(()));
+        let elapsed = started.elapsed();
         let pid = std::fs::read_to_string(&marker)
             .unwrap()
             .trim()
             .parse::<i32>()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let survived = alive(pid);
+        // SAFETY: the fixture wrote this positive PID and sleeps for a minute.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
 
+        let error = outcome.expect_err("an escaped process read as success");
         assert!(
             error
                 .to_string()
@@ -16106,8 +16142,58 @@ int kill(pid_t pid, int sig) {
         );
         assert!(refusal.survivors[0].name.is_some());
         assert_eq!(refusal.exit.and_then(|status| status.code()), Some(0));
-        assert!(started.elapsed() < Duration::from_secs(6));
-        assert!(!alive(pid), "self-bounded descendant survived");
+        assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+        assert!(survived, "the escaped process was signaled");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn supervisor_fails_closed_for_an_unpinned_escaped_member() {
+        refuse_escaped_process(ESCAPED_MEMBER);
+    }
+
+    /// The helper ends during the teardown, but the daemon it started does not,
+    /// and nothing ties that to the session any more.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn supervisor_fails_closed_for_the_daemon_of_an_ended_helper() {
+        refuse_escaped_process(
+            r#"python3 -c 'import os, sys, time
+os.setpgid(0, 0)
+if os.fork():
+    time.sleep(1.5)
+    os._exit(0)
+os.setsid()
+os.closerange(3, 4096)
+open(sys.argv[1], "w").write(str(os.getpid()))
+time.sleep(60)' "$1" </dev/null >/dev/null 2>&1 & until [[ -s $1 ]]; do sleep 0.01; done"#,
+        );
+    }
+
+    /// A tool's telemetry logger detaches into its own group and ends moments
+    /// after the command did. That is no leftover.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_escaped_member_that_ends_by_itself_is_no_failure() {
+        let mut command = Command::new(dot_test_support::bash());
+        command
+            .args([
+                "-c",
+                "set -m; for _ in 1 2 3; do sleep 0.4 </dev/null >/dev/null 2>&1 & done; exit 3",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let started = Instant::now();
+        let end = supervise_session(command, None, |_| Ok(())).expect("no refusal");
+        assert!(
+            matches!(&end, SessionEnd::Exited(status) if status.code() == Some(3)),
+            "{end:?}"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "the members had ended before the command, so nothing was tested"
+        );
     }
 
     #[test]
@@ -16487,6 +16573,26 @@ int kill(pid_t pid, int sig) {
         session.note_survivors();
         assert!(session.error.is_none());
         assert!(session.authority_error.is_some());
+        // The refusal lasts as long as the member does, and the next walk still
+        // knows the member when nothing else ties it to the session.
+        let mut brief = Session::new(11);
+        brief.current.insert(12, escaped_member(12, 1));
+        brief.judge_unpinned();
+        assert!(brief.authority_error.is_some());
+        let mut stranger = escaped_member(12, 1);
+        stranger.session = 12;
+        assert_eq!(
+            brief.escaped_identities(&[stranger, escaped_member(13, 1)]),
+            [escaped_member(12, 1).identity]
+        );
+        brief.current.get_mut(&12).expect("member").live = false;
+        brief.judge_unpinned();
+        assert!(brief.authority_error.is_none());
+        assert!(
+            brief
+                .escaped_identities(&[escaped_member(12, 1)])
+                .is_empty()
+        );
         // Without a refusal, live survivors still record.
         let mut plain = Session::new(11);
         plain.current.insert(

@@ -438,10 +438,11 @@ fn native_close_fds_setsid_descendant_detaches_on_success_and_stops_on_cancellat
 #[cfg(target_os = "macos")]
 fn native_changed_process_group_fails_closed_without_unpinned_signal() {
     let f = Fixture::new();
-    // The escaped member is deliberately self-bounded. macOS cannot retain a
+    // The escaped member keeps no descriptor of the suite and outlasts the
+    // teardown; the test stops it. macOS cannot retain a
     // pidfd-like identity for safe direct delivery, so the expected contract
     // is an explicit incomplete-cleanup failure, never a raw PID signal.
-    f.suite("descendant", "python3 -c 'import os,time; os.setpgid(0,0); open(os.environ[\"HOME\"]+\"/descendant\",\"w\").write(str(os.getpid())); time.sleep(2)' </dev/null >/dev/null 2>&1 &\nuntil [[ -s $HOME/descendant ]]; do sleep 0.02; done\nprintf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\"");
+    f.suite("descendant", "python3 -c 'import os,time; os.setpgid(0,0); os.closerange(3,4096); open(os.environ[\"HOME\"]+\"/descendant\",\"w\").write(str(os.getpid())); time.sleep(60)' </dev/null >/dev/null 2>&1 &\nuntil [[ -s $HOME/descendant ]]; do sleep 0.02; done\nprintf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\"");
     let child = f.command(&["-s"]).spawn().unwrap();
     let pid = pid_file(&f.home.join("descendant")).to_string();
     let started = std::time::Instant::now();
@@ -455,7 +456,7 @@ fn native_changed_process_group_fails_closed_without_unpinned_signal() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
+        started.elapsed() < std::time::Duration::from_secs(20),
         "fail-closed cleanup exceeded its bounded fixture lifetime"
     );
     assert!(
@@ -464,6 +465,8 @@ fn native_changed_process_group_fails_closed_without_unpinned_signal() {
         "missing explicit incomplete-cleanup diagnostic: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // SAFETY: the fixture wrote this positive PID and sleeps for a minute.
+    unsafe { libc::kill(pid.trim().parse().expect("numeric pid"), libc::SIGKILL) };
     poll(|| !live(pid.trim()));
 }
 
