@@ -3842,21 +3842,21 @@ fn wrong_origin_latest_provider_matches_without_the_old_engine() {
     assert_pair(&shell, &native);
 }
 
-/// Turn the [`latest_provider`] fixture into a release install that updated
-/// itself: complete and working, but with an `install.sh` other than the one
+/// Turn the [`latest_provider`] fixture into a managed install of a newer
+/// release: complete and working, but with an `install.sh` other than the one
 /// `support/shdeps.lock` pins, and no development checkout.
-fn self_updated_managed_provider(home: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+fn unlocked_managed_provider(home: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
     let (root, managed) = latest_provider(home);
     std::fs::remove_dir(&managed).expect("empty managed directory");
     std::fs::rename(root.join("shdeps"), &managed).expect("managed install");
     (root, managed)
 }
 
-/// `dot doctor` output for a [`self_updated_managed_provider`] install.
-fn self_updated_doctor(tag: &str, prepare: impl Fn(&Path), env: &[(&str, &str)]) -> String {
+/// `dot doctor` output for a [`unlocked_managed_provider`] install.
+fn unlocked_doctor(tag: &str, prepare: impl Fn(&Path), env: &[(&str, &str)]) -> String {
     let home = TempDir::new(&format!("doctor-{tag}-home")).expect("home");
     let state = TempDir::new(&format!("doctor-{tag}-state")).expect("state");
-    let (root, managed) = self_updated_managed_provider(&home);
+    let (root, managed) = unlocked_managed_provider(&home);
     prepare(&managed);
     let mut values = vec![
         ("SHDEPS_LIB", ""),
@@ -3871,43 +3871,36 @@ fn self_updated_doctor(tag: &str, prepare: impl Fn(&Path), env: &[(&str, &str)])
 }
 
 #[test]
-fn latest_policy_accepts_a_managed_install_newer_than_the_lock() {
-    // Under `latest`, update installs the newest release together with that
-    // release's own install.sh. Doctor used to call the result unavailable
-    // until Dot repinned Shdeps, although update kept working.
-    let output = self_updated_doctor("provider-self-updated", |_| {}, &[]);
-    assert!(
-        output.contains(
-            "› Shdeps provider (latest policy; managed release; installer differs from Dot lock)"
-        ),
-        "{output}"
-    );
-    assert!(output.contains("Shdeps provider ABI (abi:1)"), "{output}");
-    assert!(
-        !output.contains("Shdeps provider is unavailable"),
-        "{output}"
-    );
-    // Only the pinned installer is reviewed.
-    assert!(!output.contains("Shdeps installer is reviewed"), "{output}");
+fn managed_install_newer_than_the_lock_is_healthy_under_either_policy() {
+    // The pinned installer installs the newest release, which brings its own
+    // install.sh. Doctor used to call the result unavailable until Dot
+    // repinned Shdeps, although update kept working.
+    for policy in ["pinned", "latest"] {
+        let output = unlocked_doctor(
+            &format!("provider-unlocked-{policy}"),
+            |_| {},
+            &[("DOT_SHDEPS_UPDATE_POLICY", policy)],
+        );
+        assert!(
+            output.contains(&format!(
+                "› Shdeps provider ({policy} policy; managed install; installer differs from Dot lock)"
+            )),
+            "{output}"
+        );
+        assert!(output.contains("Shdeps provider ABI (abi:1)"), "{output}");
+        assert!(
+            !output.contains("Shdeps provider is unavailable"),
+            "{output}"
+        );
+        // Only the pinned installer is reviewed.
+        assert!(!output.contains("Shdeps installer is reviewed"), "{output}");
+    }
 }
 
 #[test]
-fn pinned_policy_rejects_a_managed_install_that_differs_from_the_lock() {
-    let output = self_updated_doctor(
-        "provider-self-updated-pinned",
-        |_| {},
-        &[("DOT_SHDEPS_UPDATE_POLICY", "pinned")],
-    );
-    assert!(
-        output.contains("Shdeps provider is unavailable"),
-        "{output}"
-    );
-}
-
-#[test]
-fn latest_policy_still_probes_a_self_updated_managed_install() {
-    let output = self_updated_doctor(
-        "provider-self-updated-abi",
+fn unlocked_managed_install_still_needs_a_matching_abi() {
+    let output = unlocked_doctor(
+        "provider-unlocked-abi",
         |_| {},
         &[("DOT_TEST_PROVIDER_ABI_OUTPUT", "abi:2")],
     );
@@ -3915,9 +3908,9 @@ fn latest_policy_still_probes_a_self_updated_managed_install() {
 }
 
 #[test]
-fn latest_policy_rejects_an_incomplete_managed_install() {
-    let output = self_updated_doctor(
-        "provider-self-updated-partial",
+fn incomplete_unlocked_managed_install_is_unavailable() {
+    let output = unlocked_doctor(
+        "provider-unlocked-partial",
         |managed| std::fs::remove_file(managed.join("shdeps.sh")).expect("library"),
         &[],
     );
@@ -3928,9 +3921,9 @@ fn latest_policy_rejects_an_incomplete_managed_install() {
 }
 
 #[test]
-fn latest_policy_reports_a_self_updated_install_without_its_binary() {
-    let output = self_updated_doctor(
-        "provider-self-updated-binary",
+fn unlocked_managed_install_without_its_binary_is_unhealthy() {
+    let output = unlocked_doctor(
+        "provider-unlocked-binary",
         |managed| std::fs::remove_file(managed.join("shdeps")).expect("binary"),
         &[],
     );

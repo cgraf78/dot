@@ -116,7 +116,10 @@ To introduce a config key:
 `pinned` preserves Dot's immutable provider boundary. A development checkout at
 `${SHDEPS_GIT_DEV_DIR:-$HOME/git}/shdeps` is selected only when its revision and
 installer digest match `support/shdeps.lock`; otherwise Dot uses a matching
-managed install or downloads the installer from the locked revision.
+managed install or downloads the installer from the locked revision. The lock
+pins that installer, not the Shdeps release it installs, and each release brings
+its own installer. `dot doctor` therefore accepts a managed install whose
+installer differs from the lock, and checks its binary and ABI.
 
 `latest` opts the client into checking for the newest Shdeps on every update.
 A local development checkout is accepted across revision changes only when its
@@ -129,9 +132,7 @@ content sandbox. Shdeps checks and updates that checkout and rebuilds its
 binary when the checked-out revision changes. Without a valid development
 checkout, Dot keeps the locked installer digest as its bootstrap trust anchor
 and forces the managed release path to check for and activate the newest
-available release. That release brings its own installer, so `dot doctor`
-accepts a managed install whose installer differs from the lock and checks its
-binary and ABI instead. That force is scoped to provider bootstrap: ordinary
+available release. That force is scoped to provider bootstrap: ordinary
 dependency convergence still uses Shdeps' normal cache and update policy unless
 the caller explicitly requests `dot update --force` or sets `SHDEPS_FORCE`.
 Use `pinned` unless you control and trust the local checkout.

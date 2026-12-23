@@ -2239,10 +2239,10 @@ pub struct ProviderInstaller<'a> {
     /// Installer path (`REPLY`).
     pub path: &'a str,
     /// `_DOT_SHDEPS_INSTALLER_SOURCE`: `explicit`, `pinned-dev`,
-    /// `latest-dev`, `managed`, or `latest-managed` (anything else
+    /// `latest-dev`, `managed`, or `unlocked-managed` (anything else
     /// reports the source unavailable, like the shell `*` arm).
-    /// `latest-managed` is Dot's own source: a managed release whose
-    /// installer is not the pinned one, valid only under `latest`.
+    /// `unlocked-managed` has no shell counterpart: a managed install
+    /// whose installer is not the one Dot's lock pins.
     pub source: &'a str,
 }
 
@@ -2318,8 +2318,8 @@ fn provider_record(inputs: &ProviderInputs, policy: &str, development: &str) -> 
         (_, Some("managed")) if latest => {
             facts.push("managed release via reviewed bootstrap".to_string())
         }
-        (_, Some("latest-managed")) => {
-            facts.push("managed release; installer differs from Dot lock".to_string())
+        (_, Some("unlocked-managed")) => {
+            facts.push("managed install; installer differs from Dot lock".to_string())
         }
         _ => {}
     }
@@ -2390,7 +2390,7 @@ pub fn check_provider(inputs: &ProviderInputs) -> Vec<Record> {
             return out;
         }
     };
-    if development_invalid && matches!(installer.source, "managed" | "latest-managed") {
+    if development_invalid && matches!(installer.source, "managed" | "unlocked-managed") {
         out.push(development_ignored(&development, inputs.home));
     }
     match installer.source {
@@ -2401,7 +2401,7 @@ pub fn check_provider(inputs: &ProviderInputs) -> Vec<Record> {
             ));
         }
         // Neither installer is the pinned one, so neither is called reviewed.
-        "latest-dev" | "latest-managed" => {}
+        "latest-dev" | "unlocked-managed" => {}
         _ => {
             out.push(
                 Record::fail("Shdeps provider source is unavailable", None)

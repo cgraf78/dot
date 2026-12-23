@@ -2669,7 +2669,7 @@ fn provider_failure_source_development_and_abi_matrix() {
     assert!(render(&check_provider(&invalid_dev)).contains("development checkout ignored"));
     invalid_dev.installer = Some(ProviderInstaller {
         path: "/managed/install.sh",
-        source: "latest-managed",
+        source: "unlocked-managed",
     });
     assert!(render(&check_provider(&invalid_dev)).contains("development checkout ignored"));
 

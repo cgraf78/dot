@@ -970,14 +970,13 @@ fn installer(
         if crate::shdeps::installer_hash_matches(source_root, &path) {
             return Some((path, "managed"));
         }
-        // Under `latest`, update runs the pinned installer to activate the
-        // newest release, which brings its own install.sh. A digest other
-        // than the lock's is therefore normal, and update downloads the
-        // pinned installer again when it needs one. The binary and its ABI
-        // still have to pass the provider check.
-        if policy == "latest" {
-            return Some((path, "latest-managed"));
-        }
+        // The lock pins the installer, not the release it installs: a fresh
+        // install under either policy, and every update under `latest`, gets
+        // the newest release with that release's own install.sh. A digest
+        // other than the lock's is therefore normal. Update then downloads
+        // the pinned installer, which reuses this install, so what matters
+        // here is that the binary and its ABI pass the provider check.
+        return Some((path, "unlocked-managed"));
     }
     None
 }
