@@ -410,8 +410,15 @@ an incomplete failure, so display prose is never parsed as machine state. The
 runner enforces a bounded timeout and terminates the suite process session on
 timeout or cancellation.
 
-The optional header `# dot-suite-priority: early` places a suite in the first
-parallel worker wave without changing deterministic order within that wave.
+A parallel run starts the suites that took longest last time first, so that a
+long suite does not start late and hold up the end of the run. Suites it has
+not timed yet start before those it has. Among those, the optional header
+`# dot-suite-priority: early` starts a suite ahead of the others, which helps on
+hosts with no recorded times, such as fresh CI runners. Result lines appear as
+suites finish, but the order in which suite output is shown at the end does not
+depend on recorded times. Passing suites' durations are kept in
+`${XDG_STATE_HOME:-~/.local/state}/dot/test-durations`; deleting that file is
+safe and only loses the ordering until the next run.
 Extensions execute as standalone programs with their declared interpreter and
 normal user authority; they are trust-validated and isolated from one another,
 not sandboxed.

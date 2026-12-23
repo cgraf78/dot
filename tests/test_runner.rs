@@ -205,6 +205,125 @@ fn native_parallel_is_bounded_and_replays_indexed_output() {
     assert!(text.contains("3 passed (3 total)"));
 }
 
+fn durations_file(f: &Fixture) -> std::path::PathBuf {
+    f.home.join(".local/state/dot/test-durations")
+}
+
+#[test]
+fn native_parallel_starts_the_longest_known_suites_first() {
+    let f = Fixture::new();
+    for name in ["alpha", "beta", "gamma"] {
+        f.suite(name, &format!("touch \"$HOME/{name}-ready\"; until [[ -f $HOME/release ]]; do sleep 0.02; done\necho OUTPUT-{name}\nprintf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\""));
+    }
+    let history = durations_file(&f);
+    fs::create_dir_all(history.parent().unwrap()).unwrap();
+    fs::write(
+        &history,
+        "dot-test-durations-v1\nalpha\t10\nbeta\t20000\ngamma\t90000\n",
+    )
+    .unwrap();
+    let child = f.command(&["-j", "2", "-v"]).spawn().unwrap();
+    poll(|| f.home.join("beta-ready").exists() && f.home.join("gamma-ready").exists());
+    assert!(!f.home.join("alpha-ready").exists());
+    fs::write(f.home.join("release"), "").unwrap();
+    let output = finish(child);
+    success(&output);
+    // The report keeps discovery order whatever order the suites started in.
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.find("OUTPUT-alpha") < text.find("OUTPUT-beta"));
+    assert!(text.find("OUTPUT-beta") < text.find("OUTPUT-gamma"));
+}
+
+#[test]
+fn native_parallel_remembers_only_passing_suites() {
+    let f = Fixture::new();
+    let pass = "printf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\"";
+    f.suite("good", pass);
+    f.suite("bad", &format!("{pass}; exit 1"));
+    f.suite(
+        "skipped",
+        "printf 'skip\\tno tool\\n' >\"$DOT_TEST_RESULT_FILE\"",
+    );
+    assert_eq!(f.run(&["-j", "2"]).status.code(), Some(1));
+    let text = fs::read_to_string(durations_file(&f)).unwrap();
+    let names: Vec<_> = text
+        .lines()
+        .skip(1)
+        .map(|line| line.split('\t').next().unwrap())
+        .collect();
+    assert_eq!(names, ["good"]);
+}
+
+#[test]
+fn native_one_worker_runs_keep_no_durations() {
+    let f = Fixture::new();
+    for name in ["alpha", "beta"] {
+        f.suite(
+            name,
+            "printf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\"",
+        );
+    }
+    for args in [&["-s"][..], &["-j", "1"], &["alpha"]] {
+        success(&f.run(args));
+        assert!(!durations_file(&f).exists(), "{args:?}");
+    }
+}
+
+#[test]
+fn native_one_worker_runs_ignore_durations() {
+    let f = Fixture::new();
+    for name in ["alpha", "beta"] {
+        f.suite(name, &format!("echo {name} >>\"$HOME/order\"; printf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\""));
+    }
+    let history = durations_file(&f);
+    fs::create_dir_all(history.parent().unwrap()).unwrap();
+    fs::write(&history, "dot-test-durations-v1\nalpha\t10\nbeta\t90000\n").unwrap();
+    for args in [&["-s"][..], &["-j", "1"]] {
+        success(&f.run(args));
+        let order = fs::read_to_string(f.home.join("order")).unwrap();
+        assert_eq!(order, "alpha\nbeta\n", "{args:?}");
+        fs::remove_file(f.home.join("order")).unwrap();
+    }
+}
+
+#[test]
+fn native_named_suites_without_durations_start_early_ones_first() {
+    let f = Fixture::new();
+    for name in ["alpha", "beta", "zeta"] {
+        let header = if name == "zeta" {
+            "# dot-suite-priority: early\n"
+        } else {
+            ""
+        };
+        f.suite(name, &format!("{header}touch \"$HOME/{name}-ready\"; until [[ -f $HOME/release ]]; do sleep 0.02; done\nprintf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\""));
+    }
+    let child = f
+        .command(&["-j", "2", "alpha", "beta", "zeta"])
+        .spawn()
+        .unwrap();
+    poll(|| f.home.join("alpha-ready").exists() && f.home.join("zeta-ready").exists());
+    assert!(!f.home.join("beta-ready").exists());
+    fs::write(f.home.join("release"), "").unwrap();
+    success(&finish(child));
+}
+
+#[test]
+fn native_unwritable_durations_do_not_affect_the_run() {
+    let f = Fixture::new();
+    for name in ["alpha", "beta"] {
+        f.suite(
+            name,
+            "printf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\"",
+        );
+    }
+    // A file where the state directory belongs fails every access, even as root.
+    fs::create_dir_all(f.home.join(".local/state")).unwrap();
+    fs::write(f.home.join(".local/state/dot"), "").unwrap();
+    let output = f.run(&["-j", "2"]);
+    success(&output);
+    assert!(output.stderr.is_empty());
+}
+
 #[test]
 fn native_timeout_kills_term_ignoring_descendant() {
     let f = Fixture::new();

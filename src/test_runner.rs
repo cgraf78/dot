@@ -1,6 +1,7 @@
 //! Bounded native suite scheduler. File-backed output lets sequential display
 //! follow progress without pipe-reader threads that escaped writers can hold
-//! open. Indexed outcomes preserve discovery order when replaying output.
+//! open. Indexed outcomes preserve discovery order when replaying output,
+//! whatever order remembered durations start the suites in.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::app::Streams;
 use crate::test_command::{Context, Options, Suite, environment, label, valid};
+use crate::test_durations::Durations;
 use crate::test_suites::{SuiteClassification, classify_suite, format_summary, suite_timeout};
 
 const OWNER: &str = ".dot-suite-owner-v3";
@@ -152,7 +154,7 @@ impl Drop for Worker {
 
 struct Outcome {
     classification: SuiteClassification,
-    elapsed: u64,
+    elapsed: Duration,
     result: Vec<u8>,
     output: File,
 }
@@ -362,7 +364,7 @@ fn finish(worker: &mut Worker, options: &Options) -> std::io::Result<Outcome> {
     }
     Ok(Outcome {
         classification,
-        elapsed: worker.started.elapsed().as_secs(),
+        elapsed: worker.started.elapsed(),
         result,
         output: worker.reader.try_clone()?,
     })
@@ -438,6 +440,19 @@ fn execute(
         let mut next = 0;
         let mut completed = 0;
         let limit = if options.parallel { options.jobs } else { 1 };
+        // Order only matters when suites overlap. A single worker keeps
+        // discovery order, and its unshared machine would make suites look
+        // shorter than they are in the runs this memory is for.
+        let state_home = context.runtime.state_home();
+        let order: Vec<usize> = if limit > 1 {
+            let named: Vec<_> = suites
+                .iter()
+                .map(|suite| (suite.name.as_str(), suite.early))
+                .collect();
+            Durations::load(state_home).launch_order(&named)
+        } else {
+            (0..suites.len()).collect()
+        };
         while completed < suites.len() {
             if crate::cleanup::received_signal().is_some() {
                 workers.stop();
@@ -447,15 +462,16 @@ fn execute(
                 && next < suites.len()
                 && crate::cleanup::received_signal().is_none()
             {
+                let index = order[next];
                 if !options.parallel {
                     writeln!(streams.stdout)?;
-                    header(streams.stdout, options, &label(&suites[next]), false)?;
+                    header(streams.stdout, options, &label(&suites[index]), false)?;
                 }
                 workers.0.push(start(
                     context,
                     options,
-                    &suites[next],
-                    next,
+                    &suites[index],
+                    index,
                     &invocation.root,
                 )?);
                 next += 1;
@@ -531,6 +547,17 @@ fn execute(
                     writeln!(streams.stdout, "::endgroup::")?;
                 }
             }
+        }
+        if limit > 1 {
+            // A failed suite may have stopped early or run into its timeout,
+            // so only a pass says how long the suite takes.
+            let timed: Vec<_> = suites
+                .iter()
+                .zip(outcomes.iter().flatten())
+                .filter(|(_, outcome)| outcome.classification == SuiteClassification::Pass)
+                .map(|(suite, outcome)| (suite.name.as_str(), outcome.elapsed))
+                .collect();
+            Durations::record(state_home, &timed);
         }
         if !invocation.remove() {
             writeln!(
@@ -621,7 +648,7 @@ fn mark(
     } else {
         write!(streams.stdout, "{glyph}")?;
     }
-    write!(streams.stdout, " {name} ({}s)", outcome.elapsed)?;
+    write!(streams.stdout, " {name} ({}s)", outcome.elapsed.as_secs())?;
     if outcome.classification == SuiteClassification::Skip {
         let line = outcome
             .result

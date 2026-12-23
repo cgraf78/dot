@@ -45,6 +45,8 @@ pub(crate) struct Suite {
     pub(crate) name: String,
     pub(crate) path: PathBuf,
     pub(crate) source: Source,
+    /// Whether the suite's header asks to start early in a parallel run.
+    pub(crate) early: bool,
 }
 
 pub(crate) struct Context<'a> {
@@ -192,6 +194,7 @@ fn prepare<'a>(
             name: "dot".into(),
             path: runtime.source_root().join("tests/run"),
             source: Source::Provider,
+            early: false,
         });
     }
     if fs::symlink_metadata(&tests).is_ok() {
@@ -243,7 +246,12 @@ fn prepare<'a>(
                 .strip_suffix("-test")
                 .unwrap_or_default()
                 .to_string();
-            let suite = Suite { name, path, source };
+            let suite = Suite {
+                name,
+                path,
+                source,
+                early: false,
+            };
             if !valid(&context, &suite) {
                 return Err((
                     1,
@@ -284,11 +292,9 @@ fn prepare<'a>(
         }
         return Ok(None);
     }
-    if filters.is_empty() {
+    let unfiltered = filters.is_empty();
+    if unfiltered {
         suites.retain(|suite| suite.source != Source::Provider || include_provider);
-        if parallel {
-            suites.sort_by_key(|suite| !runs_early_path(&suite.path));
-        }
     } else {
         let mut selected = Vec::new();
         let mut seen = BTreeSet::new();
@@ -311,6 +317,14 @@ fn prepare<'a>(
             .into_iter()
             .filter_map(|index| available.remove(&index))
             .collect();
+    }
+    if parallel {
+        for suite in &mut suites {
+            suite.early = runs_early_path(&suite.path);
+        }
+        if unfiltered {
+            suites.sort_by_key(|suite| !suite.early);
+        }
     }
     if suites.is_empty() {
         return Err((1, format!("no tests found in {}", tests.display())));

@@ -3461,7 +3461,7 @@ printf 'zeta\n' >>"$DOT_TEST_ORDER"
 SUITE
 chmod 0755 "$priority"/*-test
 DOT_TEST_ORDER=$order DOT_TEST_JOBS=1 run_tests "$priority" >/dev/null
-assert_eq $'zeta\nalpha' "$(<"$order")" 'early suite enters first worker wave'
+assert_eq $'zeta\nalpha' "$(<"$order")" 'early suite starts first with one worker'
 : >"$order"
 DOT_TEST_ORDER=$order run_tests "$priority" -s >/dev/null
 assert_eq $'alpha\nzeta' "$(<"$order")" \
