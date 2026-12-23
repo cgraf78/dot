@@ -155,9 +155,9 @@ pub fn default_jobs(nproc_text: Option<&str>) -> u32 {
     value.clamp(1, 24)
 }
 
-/// `_dot_test_runs_early`: whether a suite opts into the first
-/// worker wave with an exact `# dot-suite-priority: early` header
-/// line. Only the first 20 lines count, so discovery cost stays
+/// `_dot_test_runs_early`: whether a suite asks to start early in a
+/// parallel run with an exact `# dot-suite-priority: early` header
+/// line. It counts only until the runner has timed the suite. Only the first 20 lines count, so discovery cost stays
 /// independent of suite size and fixture text never reads as
 /// scheduling metadata.
 pub fn runs_early(script_bytes: &[u8]) -> bool {

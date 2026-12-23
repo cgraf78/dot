@@ -429,9 +429,9 @@ fn record_field(text: &str, max: usize) -> String {
 }
 
 /// Create `path` as a private directory, tightening pre-existing
-/// ones: cron state holds dirty filenames plus absolute home paths,
-/// so it stays owner-only whatever the ambient umask was.
-fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+/// ones: the state here holds dirty filenames plus absolute home
+/// paths, so it stays owner-only whatever the ambient umask was.
+pub(crate) fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
     std::fs::DirBuilder::new()
@@ -442,11 +442,14 @@ fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Open a cron state file without ever blocking on a pre-planted
+/// Open a state file without ever blocking on a pre-planted
 /// FIFO: `O_NONBLOCK` keeps the open/read non-blocking, and the
 /// opened fd must stat to a regular file (checked post-open, so no
 /// TOCTOU between the check and the read).
-fn open_state_file(options: &std::fs::OpenOptions, path: &Path) -> Option<std::fs::File> {
+pub(crate) fn open_state_file(
+    options: &std::fs::OpenOptions,
+    path: &Path,
+) -> Option<std::fs::File> {
     let file = options.open(path).ok()?;
     if !file.metadata().ok()?.file_type().is_file() {
         return None;
