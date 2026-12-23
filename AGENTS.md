@@ -16,6 +16,8 @@ packaging, and test-harness boundaries.
   `unknown`; set `DOT_BUILD_COMMIT` when building outside a git checkout.
 - `lib/dot/public/` is the only sourceable shell API. Its `*-api-v1.tsv`
   contracts (`api`, `hook`, `doctor`, `test`) are compatibility constraints.
+- `completions/` repeats the commands and options for Tab;
+  `tests/completion-test` fails when they differ from `dot help` or a usage.
 - `support/` holds release payload and the performance supervisor;
   `test-support/` is the Rust test helper crate. `tests/*.rs` are Cargo
   integration tests; `tests/*-test` are shell suites driven by `tests/run`.

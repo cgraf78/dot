@@ -82,6 +82,10 @@ before replacing them (pass `--yes` to skip the prompt); replaced files go to
 `~/.dot-backup/`. Run `dot help` for every command and `dot init --help` for
 recovery options.
 
+Releases carry Tab completion for zsh and Bash in `completions/`. An install
+through shdeps links both files; otherwise put `dot.zsh` on your zsh `fpath` as
+`_dot`, or source `dot.bash`.
+
 `dot diff`, `dot status`, `dot fetch`, and `dot push` honor Git's pager and
 color settings for each repository. In a terminal, Git can launch your
 configured pager (such as Delta) and apply automatic colors. Redirecting or

@@ -1,6 +1,7 @@
 # type<TAB>repository-relative path
 # `fixture` records are discovered but intentionally excluded from ShellCheck.
 program	bin/dot
+program	completions/dot.bash
 program	install.sh
 program	examples/extension-dotfiles/home/.local/lib/dotfiles/doctor.d/10-example.sh
 program	examples/extension-dotfiles/home/.local/lib/dotfiles/merge-hooks.d/10-example.sh
@@ -36,6 +37,7 @@ program	scripts/verify-shdeps-lock
 program	support/client-launcher.sh
 program	tests/batch-verification-test
 program	tests/client-launcher-test
+program	tests/completion-test
 program	tests/hooks-test
 program	tests/init-test
 program	tests/library-test

@@ -48,6 +48,7 @@ tests/init_client_transaction.rs	standalone:new
 tests/lib/repo.sh	standalone:new
 tests/lib/test.sh	standalone:new
 tests/library-test	standalone:new
+tests/completion-test	standalone:new
 tests/license-test	standalone:new
 tests/link_all.rs	standalone:new
 tests/link_exec.rs	standalone:new
