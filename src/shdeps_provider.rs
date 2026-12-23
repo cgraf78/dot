@@ -72,6 +72,19 @@ struct Installer {
     temporary: bool,
 }
 
+/// Removes a downloaded installer when `ensure` finishes with it, on
+/// every path: bootstrap retries (failure, capability mismatch) still
+/// need the file after the first bootstrap returns.
+struct TemporaryInstaller(Option<PathBuf>);
+
+impl Drop for TemporaryInstaller {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 struct Ready {
     binary: PathBuf,
     directory: PathBuf,
@@ -859,15 +872,41 @@ fn ensure(
     ) {
         set(&mut env, "SHDEPS_GIT_DEV_DIR", "/dev/null");
     }
-    let binary = bootstrap(
+    // `--force` means re-check every dependency, not reinstall the
+    // provider tree. The installer treats SHDEPS_FORCE as a bootstrap
+    // freshness request and reinstalls a healthy release tree on every
+    // forced run; the fleet cron forces every 30 minutes, so that kept
+    // the tree freshly written (and crash-exposed) permanently.
+    // Withhold both force spellings from bootstrap (ambient exports
+    // included): the installer's damaged-tree and ABI-mismatch repair
+    // is force-independent, stale-tree convergence happens in the
+    // provider run below (which still receives SHDEPS_FORCE), and the
+    // latest policy keeps its explicit bootstrap refresh. A bootstrap
+    // failure retries once with the refresh control, preserving the
+    // self-heal a forced reinstall used to provide for damage the
+    // installer's shape checks cannot see.
+    let mut bootstrap_env = env.clone();
+    bootstrap_env.remove(OsStr::new("SHDEPS_FORCE"));
+    if inputs.policy != "latest" {
+        bootstrap_env.remove(OsStr::new("SHDEPS_BOOTSTRAP_FORCE"));
+    }
+    let _temporary = TemporaryInstaller(selected.temporary.then(|| selected.path.clone()));
+    let mut binary = bootstrap(
         inputs.runtime,
         &bash,
         &selected.path,
-        &env,
+        &bootstrap_env,
         preparation_stderr,
     );
-    if selected.temporary {
-        let _ = std::fs::remove_file(&selected.path);
+    if matches!(binary, Err(EnsureFailure::Unavailable)) && inputs.policy != "latest" {
+        set(&mut bootstrap_env, "SHDEPS_BOOTSTRAP_FORCE", "1");
+        binary = bootstrap(
+            inputs.runtime,
+            &bash,
+            &selected.path,
+            &bootstrap_env,
+            preparation_stderr,
+        );
     }
     let mut binary = binary?;
     let mut directory = binary
@@ -878,22 +917,46 @@ fn ensure(
         .map_err(|_| EnsureFailure::Unavailable)?;
     let expected =
         crate::shdeps::lock_value(inputs.source_root, "abi").ok_or(EnsureFailure::Unavailable)?;
-    require_abi(inputs.runtime, &snapshot.binary, &expected, &env)?;
+    let abi = require_abi(inputs.runtime, &snapshot.binary, &expected, &env);
+    if matches!(abi, Err(EnsureFailure::Unavailable))
+        && inputs.policy != "latest"
+        && !matches!(selected.source, Source::LatestDevelopment)
+    {
+        // Same stale-binary shape as the capability retry below, one
+        // probe earlier: refresh once through the digest-checked
+        // installer before declaring the provider unavailable.
+        set(&mut bootstrap_env, "SHDEPS_BOOTSTRAP_FORCE", "1");
+        binary = bootstrap(
+            inputs.runtime,
+            &bash,
+            &selected.path,
+            &bootstrap_env,
+            preparation_stderr,
+        )?;
+        directory = binary
+            .parent()
+            .ok_or(EnsureFailure::Unavailable)?
+            .to_path_buf();
+        snapshot = snapshot_provider(&binary, Path::new(inputs.state_home))
+            .map_err(|_| EnsureFailure::Unavailable)?;
+        require_abi(inputs.runtime, &snapshot.binary, &expected, &env)?;
+    } else {
+        abi?;
+    }
     let mut capability = provider_capabilities(inputs.runtime, &snapshot.binary, &env);
     if matches!(capability, AbiResult::Mismatch)
-        && !selected.temporary
         && !matches!(selected.source, Source::LatestDevelopment)
     {
         // A reviewed installer can coexist with a stale ABI-compatible binary.
         // Retry once with the installer's documented refresh control before
         // declaring the provider unavailable. The source remains the already
         // selected, digest-checked installer; no unreviewed fallback enters.
-        set(&mut env, "SHDEPS_BOOTSTRAP_FORCE", "1");
+        set(&mut bootstrap_env, "SHDEPS_BOOTSTRAP_FORCE", "1");
         binary = bootstrap(
             inputs.runtime,
             &bash,
             &selected.path,
-            &env,
+            &bootstrap_env,
             preparation_stderr,
         )?;
         directory = binary

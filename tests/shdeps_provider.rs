@@ -192,10 +192,11 @@ if [[ ${1:-} == --bootstrap ]]; then
       printf '%s' "$flood" >&2
     done
   fi
-  [[ ${DOT_TEST_PROVIDER_BOOTSTRAP_FAIL:-0} != 1 ]] || return 7
   if [[ -n ${DOT_TEST_PROVIDER_BOOTSTRAP_RECORD:-} ]]; then
-    printf '%s\n' "${SHDEPS_BOOTSTRAP_FORCE:-0}" >>"$DOT_TEST_PROVIDER_BOOTSTRAP_RECORD"
+    printf '%s %s\n' "${SHDEPS_FORCE:-0}" "${SHDEPS_BOOTSTRAP_FORCE:-0}" >>"$DOT_TEST_PROVIDER_BOOTSTRAP_RECORD"
   fi
+  [[ ${DOT_TEST_PROVIDER_BOOTSTRAP_FAIL:-0} != 1 ]] || return 7
+  if [[ ${DOT_TEST_PROVIDER_BOOTSTRAP_FAIL_UNFORCED:-0} == 1 && ${SHDEPS_BOOTSTRAP_FORCE:-0} != 1 ]]; then return 7; fi
   if [[ ${SHDEPS_BOOTSTRAP_FORCE:-0} == 1 && -n ${DOT_TEST_PROVIDER_REFRESHED:-} ]]; then
     : >"$DOT_TEST_PROVIDER_REFRESHED"
   fi
@@ -3373,7 +3374,7 @@ fn signal_during_completed_provider_teardown_stops_later_update_work() {
     );
     assert_eq!(
         std::fs::read(&bootstrap_record).expect("bootstrap invocation record"),
-        b"0\n",
+        b"0 0\n",
         "provider re-executed after teardown latched SIGINT"
     );
     assert!(
@@ -3698,11 +3699,21 @@ fn force_and_quiet_reach_the_provider_natively() {
             .arg("--quiet")
             .env("DOT_UPDATE_JOBS", "3")
             .env("DOT_TEST_PROVIDER_RECORD_PATH", "1")
+            .env(
+                "DOT_TEST_PROVIDER_BOOTSTRAP_RECORD",
+                fixture.home.join("provider-bootstraps"),
+            )
             .output()
             .expect("quiet forced update")
     };
     let rust_output = run(&rust);
     assert_cli(&rust_output, 0, b"", b"");
+    // Force re-checks dependencies; it must not reach bootstrap, where
+    // the installer would reinstall the healthy pinned provider tree.
+    assert_eq!(
+        std::fs::read(rust.home.join("provider-bootstraps")).expect("bootstrap record"),
+        b"0 0\n"
+    );
     assert_eq!(
         std::fs::read(rust.home.join("provider-record")).expect("native flags"),
         format!(
@@ -3710,6 +3721,26 @@ fn force_and_quiet_reach_the_provider_natively() {
             rust.home.join(".local/bin").display()
         )
         .as_bytes()
+    );
+}
+
+#[test]
+fn bootstrap_failure_retries_once_with_refresh() {
+    let rust = Fixture::new("shdeps-provider-bootstrap-retry");
+    let bootstraps = rust.home.join("provider-bootstraps");
+    let output = rust
+        .command()
+        .arg("--force")
+        .env("DOT_TEST_PROVIDER_BOOTSTRAP_FAIL_UNFORCED", "1")
+        .env("DOT_TEST_PROVIDER_BOOTSTRAP_RECORD", &bootstraps)
+        .env("SHDEPS_BOOTSTRAP_FORCE", "1")
+        .output()
+        .expect("bootstrap retry update");
+    assert_cli(&output, 0, CHANGED, b"");
+    assert_eq!(
+        std::fs::read(&bootstraps).expect("bootstrap record"),
+        b"0 0\n0 1\n",
+        "ambient bootstrap force must be scrubbed, retry must refresh once"
     );
 }
 
@@ -4458,7 +4489,7 @@ fn missing_capability_at_matching_abi_forces_one_safe_refresh() {
     );
     assert_eq!(
         std::fs::read(&bootstraps).expect("bootstrap record"),
-        b"0\n1\n",
+        b"0 0\n0 1\n",
         "capability recovery must retry exactly once with forced bootstrap"
     );
 }
