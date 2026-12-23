@@ -73,7 +73,7 @@ full. When a pull brings one, that run warns as soon as it reloads the config,
 because the rest of the run already uses the default. While the key is
 present, every update that otherwise converges exits 1, ends with a warning
 naming the key (unless quiet), and under `--cron` records `degraded update
-config` in the update log instead of `ok`, so `dot doctor` reports `cron update
+config:<key>` in the update log instead of `ok`, so `dot doctor` reports `cron update
 degraded: config failing` rather than a recent success. `dot init` warns but
 does not fail over it.
 
@@ -239,11 +239,13 @@ Every `dot update --cron` run records its outcome under
 
 - `update.log` gets one line per run: `<epoch> <outcome> <stage>[ <detail>]`.
   The outcome is `ok`, `degraded`, `fail`, or `skip` (unresolved local edits;
-  the detail lists them). A `degraded` line names the failing stages, for
-  example `1790000000 degraded update tools,prune`. A `fail` line names up to
-  five failing items as `<stage>:<name>`, one per stage first, for example
-  `1790000000 fail update repos:overlays`, so a failure stays traceable after a
-  later clean run removes `update.last-failure`. A run in which `Tools`
+  the detail lists them). A `degraded` or `fail` line names up to five failing
+  items as `<stage>:<name>`, one per stage first, for example `1790000000
+  degraded update tools:watchexec/watchexec` or `1790000000 fail update
+  repos:overlays`, so a failure stays traceable after a later run replaces or
+  removes `update.last-failure`. A stage that recorded no item stands alone
+  (`tools`); before Dot named items there, a `degraded` line held only stages
+  (`tools,prune`). A run in which `Tools`
   updates Dot itself writes two lines, one per revision.
 - `update.last-success` holds the epoch of the last fully clean run (exit 0).
 - `update.last-converged` holds the epoch of the last run whose repository
@@ -283,7 +285,7 @@ A run is degraded when everything except the `Tools` stage (a dependency, a
 post hook, or an unavailable Shdeps) and/or the `Prune` stage succeeded: the
 dotfiles are current, dependencies are not. This applies whether or not the
 run prunes: a cron run whose only failure is `Tools` now logs
-`degraded update tools` where it used to log `fail update`, so scripts that
+`degraded update tools:<name>` where it used to log `fail update`, so scripts that
 search `update.log` for `fail` should also match `degraded`. A failed `Tools`
 stage still defers the profile lifecycle commit to a later clean run, as
 before. Any other failure is `fail` and refreshes neither stamp. A post hook
@@ -304,7 +306,7 @@ an unreachable remote exited 0, logged `ok`, refreshed both stamps, and wrote
 
 A run whose config holds a likely misspelled key (one the warning answers with
 `did you mean`) is also degraded, with the `config` stage, for example
-`1790000000 degraded update config`; it converged, but with that setting at its
+`1790000000 degraded update config:defualt_profile`; it converged, but with that setting at its
 default (see [Unknown keys and version skew](#unknown-keys-and-version-skew)).
 An unknown key without a suggestion never degrades a run.
 

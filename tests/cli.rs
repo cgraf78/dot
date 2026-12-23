@@ -1912,7 +1912,7 @@ fn update_pulling_a_newer_dot_config_key_stays_quiet_until_the_next_run() {
 fn update_pulling_a_misspelled_config_key_warns_once_and_records_degraded() {
     // The rest of the run uses the default the typo left behind, so the
     // run that pulls it says so right away and is not recorded as clean:
-    // exit 1, `degraded update config`, and no last-success stamp.
+    // exit 1, `degraded update` with the key, and no last-success stamp.
     let (_scope, home, state) = client_pulling(
         "cli-update-typo-key",
         &[(".config/dot/config", b"version=1\ndefualt_profile=dev\n")],
@@ -1922,7 +1922,7 @@ fn update_pulling_a_misspelled_config_key_warns_once_and_records_degraded() {
         let (code, stderr, outcome) = cron_update(&home, &state);
         assert_eq!(code, Some(1), "{run}: {stderr}");
         assert_eq!(stderr, warning, "{run}");
-        assert_eq!(outcome, "degraded update config", "{run}");
+        assert_eq!(outcome, "degraded update config:defualt_profile", "{run}");
         let converged = std::fs::read_to_string(state.path().join("dot/update.last-converged"))
             .expect("convergence stamp");
         assert!(converged.ends_with(" config\n"), "{run}: {converged:?}");
