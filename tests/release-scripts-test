@@ -212,8 +212,16 @@ assert_contains 'attestations: write' "$release_workflow" \
 test_workflow=$(cat "$DOT_TEST_ROOT/.github/workflows/test.yml")
 rust_job=$(sed -n '/^  rust:/,/^  shell:/p' "$DOT_TEST_ROOT/.github/workflows/test.yml")
 shell_job=$(sed -n '/^  shell:/,/^  shdeps-lock:/p' "$DOT_TEST_ROOT/.github/workflows/test.yml")
-assert_contains '{"name": "cargo", "command": "cargo test --locked"}' \
-  "$rust_job" 'Rust CI runs the Cargo suites as their own platform shard'
+# Two shards share `cargo test --locked`. Together they must still run all of
+# it: one takes the integration tests whose names start with the given letters,
+# the other the exact complement plus the unit, binary and documentation tests.
+cargo_shard_letters=$(sed -n \
+  "s/.*{\"name\": \"cargo-[a-z]*\", \"command\": \"cargo test --locked --test '\[\([a-z]*\)\]\*'\"}.*/\1/p" \
+  <<<"$rust_job")
+[[ $cargo_shard_letters =~ ^[a-z]+$ ]] ||
+  fail 'Rust CI must select one Cargo shard by the first letters of its tests'
+assert_contains "{\"name\": \"cargo\", \"command\": \"cargo test --locked --lib --bins --test '[!$cargo_shard_letters]*'\\ncargo test --locked --doc\"}" \
+  "$rust_job" 'Rust CI runs every other Cargo test in the complementary shard'
 assert_contains '{"name": "acceptance", "command": "cargo build --locked\nbash tests/run\nbash tests/release-scripts-test"}' \
   "$rust_job" 'Rust CI runs build-dependent release coverage without wall-clock tests'
 if [[ $rust_job == *'test-command:'* ]]; then
