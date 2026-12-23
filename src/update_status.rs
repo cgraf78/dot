@@ -8,9 +8,9 @@
 //!   `<epoch> <outcome> <stage>[ <detail>]` with `outcome` one of
 //!   `ok`, `degraded`, `fail`, or `skip`. `skip` lines carry the
 //!   capped dirty file list as their detail; `ok`/`degraded`/`fail`
-//!   lines name the `update` stage, `degraded` lines add the
-//!   failing stages ([`Degraded::detail`], e.g. `config,tools,prune`),
-//!   and `fail` lines add what failed ([`Failures::log_detail`]). A
+//!   lines name the `update` stage, and `degraded` and `fail` lines
+//!   add what failed ([`Failures::degraded_detail`],
+//!   [`Failures::log_detail`], e.g. `tools:wezterm`). A
 //!   development checkout's provider re-exec performs two engine runs
 //!   in one process, so one cron invocation can append two lines (both
 //!   carry the continuation's classification). A packaged release hands
@@ -234,7 +234,7 @@ impl LastRun {
 }
 
 /// The failing items one update run collects for `update.last-failure` and
-/// the `fail` log line, in
+/// the `fail` or `degraded` log line, in
 /// the order the run met them. Every field is cleaned on [`Failures::push`],
 /// so whatever a provider, hook, or filename carries never reaches the
 /// record or doctor's terminal as control text or as URL credentials.
@@ -287,7 +287,7 @@ impl Failures {
         &self.items
     }
 
-    /// The `update.log` detail of a failed run: each failing item once as
+    /// The `update.log` detail of a run that failed: each failing item once as
     /// `<stage>:<name>`, joined with `, `, plus `+N more` past
     /// [`MAX_LOG_CAUSES`], with one item per stage first.
     ///
@@ -325,6 +325,22 @@ impl Failures {
             detail.push_str(&format!(" +{omitted} more"));
         }
         detail
+    }
+
+    /// The `update.log` detail of a degraded run: [`Self::log_detail`], after
+    /// any stage of `degraded` that recorded no item.
+    pub fn degraded_detail(&self, degraded: Degraded) -> String {
+        let stages = degraded.detail();
+        let mut causes: Vec<String> = stages
+            .split(',')
+            .filter(|stage| !stage.is_empty() && !self.has_stage(stage))
+            .map(str::to_string)
+            .collect();
+        let items = self.log_detail();
+        if !items.is_empty() {
+            causes.push(items);
+        }
+        causes.join(", ")
     }
 }
 

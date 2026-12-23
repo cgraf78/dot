@@ -6333,7 +6333,10 @@ Done with errors in Ns. Reload your shell: source ~/.bashrc\n";
     // Sync, links, and configs converged, so a failed cron prune records a
     // degraded outcome naming the stage and stamps convergence, while the
     // last-success stamp (fully clean runs only) stays unrefreshed.
-    assert_eq!(last_cron_outcome(&fixture), ["degraded", "update", "prune"]);
+    assert_eq!(
+        last_cron_outcome(&fixture),
+        ["degraded", "update", "prune:shdeps prune"]
+    );
     assert_eq!(converged_stages(&fixture), Some("prune".to_string()));
     assert!(!dot::update_status::last_success_path(&fixture.state).exists());
     assert_eq!(
@@ -6351,7 +6354,8 @@ fn last_cron_outcome(fixture: &Fixture) -> Vec<String> {
     let log = std::fs::read_to_string(dot::update_status::update_log_path(&fixture.state))
         .expect("cron outcome log");
     let last = log.lines().last().expect("one cron outcome");
-    last.split(' ').skip(1).map(str::to_string).collect()
+    // The detail keeps its spaces: item names can hold them.
+    last.splitn(4, ' ').skip(1).map(str::to_string).collect()
 }
 
 /// The failing-stage list in the convergence stamp (empty for a clean run),
@@ -6378,7 +6382,10 @@ fn cron_tools_failure_is_degraded_and_a_clean_run_clears_it() {
         .expect("cron update with failing tools");
     // Exit status is unchanged: a degraded run still fails.
     assert_eq!(degraded.status.code(), Some(1), "{degraded:?}");
-    assert_eq!(last_cron_outcome(&fixture), ["degraded", "update", "tools"]);
+    assert_eq!(
+        last_cron_outcome(&fixture),
+        ["degraded", "update", "tools:ripgrep"]
+    );
     assert_eq!(converged_stages(&fixture), Some("tools".to_string()));
     assert!(!dot::update_status::last_success_path(&fixture.state).exists());
     // The failed provider item is the recorded cause.
@@ -6442,7 +6449,10 @@ fn a_fatal_provider_error_is_recorded_from_its_last_stderr_line() {
         String::from_utf8_lossy(&output.stderr).contains(error),
         "{output:?}"
     );
-    assert_eq!(last_cron_outcome(&fixture), ["degraded", "update", "tools"]);
+    assert_eq!(
+        last_cron_outcome(&fixture),
+        ["degraded", "update", "tools:shdeps"]
+    );
     assert_eq!(
         last_failure_items(&fixture),
         owned(&[("tools", "shdeps", error)])
@@ -6699,7 +6709,7 @@ fn cron_tools_and_prune_failures_record_both_degraded_stages() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(
         last_cron_outcome(&fixture),
-        ["degraded", "update", "tools,prune"]
+        ["degraded", "update", "tools:ripgrep, prune:shdeps prune"]
     );
     assert_eq!(converged_stages(&fixture), Some("tools,prune".to_string()));
 }
@@ -6715,7 +6725,10 @@ fn cron_unavailable_shdeps_is_a_degraded_tools_stage() {
         .output()
         .expect("cron update without shdeps");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_eq!(last_cron_outcome(&fixture), ["degraded", "update", "tools"]);
+    assert_eq!(
+        last_cron_outcome(&fixture),
+        ["degraded", "update", "tools, provider:shdeps"]
+    );
     assert_eq!(converged_stages(&fixture), Some("tools".to_string()));
     // The provider itself is the cause (doctor must not send the user to a
     // `shdeps` that could not even be prepared).
@@ -6754,7 +6767,7 @@ fn cron_tools_failure_with_a_failing_merge_hook_is_a_failed_outcome() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(
         last_cron_outcome(&fixture),
-        ["fail", "update", "tools:ripgrep,", "configs:10-fail"]
+        ["fail", "update", "tools:ripgrep, configs:10-fail"]
     );
     assert_eq!(converged_stages(&fixture), None);
 }
@@ -6814,13 +6827,13 @@ fn cron_provider_reexec_carries_a_degraded_continuation_outward() {
         .expect("cron outcome log");
     let outcomes: Vec<Vec<&str>> = log
         .lines()
-        .map(|line| line.split(' ').skip(1).collect())
+        .map(|line| line.splitn(4, ' ').skip(1).collect())
         .collect();
     assert_eq!(
         outcomes,
         [
-            ["degraded", "update", "prune"],
-            ["degraded", "update", "prune"]
+            ["degraded", "update", "prune:shdeps prune"],
+            ["degraded", "update", "prune:shdeps prune"]
         ],
         "{log}"
     );

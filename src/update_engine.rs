@@ -2253,7 +2253,7 @@ fn restore_replaced_links(
 /// silently skips Shdeps, including Dot's own upgrade).
 ///
 /// Like a failed Tools stage, this makes `dot update` exit 1 and records
-/// `degraded update config` under `--cron`, so neither `update.log` nor
+/// `degraded update config:<key>` under `--cron`, so neither `update.log` nor
 /// `dot doctor` reports the run as clean. Keys without a suggestion never
 /// degrade: they are most likely from a newer Dot and safe to miss for a
 /// cycle (see the key rules in docs/configuration.md). `dot init` is
@@ -3933,7 +3933,7 @@ fn run_gathered(
     };
     if inputs.flags.cron {
         let detail = match outcome {
-            OUTCOME_DEGRADED => degraded.detail(),
+            OUTCOME_DEGRADED => inputs.failures.borrow().degraded_detail(*degraded),
             OUTCOME_FAIL => inputs.failures.borrow().log_detail(),
             _ => String::new(),
         };

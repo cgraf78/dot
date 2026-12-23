@@ -798,6 +798,29 @@ fn log_detail_names_each_failing_item_once_without_its_output() {
 }
 
 #[test]
+fn degraded_detail_names_items_and_keeps_a_stage_without_any() {
+    let degraded = |config, tools, prune| update_status::Degraded {
+        config,
+        tools,
+        prune,
+    };
+    let mut failures = update_status::Failures::default();
+    assert_eq!(
+        failures.degraded_detail(degraded(false, true, true)),
+        "tools, prune"
+    );
+    failures.push(update_status::STAGE_TOOLS, "wezterm", "a line of output");
+    assert_eq!(
+        failures.degraded_detail(degraded(false, true, false)),
+        "tools:wezterm"
+    );
+    assert_eq!(
+        failures.degraded_detail(degraded(false, true, true)),
+        "prune, tools:wezterm"
+    );
+}
+
+#[test]
 fn failed_run_records_every_outcome_file() {
     // A failure outside the engine leaves the same records the engine does.
     let scratch = TempDir::new("update-status-failed-run").unwrap();
