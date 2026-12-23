@@ -61,8 +61,10 @@ Each worker runs in its own session, and Dot stops everything left in it
 once the entry point returns. A process that outlives the hook outside its
 process group, such as a fire-and-forget telemetry or logging helper that a
 tool the hook ran left behind, cannot be stopped safely on platforms without
-pidfds (macOS), so Dot leaves it running and fails the hook even when the
-entry point returned 0. For merge hooks and pre-sync extensions, a hook that
+pidfds (macOS). There it can end by itself while Dot verifies the teardown,
+which takes two to three seconds as long as anything is left. If it, or
+something it started, is still running after that, Dot leaves it alone and fails
+the hook even when the entry point returned 0. For merge hooks and pre-sync extensions, a hook that
 otherwise succeeded then reads `cleanup incomplete` instead of `failed`
 (`warning: merge cleanup incomplete`, `warning: pre-sync extension cleanup
 incomplete: <name>`), followed by a detail line such as `cleanup incomplete:

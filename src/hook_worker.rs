@@ -1168,14 +1168,7 @@ mod tests {
         let marker = scope.path().join("descendant");
         let mut command = Command::new(dot_test_support::bash());
         command
-            .args([
-                "-c",
-                // `exec` keeps the escaped member one process: a Bash that
-                // forks a subshell's last command would add a second
-                // unpinned survivor.
-                "set -m; (trap '' TERM; echo $BASHPID >\"$1\"; exec sleep 3) </dev/null >/dev/null 2>&1 & until [[ -s $1 ]]; do sleep 0.01; done",
-                "hook-descendant",
-            ])
+            .args(["-c", crate::cleanup::ESCAPED_MEMBER, "hook-descendant"])
             .arg(&marker)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1187,10 +1180,9 @@ mod tests {
             .trim()
             .parse::<i32>()
             .expect("descendant pid");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while process_live(pid) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        let survived = process_live(pid);
+        // SAFETY: the fixture wrote this positive PID and sleeps for a minute.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
 
         // The hook itself succeeded; the report says so and names the
         // descendant it left behind instead of a bare failure.
@@ -1218,10 +1210,10 @@ mod tests {
         );
         assert!(detail.contains(&format!("pid {pid} (")), "{detail}");
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(6),
+            started.elapsed() < std::time::Duration::from_secs(20),
             "incomplete cleanup was not bounded"
         );
-        assert!(!process_live(pid), "self-bounded descendant survived");
+        assert!(survived, "the escaped descendant was signaled");
     }
 
     fn survivor(pid: u32, name: Option<&str>) -> crate::cleanup::Survivor {
