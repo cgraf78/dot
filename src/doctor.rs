@@ -966,11 +966,17 @@ fn installer(
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(home).join(".local/share/shdeps"));
     let path = installed.join("install.sh");
-    if path.is_file()
-        && installed.join("shdeps.sh").is_file()
-        && crate::shdeps::installer_hash_matches(source_root, &path)
-    {
-        return Some((path, "managed"));
+    if path.is_file() && installed.join("shdeps.sh").is_file() {
+        if crate::shdeps::installer_hash_matches(source_root, &path) {
+            return Some((path, "managed"));
+        }
+        // The lock pins the installer, not the release it installs: a fresh
+        // install under either policy, and every update under `latest`, gets
+        // the newest release with that release's own install.sh. A digest
+        // other than the lock's is therefore normal. Update then downloads
+        // the pinned installer, which reuses this install, so what matters
+        // here is that the binary and its ABI pass the provider check.
+        return Some((path, "unlocked-managed"));
     }
     None
 }

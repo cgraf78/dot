@@ -113,10 +113,13 @@ To introduce a config key:
 
 ## Shdeps update policy
 
-`pinned` preserves Dot's immutable provider boundary. A development checkout at
+`pinned` runs only the Shdeps installer Dot reviewed. A development checkout at
 `${SHDEPS_GIT_DEV_DIR:-$HOME/git}/shdeps` is selected only when its revision and
 installer digest match `support/shdeps.lock`; otherwise Dot uses a matching
-managed install or downloads the installer from the locked revision.
+managed install or downloads the installer from the locked revision. The lock
+pins that installer, not the Shdeps release it installs, and each release brings
+its own installer. `dot doctor` therefore accepts a managed install whose
+installer differs from the lock, and checks its binary and ABI.
 
 `latest` opts the client into checking for the newest Shdeps on every update.
 A local development checkout is accepted across revision changes only when its

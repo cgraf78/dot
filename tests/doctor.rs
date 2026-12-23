@@ -3842,6 +3842,97 @@ fn wrong_origin_latest_provider_matches_without_the_old_engine() {
     assert_pair(&shell, &native);
 }
 
+/// Turn the [`latest_provider`] fixture into a managed install of a newer
+/// release: complete and working, but with an `install.sh` other than the one
+/// `support/shdeps.lock` pins, and no development checkout.
+fn unlocked_managed_provider(home: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (root, managed) = latest_provider(home);
+    std::fs::remove_dir(&managed).expect("empty managed directory");
+    std::fs::rename(root.join("shdeps"), &managed).expect("managed install");
+    (root, managed)
+}
+
+/// `dot doctor` output for a [`unlocked_managed_provider`] install.
+fn unlocked_doctor(tag: &str, prepare: impl Fn(&Path), env: &[(&str, &str)]) -> String {
+    let home = TempDir::new(&format!("doctor-{tag}-home")).expect("home");
+    let state = TempDir::new(&format!("doctor-{tag}-state")).expect("state");
+    let (root, managed) = unlocked_managed_provider(&home);
+    prepare(&managed);
+    let mut values = vec![
+        ("SHDEPS_LIB", ""),
+        ("SHDEPS_GIT_DEV_DIR", root.to_str().expect("provider root")),
+        ("SHDEPS_DIR", managed.to_str().expect("managed root")),
+    ];
+    values.extend_from_slice(env);
+    let native = command(false, &home, &state, &values)
+        .output()
+        .expect("native doctor");
+    String::from_utf8_lossy(&native.stdout).into_owned()
+}
+
+#[test]
+fn managed_install_newer_than_the_lock_is_healthy_under_either_policy() {
+    // The pinned installer installs the newest release, which brings its own
+    // install.sh. Doctor used to call the result unavailable until Dot
+    // repinned Shdeps, although update kept working.
+    for policy in ["pinned", "latest"] {
+        let output = unlocked_doctor(
+            &format!("provider-unlocked-{policy}"),
+            |_| {},
+            &[("DOT_SHDEPS_UPDATE_POLICY", policy)],
+        );
+        assert!(
+            output.contains(&format!(
+                "› Shdeps provider ({policy} policy; managed install; installer differs from Dot lock)"
+            )),
+            "{output}"
+        );
+        assert!(output.contains("Shdeps provider ABI (abi:1)"), "{output}");
+        assert!(
+            !output.contains("Shdeps provider is unavailable"),
+            "{output}"
+        );
+        // Only the pinned installer is reviewed.
+        assert!(!output.contains("Shdeps installer is reviewed"), "{output}");
+    }
+}
+
+#[test]
+fn unlocked_managed_install_still_needs_a_matching_abi() {
+    let output = unlocked_doctor(
+        "provider-unlocked-abi",
+        |_| {},
+        &[("DOT_TEST_PROVIDER_ABI_OUTPUT", "abi:2")],
+    );
+    assert!(output.contains("Shdeps provider ABI mismatch"), "{output}");
+}
+
+#[test]
+fn incomplete_unlocked_managed_install_is_unavailable() {
+    let output = unlocked_doctor(
+        "provider-unlocked-partial",
+        |managed| std::fs::remove_file(managed.join("shdeps.sh")).expect("library"),
+        &[],
+    );
+    assert!(
+        output.contains("Shdeps provider is unavailable"),
+        "{output}"
+    );
+}
+
+#[test]
+fn unlocked_managed_install_without_its_binary_is_unhealthy() {
+    let output = unlocked_doctor(
+        "provider-unlocked-binary",
+        |managed| std::fs::remove_file(managed.join("shdeps")).expect("binary"),
+        &[],
+    );
+    assert!(
+        output.contains("Shdeps provider binary is unavailable"),
+        "{output}"
+    );
+}
+
 /// A `Write` sink that keeps every `write` call's bytes as its own chunk, so
 /// tests can observe emission granularity without changing what is emitted.
 struct ChunkWriter {
