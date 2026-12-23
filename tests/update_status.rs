@@ -771,6 +771,26 @@ fn last_line_finds_the_final_message() {
 }
 
 #[test]
+fn log_detail_names_each_failing_item_once_without_its_output() {
+    let mut failures = update_status::Failures::default();
+    assert_eq!(failures.log_detail(), "");
+    failures.push(update_status::STAGE_REPOS, "base", "a line of output");
+    failures.push(update_status::STAGE_REPOS, "base", "another line");
+    failures.push(update_status::STAGE_TOOLS, "", "no item reported");
+    failures.push(update_status::STAGE_CONFIGS, "one\ntwo", "");
+    assert_eq!(failures.log_detail(), "repos:base, tools, configs:one two");
+
+    let mut many = update_status::Failures::default();
+    for index in 0..update_status::MAX_LOG_CAUSES + 2 {
+        many.push(update_status::STAGE_CONFIGS, &format!("hook{index}"), "");
+    }
+    assert_eq!(
+        many.log_detail(),
+        "configs:hook0, configs:hook1, configs:hook2, configs:hook3, configs:hook4 +2 more"
+    );
+}
+
+#[test]
 fn failed_run_records_every_outcome_file() {
     // A failure outside the engine leaves the same records the engine does.
     let scratch = TempDir::new("update-status-failed-run").unwrap();
@@ -786,7 +806,7 @@ fn failed_run_records_every_outcome_file() {
         ),
     );
     let log = std::fs::read_to_string(update_status::update_log_path(state)).unwrap();
-    assert_eq!(log, "1800000000 fail update\n");
+    assert_eq!(log, "1800000000 fail update update:dot\n");
     let last = update_status::read_last_run(state).expect("last run");
     let failure = update_status::read_last_failure(state).expect("cause");
     assert!(failure.describes(&last));

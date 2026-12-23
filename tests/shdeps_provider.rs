@@ -4106,7 +4106,10 @@ fn release_exec_failure_after_the_probe_records_a_failed_run() {
             fixture.root.join("dot").display()
         )
     );
-    assert_eq!(last_cron_outcome(&fixture), ["fail", "update"]);
+    assert_eq!(
+        last_cron_outcome(&fixture),
+        ["fail", "update", "update:dot"]
+    );
     let log = std::fs::read_to_string(dot::update_status::update_log_path(&fixture.state))
         .expect("cron outcome log");
     assert_eq!(log.lines().count(), 1, "{log}");
@@ -4157,7 +4160,10 @@ fn release_continuation_that_cannot_reenter_the_lock_records_a_failed_run() {
     let log = std::fs::read_to_string(dot::update_status::update_log_path(&fixture.state))
         .expect("cron outcome log");
     assert_eq!(log.lines().count(), 1, "{log}");
-    assert_eq!(last_cron_outcome(&fixture), ["fail", "update"]);
+    assert_eq!(
+        last_cron_outcome(&fixture),
+        ["fail", "update", "update:dot"]
+    );
 }
 
 #[test]
@@ -6520,7 +6526,10 @@ fn assert_base_pull_failure_skips_cron_prune(name: &str, mode: Option<&str>) {
         dot::update_status::update_log_path(&fixture.state).exists(),
         "no cron outcome recorded: {cron:?}"
     );
-    assert_eq!(last_cron_outcome(&fixture), ["fail", "update"]);
+    assert_eq!(
+        last_cron_outcome(&fixture),
+        ["fail", "update", "repos:dotfiles"]
+    );
     assert!(!dot::update_status::last_success_path(&fixture.state).exists());
     assert!(!dot::update_status::last_converged_path(&fixture.state).exists());
 }
@@ -6636,7 +6645,10 @@ fn cron_tools_failure_with_a_failing_merge_hook_is_a_failed_outcome() {
         .output()
         .expect("cron update with failing tools and merge hook");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_eq!(last_cron_outcome(&fixture), ["fail", "update"]);
+    assert_eq!(
+        last_cron_outcome(&fixture),
+        ["fail", "update", "tools:ripgrep,", "configs:10-fail"]
+    );
     assert_eq!(converged_stages(&fixture), None);
 }
 
@@ -6660,7 +6672,10 @@ fn cron_sync_failure_stays_a_failed_outcome_without_convergence() {
         .output()
         .expect("cron update with sync failure");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_eq!(last_cron_outcome(&fixture), ["fail", "update"]);
+    assert_eq!(
+        last_cron_outcome(&fixture),
+        ["fail", "update", "repos:broken"]
+    );
     assert_eq!(converged_stages(&fixture), None);
     // The overlay whose pull failed is named, not just the stage.
     let items = last_failure_items(&fixture);

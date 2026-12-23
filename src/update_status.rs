@@ -8,8 +8,9 @@
 //!   `<epoch> <outcome> <stage>[ <detail>]` with `outcome` one of
 //!   `ok`, `degraded`, `fail`, or `skip`. `skip` lines carry the
 //!   capped dirty file list as their detail; `ok`/`degraded`/`fail`
-//!   lines name the `update` stage, and `degraded` lines add the
-//!   failing stages ([`Degraded::detail`], e.g. `config,tools,prune`). A
+//!   lines name the `update` stage, `degraded` lines add the
+//!   failing stages ([`Degraded::detail`], e.g. `config,tools,prune`),
+//!   and `fail` lines add what failed ([`Failures::log_detail`]). A
 //!   development checkout's provider re-exec performs two engine runs
 //!   in one process, so one cron invocation can append two lines (both
 //!   carry the continuation's classification). A packaged release hands
@@ -70,6 +71,9 @@ pub const CRON_STALE_AFTER_SECS: i64 = 7200;
 
 /// Dirty files named on one `skip` line before the `+N more` cap.
 pub const MAX_SKIP_FILES: usize = 10;
+
+/// Failing items named on one `fail` line before the `+N more` cap.
+pub const MAX_LOG_CAUSES: usize = 5;
 
 /// Largest `update.last-success` or `update.last-converged` body
 /// accepted: a valid stamp is an ASCII epoch (at most 20 bytes), an
@@ -280,6 +284,33 @@ impl Failures {
     /// The recorded items in run order.
     pub fn items(&self) -> &[FailureItem] {
         &self.items
+    }
+
+    /// The `update.log` detail of a failed run: each failing item once as
+    /// `<stage>:<name>`, joined with `, `, plus `+N more` past
+    /// [`MAX_LOG_CAUSES`]. The log outlives `update.last-failure`, which the
+    /// next clean run removes, so a failure that fixed itself can still be
+    /// traced to what failed. Item details stay out: they can hold a line of
+    /// hook or provider output, which must not outlive the problem.
+    pub fn log_detail(&self) -> String {
+        let mut causes: Vec<String> = Vec::new();
+        for item in &self.items {
+            let cause = if item.name.is_empty() {
+                item.stage.clone()
+            } else {
+                format!("{}:{}", item.stage, item.name)
+            };
+            if !causes.contains(&cause) {
+                causes.push(cause);
+            }
+        }
+        let omitted = causes.len().saturating_sub(MAX_LOG_CAUSES);
+        causes.truncate(MAX_LOG_CAUSES);
+        let mut detail = causes.join(", ");
+        if omitted > 0 {
+            detail.push_str(&format!(" +{omitted} more"));
+        }
+        detail
     }
 }
 
@@ -618,12 +649,18 @@ pub fn record_failed_run(
     trigger: Trigger,
     cause: (&'static str, &str, &str),
 ) {
-    if trigger == Trigger::Cron {
-        append_outcome(state_home, now, OUTCOME_FAIL, "update", "");
-    }
-    record_last_run(state_home, now, OUTCOME_FAIL, trigger, Degraded::default());
     let mut failures = Failures::default();
     failures.push(cause.0, cause.1, cause.2);
+    if trigger == Trigger::Cron {
+        append_outcome(
+            state_home,
+            now,
+            OUTCOME_FAIL,
+            "update",
+            &failures.log_detail(),
+        );
+    }
+    record_last_run(state_home, now, OUTCOME_FAIL, trigger, Degraded::default());
     record_last_failure(state_home, now, OUTCOME_FAIL, trigger, &failures);
 }
 

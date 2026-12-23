@@ -1958,7 +1958,7 @@ fn update_warns_about_a_pulled_typo_even_when_overlay_sync_then_fails() {
         ),
         "{stderr}"
     );
-    assert_eq!(outcome, "fail update");
+    assert_eq!(outcome, "fail update repos:missing, config:defualt_profile");
 }
 
 /// Two filesystem-backed overlays for profile scenarios, outside `$HOME`.
@@ -2591,7 +2591,7 @@ fn update_rejects_a_misspelled_profile_key_with_a_suggestion() {
         )),
         "{stderr}"
     );
-    assert_eq!(outcome, "fail update");
+    assert_eq!(outcome, "fail update repos:overlays");
 }
 
 #[cfg(unix)]
