@@ -624,6 +624,46 @@ const LIVE_SESSION_OVERRIDES: [(&str, &str); 5] = [
     ("DBUS_SESSION_BUS_ADDRESS", "disabled:"),
 ];
 
+/// The directory of the Git that macOS's `/usr/bin/git` starts, or `None` for
+/// any other Git.
+///
+/// That path is a shim. It looks up the active developer tools on every call,
+/// which takes longer than most Git commands of a test: 21 to 24 ms per call on
+/// a hosted runner, against 7 to 9 ms for the Git behind it. Suites start Git
+/// thousands of times. The Git behind it cannot find its subcommands through a
+/// link, so callers put this directory on `PATH` instead of linking to it.
+fn behind_git_shim(git: &Path) -> Option<PathBuf> {
+    // Every suite asks, and the answer cannot change during a run.
+    static BEHIND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    if !cfg!(target_os = "macos") || git != Path::new("/usr/bin/git") {
+        return None;
+    }
+    BEHIND
+        .get_or_init(|| {
+            let mut command = Command::new(git);
+            command
+                .arg("--exec-path")
+                .env_remove("GIT_EXEC_PATH")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let output = crate::cleanup::run_session_output(
+                command,
+                None,
+                crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
+                crate::cleanup::LingerPolicy::Detach,
+            )
+            .ok()?;
+            let line = output.stdout.strip_suffix(b"\n")?;
+            let directory = PathBuf::from(OsStr::from_bytes(line));
+            (output.status.success()
+                && directory.is_absolute()
+                && executable(&directory.join("git")))
+            .then_some(directory)
+        })
+        .clone()
+}
+
 /// Prepare the deterministic host Git backend and each suite's environment.
 pub(crate) fn environment(
     context: &Context<'_>,
@@ -660,7 +700,8 @@ pub(crate) fn environment(
                 })
         })
         .ok_or_else(|| (2, "dot test: could not find a system Git executable".into()))?;
-    if !backend.exists() {
+    let behind_shim = behind_git_shim(&system_git);
+    if behind_shim.is_none() && !backend.exists() {
         fs::create_dir(&backend)
             .and_then(|()| std::os::unix::fs::symlink(&system_git, backend.join("git")))
             .map_err(|_| {
@@ -676,7 +717,7 @@ pub(crate) fn environment(
     if paths.first() == Some(&source_bin) {
         paths.remove(0);
     }
-    paths.insert(0, backend);
+    paths.insert(0, behind_shim.unwrap_or(backend));
     paths.insert(0, source_bin);
     let provider = suite.source == Source::Provider && source != host;
     if source != host {

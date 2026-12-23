@@ -8067,7 +8067,7 @@ fn stop_sessions_with_tick(
                 tick_result = next_tick;
             }
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(walk_pause(consecutive_empty));
         #[cfg(test)]
         GRACE_DRAIN_TIME.with(|time| time.set(time.get() + drain_started.elapsed()));
     }
@@ -8413,6 +8413,28 @@ fn drain_gap_end(next_walk: Instant, consecutive_empty: u8) -> Instant {
         next_walk.min(Instant::now())
     } else {
         next_walk
+    }
+}
+
+/// How long a graceful round waits before the next walk may start.
+///
+/// The wait gives a TERM handler time to run and its output time to arrive. A
+/// session that the last walk saw empty has neither, and what remains is proof.
+/// Without a session snapshot to certify a normal completion, macOS proves
+/// every finished `Strict` command through this loop, so a full wait there was
+/// most of the time a short command took.
+///
+/// Only the gap between the first two empty walks gets shorter: the third has
+/// always followed the second at once. A process that all three miss usually
+/// still holds the session's lease, and cleanup waits for that to close.
+///
+/// Linux keeps the full wait. A process there can be unreadable for a moment
+/// while it execs, so walks that follow each other closely can all miss it.
+fn walk_pause(consecutive_empty: u8) -> Duration {
+    if cfg!(target_os = "macos") && consecutive_empty > 0 {
+        Duration::from_millis(1)
+    } else {
+        Duration::from_millis(20)
     }
 }
 
@@ -11267,6 +11289,32 @@ os._exit(1)
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
+    }
+
+    #[test]
+    fn only_a_walk_that_saw_a_live_member_leaves_time_to_drain_it() {
+        let full = Duration::from_millis(20);
+        assert_eq!(walk_pause(0), full);
+        for consecutive_empty in [1, 2] {
+            let pause = walk_pause(consecutive_empty);
+            if cfg!(target_os = "macos") {
+                assert!(pause < full / 10, "{pause:?}");
+            } else {
+                assert_eq!(pause, full);
+            }
+        }
+    }
+
+    /// The shorter pause must not cost a walk. The third, confirming one is not
+    /// recorded, and a busy host can add a refused walk before these.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn normal_completion_still_takes_two_counted_walks() {
+        GRACE_WALK_RESULTS.with(|results| results.borrow_mut().clear());
+        let status = run_session_status(Command::new("/usr/bin/true"), LingerPolicy::Strict);
+        assert_eq!(status, 0);
+        let results = GRACE_WALK_RESULTS.with(|results| results.borrow().clone());
+        assert!(results.ends_with(&[Some(true); 2]), "{results:?}");
     }
 
     #[test]

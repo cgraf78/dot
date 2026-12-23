@@ -53,7 +53,7 @@ fn process_env_guard() -> MutexGuard<'static, ()> {
 /// Put standard system tools ahead of developer-local wrappers while retaining
 /// the ambient tail for platform-specific utilities used by individual tests.
 fn fixture_path() -> OsString {
-    let mut path = OsString::from("/usr/bin:/bin");
+    let mut path = dot_test_support::system_path();
     let ambient = std::env::var_os("PATH").unwrap_or_default();
     if !ambient.is_empty() {
         path.push(":");

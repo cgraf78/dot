@@ -161,6 +161,38 @@ pub fn real_tool_in(tool: &str, path: &OsStr) -> PathBuf {
     select_real_tool(tool, path, &launchers)
 }
 
+/// `/usr/bin:/bin`, with the Git that macOS keeps behind `/usr/bin/git` first.
+///
+/// That path is a shim which looks up the active developer tools on every
+/// call. It took about 28 ms on a hosted runner, against 9 ms for the Git it
+/// starts, and one test can start hundreds.
+pub fn system_path() -> std::ffi::OsString {
+    static PATH: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let mut path = std::ffi::OsString::new();
+        if let Some(directory) = behind_git_shim() {
+            path.push(directory);
+            path.push(":");
+        }
+        path.push("/usr/bin:/bin");
+        path
+    })
+    .clone()
+}
+
+fn behind_git_shim() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let output = Command::new("/usr/bin/git")
+        .arg("--exec-path")
+        .env_remove("GIT_EXEC_PATH")
+        .output()
+        .ok()?;
+    let directory = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim_end());
+    (directory.is_absolute() && directory.join("git").is_file()).then_some(directory)
+}
+
 /// Launcher-shim paths to exclude from tool resolution, one per known
 /// home. Pure over its inputs so the passwd fallback is pinned with
 /// synthetic homes instead of mutating process state.
