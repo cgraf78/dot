@@ -5522,7 +5522,7 @@ fn update_native_merge_hook_receives_quiet_flag() {
 #[test]
 fn update_native_merge_hook_receives_force_flags() {
     let fixture = NativeUpdateFixture::stage()
-        .with_merge(b"merge() { [[ ${DOT_FORCE:-} == 1 && ${SHDEPS_FORCE:-} == 1 ]]; }\n");
+        .with_merge(b"merge() { [[ ${DOT_FORCE:-} == 1 && -z ${SHDEPS_FORCE:-} ]]; }\n");
     let output = fixture.rust_dot_with_bash(&["update", "--force", "--quiet"]);
     assert_native_silent(&output, "merge force flags");
 }

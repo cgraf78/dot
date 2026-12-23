@@ -533,8 +533,12 @@ fn run_update(
         env.insert(OsString::from("SHDEPS_QUIET"), OsString::from("1"));
     }
     if parsed.force {
+        // No synthesized SHDEPS_FORCE: it is the installer's bootstrap
+        // freshness request, and exporting it to every child made
+        // hooks reinstall the healthy provider tree each forced run.
+        // The provider coordinator passes force to the provider run
+        // itself; an ambient SHDEPS_FORCE from the caller is preserved.
         env.insert(OsString::from("DOT_FORCE"), OsString::from("1"));
-        env.insert(OsString::from("SHDEPS_FORCE"), OsString::from("1"));
     }
     if parsed.verbose {
         env.insert(OsString::from("DOT_VERBOSE"), OsString::from("1"));
