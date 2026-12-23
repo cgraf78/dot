@@ -139,6 +139,11 @@ pub struct Production<'a> {
     /// it when a reboot has renumbered the device since; `None` keeps the
     /// exact rule.
     journal_epoch: Cell<Option<SystemTime>>,
+    /// The run's `mv` probe. Publication moves several files per tracked
+    /// path, and a fresh cache for each move spawned one probe (two with
+    /// BSD `mv`) every time; each callback takes a clone instead, since
+    /// they nest.
+    moves: temp::MoveCache,
     /// Update-engine convergence (see the module docs).
     on_converge: &'a dyn Fn() -> Result<()>,
 }
@@ -167,14 +172,14 @@ impl<'a> Production<'a> {
                 let line = std::str::from_utf8(line).map_err(|_| Error::Usage {
                     message: "intent line is not UTF-8",
                 })?;
-                let mut cache = temp::MoveCache::default();
+                let mut cache = self.moves.clone();
                 entry::write_private_line(file, line, replace, &mut cache)
             }),
             stage_claim_write: Box::new(|stage: &Path, kind: &str, path: &[u8]| {
                 let path = std::str::from_utf8(path).map_err(|_| Error::Usage {
                     message: "claim path is not UTF-8",
                 })?;
-                let mut cache = temp::MoveCache::default();
+                let mut cache = self.moves.clone();
                 entry::stage_claim_write(
                     stage,
                     kind,
@@ -249,6 +254,7 @@ impl<'a> Production<'a> {
             cwd: ctx.cwd,
             git_identity: RefCell::new((String::from("-"), String::from("-"))),
             journal_epoch: Cell::new(None),
+            moves: temp::MoveCache::default(),
             on_converge,
         }
     }
@@ -437,7 +443,7 @@ impl<'a> Production<'a> {
             home: &self.home,
             source_root: self.source_root,
         };
-        let mut cache = temp::MoveCache::default();
+        let mut cache = self.moves.clone();
         record::write_record(record, phase, &fields, &mut cache)
     }
 
@@ -499,7 +505,7 @@ impl<'a> Production<'a> {
             candidate::path_state_matches(target, kind, dev, ino, mode, size, value, journaled)
         };
         let move_conflicts = |manifest: &Path, backup: &Path| {
-            let mut cache = temp::MoveCache::default();
+            let mut cache = self.moves.clone();
             plan::move_conflicts(
                 manifest,
                 backup,
@@ -535,7 +541,7 @@ impl<'a> Production<'a> {
             Ok(())
         };
         let write_generation_marker = |git_dir: &Path| {
-            let mut cache = temp::MoveCache::default();
+            let mut cache = self.moves.clone();
             generation::write_generation_marker(
                 git_dir,
                 &journal.nonce,
@@ -545,7 +551,7 @@ impl<'a> Production<'a> {
             )
         };
         let move_noreplace = |source: &Path, target: &Path| {
-            let mut cache = temp::MoveCache::default();
+            let mut cache = self.moves.clone();
             temp::move_noreplace_cached(source, target, &mut cache)
         };
         let stage_deps = git::GitStageDeps {
@@ -687,7 +693,7 @@ impl<'a> Production<'a> {
             let completed = transaction::completed_file(self.home_text, self.xdg_state_home)
                 .map(PathBuf::from)
                 .map_err(|_| silent_refusal("resolve completed file"))?;
-            let mut cache = temp::MoveCache::default();
+            let mut cache = self.moves.clone();
             plan::publish_completed(record, &completed, &ensure_private_dir, &mut cache)
         };
         let deps = resume::ResumeDeps {
@@ -749,7 +755,7 @@ impl<'a> Production<'a> {
     ) -> Result<()> {
         let ensure_parents = |transaction: &Path, relative: &str| {
             let hooks = self.parent_hooks(journal);
-            let mut cache = temp::MoveCache::default();
+            let mut cache = self.moves.clone();
             parent::parent_directories(
                 &hooks,
                 transaction,
@@ -774,7 +780,7 @@ impl<'a> Production<'a> {
             entry::stage_claim_matches(stage, "entry", path, &journal.nonce, self.source_root)
         };
         let claim_write = |stage: &Path, path: &str| {
-            let mut cache = temp::MoveCache::default();
+            let mut cache = self.moves.clone();
             entry::stage_claim_write(
                 stage,
                 "entry",
@@ -788,7 +794,7 @@ impl<'a> Production<'a> {
             entry::stage_claim_remove(stage, "entry", path, &journal.nonce, self.source_root)
         };
         let write_line = |file: &Path, line: &str, replace: bool| {
-            let mut cache = temp::MoveCache::default();
+            let mut cache = self.moves.clone();
             entry::write_private_line(file, line, replace, &mut cache)
         };
         // Positional order is `(git_dir, commit, mode, oid,
@@ -816,7 +822,7 @@ impl<'a> Production<'a> {
             candidate_matches: &candidate_matches,
             journaled: self.journal_epoch.get(),
         };
-        let mut moves = temp::MoveCache::default();
+        let mut moves = self.moves.clone();
         entry::publish_one(&inputs, &mut moves)
     }
 
@@ -856,7 +862,7 @@ impl<'a> Production<'a> {
                 let line = std::str::from_utf8(line).map_err(|_| Error::Usage {
                     message: "intent line is not UTF-8",
                 })?;
-                let mut cache = temp::MoveCache::default();
+                let mut cache = self.moves.clone();
                 entry::write_private_line(file, line, false, &mut cache)
             }),
         };
@@ -941,7 +947,7 @@ impl<'a> Production<'a> {
                     park, identity, git_dir, commit, mode, oid, &self.home, journaled,
                 )
             };
-            let mut cache = temp::MoveCache::default();
+            let mut cache = self.moves.clone();
             matched(
                 delete::delete_parked_generation(target, park, "leaf", &verifier, &mut cache),
                 "parked leaf does not match",
@@ -1001,7 +1007,7 @@ impl<'a> Production<'a> {
         let remove_parked_parent = |target: &Path, park: &Path, identity: &str, mode: &str| {
             let verifier =
                 |park: &Path| delete::parent_delete_matches(park, identity, mode, journaled);
-            let mut cache = temp::MoveCache::default();
+            let mut cache = self.moves.clone();
             matched(
                 delete::delete_parked_generation(target, park, "parent", &verifier, &mut cache),
                 "parked parent does not match",
@@ -1035,7 +1041,7 @@ impl<'a> Production<'a> {
                     journaled,
                 )
             };
-            let mut cache = temp::MoveCache::default();
+            let mut cache = self.moves.clone();
             matched(
                 delete::delete_parked_generation(git_dir, park, "tree", &verifier, &mut cache),
                 "parked git tree does not match",
@@ -1048,7 +1054,7 @@ impl<'a> Production<'a> {
         };
         let read_record = |record: &Path| self.read_ctx(record).map(|(ctx, _, _)| ctx);
         let restore_backups = |backup: &Path| {
-            let mut cache = temp::MoveCache::default();
+            let mut cache = self.moves.clone();
             plan::restore_backups(backup, &self.home, &state_matches, &mut cache)
                 .map_err(|_| silent_refusal("restore backups"))
         };
@@ -1153,11 +1159,11 @@ impl<'a> Production<'a> {
                 home: &self.home,
                 source_root: self.source_root,
             };
-            let mut cache = temp::MoveCache::default();
+            let mut cache = self.moves.clone();
             record::write_record(fields.record, fields.phase, &journal, &mut cache).is_ok()
         };
         let publish_transaction = |stage: &Path, transaction: &Path| {
-            let mut cache = temp::MoveCache::default();
+            let mut cache = self.moves.clone();
             transaction::publish_transaction(self.source_root, stage, transaction, &mut cache)
         };
         let forward_converge = |_topology: Topology, _git_dir: &Path| self.converge().is_ok();
@@ -1172,7 +1178,7 @@ impl<'a> Production<'a> {
                 Ok(completed) => PathBuf::from(completed),
                 Err(_) => return false,
             };
-            let mut cache = temp::MoveCache::default();
+            let mut cache = self.moves.clone();
             plan::publish_completed(record, &completed, &ensure_private_dir, &mut cache).is_ok()
         };
         let engine = adopt::AdoptEngine {
@@ -1580,7 +1586,7 @@ impl<'a> Production<'a> {
             home: &self.home,
             source_root: self.source_root,
         };
-        let mut cache = temp::MoveCache::default();
+        let mut cache = self.moves.clone();
         if record::write_record(&stage.join("record"), "prepared", &fields, &mut cache).is_err() {
             return carried(out_stderr);
         }

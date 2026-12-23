@@ -232,12 +232,15 @@ fn hash_stdin_bytes(payload: &[u8]) -> Result<String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // Read-only Git builtin that starts no helpers: Detach skips the host-wide
+    // completion scan, while cancellation still takes the strict path. A Git
+    // wrapper's stragglers may outlive it, and no caller needs them gone.
     let output = crate::cleanup::run_session_output_with_input(
         command,
         payload,
         None,
         crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
-        crate::cleanup::LingerPolicy::Strict,
+        crate::cleanup::LingerPolicy::Detach,
     )
     .map_err(|source| Error::Io {
         context: "reap git hash-object",
@@ -489,5 +492,19 @@ mod tests {
         );
         assert_eq!(strip_home_prefix(home, b"/home/other/x"), b"/home/other/x",);
         assert_eq!(strip_home_prefix(home, b"/home/op"), b"/home/op");
+    }
+
+    #[test]
+    fn content_hash_runs_without_host_process_snapshot() {
+        crate::cleanup::reset_global_process_snapshot_calls();
+        assert_eq!(
+            hash_stdin_bytes(b"").expect("hash"),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+        assert_eq!(
+            crate::cleanup::global_process_snapshot_calls(),
+            0,
+            "a content hash must not pay a host-wide process walk"
+        );
     }
 }

@@ -57,7 +57,29 @@ origin=$REPLY
 fixture_home nonmain
 home=$REPLY
 state=$DOT_TEST_TMP/nonmain-state
-run_dot "$home" "$state" init --yes "file://$origin" >/dev/null
+# The `mv` spelling is a property of the host, so an init probes it once,
+# however many files it moves. A probe per move used to dominate a first
+# init: even this one-path tree made 18. This logging `mv` counts them.
+real_mv=$(type -P mv)
+move_probe_bin=$DOT_TEST_TMP/move-probe-bin
+move_probe_log=$DOT_TEST_TMP/move-probes
+mkdir -p "$move_probe_bin"
+: >"$move_probe_log"
+cat >"$move_probe_bin/mv" <<'MV'
+#!/usr/bin/env bash
+case $* in *dot-move-tools-*) printf 'probe\n' >>"${DOT_TEST_MOVE_PROBES:?}" ;; esac
+exec "${DOT_TEST_REAL_MV:?}" "$@"
+MV
+chmod 0755 "$move_probe_bin/mv"
+PATH="$move_probe_bin:$PATH" DOT_TEST_REAL_MV=$real_mv \
+  DOT_TEST_MOVE_PROBES=$move_probe_log \
+  run_dot "$home" "$state" init --yes "file://$origin" >/dev/null
+move_probes=$(wc -l <"$move_probe_log")
+((move_probes > 0)) || fail 'the logging mv saw no probe'
+# The init engine and the update pass after it each keep one probe, and BSD
+# `mv` needs a second try per probe.
+((move_probes <= 4)) ||
+  fail "init probed mv $move_probes times instead of once per engine"
 assert_eq hello "$(<"$home/.testrc")" 'non-main checkout content'
 assert_eq false "$(git --git-dir="$home/.dotfiles" config core.bare)" \
   'canonical client is non-bare'
@@ -115,7 +137,6 @@ transaction_stage_home=$REPLY
 transaction_stage_state=$DOT_TEST_TMP/transaction-stage-state
 transaction_stage_bin=$DOT_TEST_TMP/transaction-stage-bin
 mkdir -p "$transaction_stage_bin"
-real_mv=$(type -P mv)
 cat >"$transaction_stage_bin/mv" <<'MV'
 #!/usr/bin/env bash
 set -e
