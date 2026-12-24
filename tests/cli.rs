@@ -1900,6 +1900,155 @@ fn a_cron_update_pulls_a_new_version_of_a_touched_file() {
 
 #[cfg(unix)]
 #[test]
+fn an_update_that_cannot_read_its_upstream_is_degraded_and_says_so() {
+    // It counted as "no upstream", a choice, so a host that got no updates any
+    // more recorded a success each time.
+    let (_scope, home, state) = client_pulling("cli-lost-upstream", &[("new", b"new\n")]);
+    let git_dir = home.path().join(".dotfiles");
+    let git = |args: &[&str]| {
+        let output = dot_test_support::git()
+            .arg("--git-dir")
+            .arg(&git_dir)
+            .args(args)
+            .output()
+            .expect("client git");
+        assert!(output.status.success(), "git {args:?}");
+        String::from_utf8(output.stdout)
+            .expect("UTF-8")
+            .trim()
+            .to_string()
+    };
+    let branch = git(&["symbolic-ref", "--short", "HEAD"]);
+    git(&["update-ref", "-d", &format!("refs/remotes/origin/{branch}")]);
+
+    let (code, stderr, outcome) = cron_update(&home, &state);
+    assert_eq!(
+        (code, outcome.as_str()),
+        (Some(1), "degraded update repos:dotfiles"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "  warning: dotfiles checkout gets no updates: its upstream origin/{branch} is gone here; run 'git --git-dir="
+        )),
+        "{stderr}"
+    );
+    let record =
+        std::fs::read_to_string(state.path().join("dot/update.last-failure")).expect("record");
+    assert!(
+        record.contains("\trepos\tdotfiles\tupstream cannot be read\n"),
+        "{record}"
+    );
+    // Cron mails what is printed, so it says that once a day, but stays
+    // degraded.
+    let (code, stderr, outcome) = cron_update(&home, &state);
+    assert_eq!(
+        (code, stderr.as_str(), outcome.as_str()),
+        (Some(1), "", "degraded update repos:dotfiles")
+    );
+
+    // What the warning says to do helps.
+    git(&["fetch", "-q"]);
+    let (code, stderr, outcome) = cron_update(&home, &state);
+    assert_eq!((code, outcome.as_str()), (Some(0), "ok update"), "{stderr}");
+    assert!(home.path().join("new").exists());
+
+    // Another cause is news again, although HEAD has not moved.
+    git(&["config", "--unset", &format!("branch.{branch}.remote")]);
+    let (code, stderr, _) = cron_update(&home, &state);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains(
+            "gets no updates: Git cannot follow its upstream setting; set another: 'git "
+        ),
+        "{stderr}"
+    );
+
+    // Without a configured upstream there is nothing to follow, and no fault.
+    git(&["config", "--unset", &format!("branch.{branch}.merge")]);
+    let (code, stderr, outcome) = cron_update(&home, &state);
+    assert_eq!(
+        (code, stderr.as_str(), outcome.as_str()),
+        (Some(0), "", "ok update")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_overlay_without_a_readable_upstream_does_not_keep_init_from_finishing() {
+    let scope = TempDir::new("cli-init-lost-origin").expect("origin scope");
+    let (overlay, _, overlay_branch) = seed_bare_origin(scope.path(), "work");
+    let (origin, seed, branch) = seed_bare_origin(scope.path(), "dotfiles");
+    std::fs::create_dir_all(seed.join(".config/dot/overlays.d")).expect("config parent");
+    seed_advance(&seed, ".config/dot/config", b"version=1\n");
+    let url = format!("file://{}", overlay.display());
+    seed_advance(
+        &seed,
+        ".config/dot/overlays.d/10-work.conf",
+        format!("url={url}\n").as_bytes(),
+    );
+    let home = TempDir::new("cli-init-lost-home").expect("home");
+    let state = TempDir::new("cli-init-lost-state").expect("state");
+    let checkout = home.path().join(".dotfiles-work");
+    let copy = format!("refs/remotes/origin/{overlay_branch}");
+    repos_git(
+        home.path(),
+        &["clone", "-q", &url, checkout.to_str().expect("UTF-8")],
+    );
+    repos_git(&checkout, &["update-ref", "-d", &copy]);
+
+    let url = format!("file://{}", origin.display());
+    let init = init_bin(&home, &state)
+        .args(["init", "--yes", "--branch", &branch, &url])
+        .output()
+        .expect("native init");
+    let said = String::from_utf8_lossy(&init.stdout) + String::from_utf8_lossy(&init.stderr);
+    assert_eq!(init.status.code(), Some(0), "{said}");
+    assert!(said.contains("work overlay gets no updates: "), "{said}");
+
+    let (code, stderr, outcome) = cron_update(&home, &state);
+    assert_eq!(
+        (code, outcome.as_str()),
+        (Some(1), "degraded update repos:work"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bare_client_that_fetches_no_copies_learns_how_to() {
+    let (_scope, home, state) = client_pulling("cli-bare-upstream", &[("new", b"new\n")]);
+    let git_dir = home.path().join(".dotfiles");
+    // As `git clone --bare` leaves it.
+    let unset = dot_test_support::git()
+        .arg("--git-dir")
+        .arg(&git_dir)
+        .args(["config", "--unset-all", "remote.origin.fetch"])
+        .status()
+        .expect("client git");
+    assert!(unset.success());
+    let (code, stderr, _) = cron_update(&home, &state);
+    assert_eq!(code, Some(1), "{stderr}");
+    let steps: Vec<&str> = stderr
+        .split('\'')
+        .filter(|part| part.starts_with("git "))
+        .collect();
+    assert_eq!(steps.len(), 2, "{stderr}");
+    for step in steps {
+        let done = Command::new("sh")
+            .args(["-c", step])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .expect("run the step");
+        assert!(done.success(), "{step}");
+    }
+    let (code, stderr, outcome) = cron_update(&home, &state);
+    assert_eq!((code, outcome.as_str()), (Some(0), "ok update"), "{stderr}");
+    assert!(home.path().join("new").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn update_leaves_a_config_that_would_stop_every_command_upstream() {
     // Every command reads the config first and stops when it is not valid. A
     // host that had pulled such a config could never pull its correction.

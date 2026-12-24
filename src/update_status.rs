@@ -163,8 +163,9 @@ const FAILURE_DETAIL_MAX_BYTES: usize = 240;
 
 /// Stages whose failure leaves a cron run converged but degraded:
 /// the dotfiles themselves (repositories, links, configs) are current,
-/// but the client config misspells a known key (Config), dependency
-/// convergence (Tools) failed, or orphan removal (Prune) failed.
+/// but the client config misspells a known key (Config), a repository has
+/// an upstream that cannot be read (Repos), dependency convergence (Tools)
+/// failed, or orphan removal (Prune) failed.
 /// Any other failure means the run did not converge and records `fail`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Degraded {
@@ -172,6 +173,9 @@ pub struct Degraded {
     /// of a known one ([`crate::config::UnknownKey::suggestion`]), so the
     /// setting it most likely meant kept its default for the whole run.
     pub config: bool,
+    /// The upstream of a repository cannot be read, so its pull was skipped
+    /// and it gets no updates.
+    pub repos: bool,
     /// The Tools stage failed (provider unavailable, a dependency, or a
     /// post hook).
     pub tools: bool,
@@ -182,14 +186,15 @@ pub struct Degraded {
 impl Degraded {
     /// True when no degradable stage failed.
     pub fn is_empty(self) -> bool {
-        !self.config && !self.tools && !self.prune
+        !self.config && !self.repos && !self.tools && !self.prune
     }
 
     /// The failing stages, comma-joined in run order
-    /// (`config,tools,prune`); empty when none failed. Persisted as-is.
+    /// (`config,repos,tools,prune`); empty when none failed. Persisted as-is.
     pub fn detail(self) -> String {
         [
             (self.config, STAGE_CONFIG),
+            (self.repos, STAGE_REPOS),
             (self.tools, STAGE_TOOLS),
             (self.prune, STAGE_PRUNE),
         ]

@@ -310,6 +310,12 @@ A run whose config holds a likely misspelled key (one the warning answers with
 default (see [Unknown keys and version skew](#unknown-keys-and-version-skew)).
 An unknown key without a suggestion never degrades a run.
 
+A run that skips a repository because Git cannot read its configured upstream
+is degraded too, with the `repos` stage, for example `1790000000 degraded update
+repos:dotfiles`. The branch may be gone on the remote, or its local copy here;
+the warning names the step that helps. Cron prints it once a day. A
+branch without a configured upstream is skipped by choice and degrades nothing.
+
 A degraded run still exits 1, like any other failed update. Cron mails
 whatever a job prints (and a cron run prints only warnings and failures), not
 its exit status, so the distinction lives in the recorded state instead of a

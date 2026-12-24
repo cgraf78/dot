@@ -305,6 +305,10 @@ pub(crate) enum StrandedHead {
     /// HEAD is detached with no session in progress (a bisect or a
     /// pinned commit): warns and skips with rc 0.
     Detached,
+    /// On a branch with an upstream that Git cannot read. Unlike a branch
+    /// without one, that is nobody's choice: the pull warns and skips, and
+    /// the update counts as degraded, since the checkout gets no more updates.
+    LostUpstream,
 }
 
 /// A classified stranded checkout plus what its cron warning
@@ -316,6 +320,8 @@ pub(crate) struct Stranded {
     git_dir: Option<PathBuf>,
     /// State identity for the once-per-state cron warning.
     key: String,
+    /// What a [`StrandedHead::LostUpstream`] is, and the step that helps.
+    lost: Option<LostUpstream>,
 }
 
 impl Stranded {
@@ -326,7 +332,25 @@ impl Stranded {
             "{kind:?} {}\n",
             crate::repos_pull_queries::repo_head(prefix)
         );
-        Self { kind, git_dir, key }
+        Self {
+            kind,
+            git_dir,
+            key,
+            lost: None,
+        }
+    }
+
+    /// A checkout with a [`LostUpstream`]. Repairing it need not move HEAD, and
+    /// nothing clears the last warning then, so the key has the cause and the
+    /// day: cron repeats the warning daily, and tells of a second loss.
+    fn without_upstream(lost: LostUpstream, git_dir: Option<PathBuf>) -> Self {
+        let day = crate::update_engine::now_secs() / 86_400;
+        Self {
+            kind: StrandedHead::LostUpstream,
+            git_dir,
+            key: format!("LostUpstream {day} {}\n", lost.problem),
+            lost: Some(lost),
+        }
     }
 
     /// Warning tail naming the state, with a command for this
@@ -344,6 +368,12 @@ impl Stranded {
             ),
             StrandedHead::Detached => {
                 "has a detached HEAD; pulls are skipped until it is back on a branch".to_string()
+            }
+            StrandedHead::LostUpstream => {
+                let lost = self.lost.as_ref();
+                lost.map_or_else(String::new, |lost| {
+                    format!("gets no updates: {}; {}", lost.problem, lost.step)
+                })
             }
         }
     }
@@ -560,15 +590,108 @@ pub(crate) fn stranded_head(prefix: &[OsString]) -> Option<Stranded> {
             } else {
                 // `symbolic-ref -q` exits 1 exactly for a detached
                 // HEAD; any other failure is not evidence either way.
-                let output = crate::repos_base::run_git(prefix, &["symbolic-ref", "-q", "HEAD"])?;
-                if output.status.code() != Some(1) {
-                    return None;
+                let (status, head) = git_answer(prefix, &["symbolic-ref", "-q", "HEAD"])?;
+                match status {
+                    1 => StrandedHead::Detached,
+                    0 => {
+                        let lost = lost_upstream(prefix, &head)?;
+                        return Some(Stranded::without_upstream(lost, git_dir));
+                    }
+                    _ => return None,
                 }
-                StrandedHead::Detached
             }
         }
     };
     Some(Stranded::new(kind, git_dir, prefix))
+}
+
+/// Exit status and trimmed stdout of one Git query, or `None` when it did not
+/// run to its end.
+fn git_answer(prefix: &[OsString], args: &[&str]) -> Option<(i32, String)> {
+    let output = crate::repos_base::run_git(prefix, args)?;
+    let text = String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_string();
+    Some((output.status.code()?, text))
+}
+
+/// The configured upstream (`branch.<name>.merge`) of the branch `head`.
+fn upstream_setting(prefix: &[OsString], head: &str) -> Option<String> {
+    let branch = head.strip_prefix("refs/heads/")?;
+    match git_answer(
+        prefix,
+        &["config", "--get", &format!("branch.{branch}.merge")],
+    )? {
+        (0, merge) if !merge.is_empty() => Some(merge),
+        _ => None,
+    }
+}
+
+/// How a skipped pull and its record name [`StrandedHead::LostUpstream`].
+pub(crate) const LOST_UPSTREAM: &str = "upstream cannot be read";
+
+/// An upstream that is configured but that Git cannot read.
+pub(crate) struct LostUpstream {
+    pub(crate) problem: String,
+    /// What to do about it, with commands for this checkout.
+    pub(crate) step: String,
+}
+
+/// What keeps Git from reading the upstream of the branch `head`, whose `@{u}`
+/// has no answer. `None` when none is configured, which is a choice; before the
+/// first commit, when there is nothing to update; and when a signal ended the
+/// queries, which then say nothing.
+pub(crate) fn lost_upstream(prefix: &[OsString], head: &str) -> Option<LostUpstream> {
+    let merge = upstream_setting(prefix, head)?;
+    if repo_head(prefix).is_empty() {
+        return None;
+    }
+    let answer = |args: &[&str]| match git_answer(prefix, args) {
+        Some((0, text)) if !text.is_empty() => Some(text),
+        _ => None,
+    };
+    let elsewhere = git_hint(prefix, "branch --set-upstream-to=REMOTE/BRANCH");
+    let branch = head.strip_prefix("refs/heads/").unwrap_or(head);
+    // Git names the local copy that the settings lead to, also when it is gone.
+    let copy = answer(&["for-each-ref", "--format=%(upstream:short)", head]);
+    let remote = answer(&["config", "--get", &format!("branch.{branch}.remote")]);
+    let setting = |key: &str| {
+        let remote = remote.as_deref()?;
+        answer(&["config", "--get", &format!("remote.{remote}.{key}")])
+    };
+    let lost = match (copy, &remote, merge.strip_prefix("refs/heads/")) {
+        (Some(copy), _, _) => LostUpstream {
+            problem: format!("its upstream {copy} is gone here"),
+            step: format!(
+                "run {}; if the remote has no such branch, push it with 'dot push' or follow another: {elsewhere}",
+                git_hint(prefix, "fetch")
+            ),
+        },
+        // A bare clone, which a client can be, fetches into no local copies.
+        (None, Some(remote), Some(followed))
+            if setting("url").is_some() && setting("fetch").is_none() =>
+        {
+            let quote = |word: &str| crate::repos_pull_support::shell_quote(word.as_bytes());
+            let add = format!(
+                "remote set-branches --add {} {}",
+                quote(remote),
+                quote(followed)
+            );
+            LostUpstream {
+                problem: format!("its remote {remote} is not set up to fetch {followed}"),
+                step: format!(
+                    "run {}, then {}",
+                    git_hint(prefix, &add),
+                    git_hint(prefix, "fetch")
+                ),
+            }
+        }
+        _ => LostUpstream {
+            problem: "Git cannot follow its upstream setting".to_string(),
+            step: format!("set another: {elsewhere}"),
+        },
+    };
+    crate::cancellation::check().is_ok().then_some(lost)
 }
 
 /// Warning tail for a pull skipped by [`RebaseGuard::repeats_failure`].
@@ -928,6 +1051,8 @@ pub enum SkipReason {
     Session,
     /// HEAD is detached.
     Detached,
+    /// The configured upstream cannot be read, so nothing arrives any more.
+    LostUpstream,
 }
 
 impl SkipReason {
@@ -937,6 +1062,7 @@ impl SkipReason {
             SkipReason::NoUpstream => "no upstream",
             SkipReason::Session => "merge, cherry-pick, revert, rebase, or git am in progress",
             SkipReason::Detached => "detached HEAD",
+            SkipReason::LostUpstream => LOST_UPSTREAM,
         }
     }
 }
@@ -948,6 +1074,7 @@ impl StrandedHead {
         match self {
             StrandedHead::UserSession => SkipReason::Session,
             StrandedHead::Detached => SkipReason::Detached,
+            StrandedHead::LostUpstream => SkipReason::LostUpstream,
             StrandedHead::Healed | StrandedHead::Unhealed => SkipReason::NoUpstream,
         }
     }

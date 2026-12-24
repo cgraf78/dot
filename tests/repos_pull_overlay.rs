@@ -449,6 +449,70 @@ fn optional_overlay_failed_rebase_is_aborted() {
 }
 
 #[test]
+fn an_overlay_whose_upstream_cannot_be_read_is_skipped_and_named() {
+    type Loss = fn(&Fixture);
+    let cases: [(&str, Loss, &str); 3] = [
+        (
+            "pruned",
+            |lost| {
+                let remotes = lost.overlay.join(".git/refs/remotes");
+                std::fs::remove_dir_all(remotes).expect("remote copies");
+                let packed = lost.overlay.join(".git/packed-refs");
+                let _ = std::fs::remove_file(packed);
+            },
+            "is gone here; run 'git -C ",
+        ),
+        (
+            "no remote",
+            |lost| {
+                let branch = branch(&lost.overlay);
+                let key = format!("branch.{branch}.remote");
+                git(&lost.overlay, &["config", "--unset", &key]);
+            },
+            "Git cannot follow its upstream setting; set another: 'git -C ",
+        ),
+        (
+            "a pull request",
+            |lost| {
+                let branch = branch(&lost.overlay);
+                let key = format!("branch.{branch}.merge");
+                git(&lost.overlay, &["config", &key, "refs/pull/7/head"]);
+            },
+            "Git cannot follow its upstream setting; set another: 'git -C ",
+        ),
+    ];
+    for (label, lose, advice) in cases {
+        for optional in [false, true] {
+            let lost = Fixture::new("overlay-lost-upstream");
+            lose(&lost);
+            let (outcome, _, warnings) = lost.pull(&lost.origin_text, optional, None, false);
+            let warnings = String::from_utf8_lossy(&warnings);
+            assert_eq!(
+                outcome.status,
+                PullOverlayStatus::LostUpstream,
+                "{label}, optional={optional}: {warnings}"
+            );
+            assert!(warnings.contains("overlay gets no updates: "), "{warnings}");
+            assert!(warnings.contains(advice), "{label}: {warnings}");
+        }
+    }
+}
+
+/// The branch that `repo` is on.
+fn branch(repo: &Path) -> String {
+    let output = dot_test_support::git()
+        .arg("-C")
+        .arg(repo)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .output()
+        .expect("git");
+    String::from_utf8(output.stdout)
+        .expect("UTF-8")
+        .trim()
+        .to_string()
+}
+
+#[test]
 fn user_rebase_and_detached_head_warn_and_skip_without_failing() {
     // A rebase dot did not start is the user's work in progress: it
     // warns and skips, optional or not, never fails the update, and

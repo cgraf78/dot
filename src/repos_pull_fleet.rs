@@ -230,9 +230,18 @@ impl PullOverlaysOutcome {
     /// Names of the overlays whose pull failed, in declaration order, read
     /// back from the [`record_status`] summary lines this module writes.
     pub fn failed_names(&self) -> impl Iterator<Item = &str> {
-        self.summaries.iter().filter_map(|line| {
+        self.names_with("failed")
+    }
+
+    /// Names of the overlays skipped because their upstream cannot be read.
+    pub fn lost_upstream_names(&self) -> impl Iterator<Item = &str> {
+        self.names_with(crate::repos_pull_overlay::PullOverlayStatus::LostUpstream.as_str())
+    }
+
+    fn names_with(&self, wanted: &'static str) -> impl Iterator<Item = &str> {
+        self.summaries.iter().filter_map(move |line| {
             line.rsplit_once(' ')
-                .filter(|(_, status)| *status == "failed")
+                .filter(|(_, status)| *status == wanted)
                 .map(|(name, _)| name)
         })
     }
@@ -928,6 +937,8 @@ pub struct PullAllOutcome {
     /// What is wrong with the config of the base's new commit, when that is
     /// why the base failed.
     pub config_problem: Option<String>,
+    /// Why the base was skipped, when it was.
+    pub base_skip: Option<crate::repos_pull::SkipReason>,
 }
 
 /// `_repo_pull_all`: pull the base first, then the pull-eligible
@@ -1171,6 +1182,7 @@ pub fn pull_all(
             skipped,
             deferred: true,
             config_problem: base_outcome.config_problem,
+            base_skip: base_outcome.skip,
         };
     }
     let mut parts: Vec<Vec<u8>> = Vec::new();
@@ -1220,6 +1232,7 @@ pub fn pull_all(
         skipped,
         deferred: false,
         config_problem: base_outcome.config_problem,
+        base_skip: base_outcome.skip,
     }
 }
 
