@@ -656,7 +656,10 @@ fn run_init(
         match crate::update_lock::acquire(runtime.state_home(), false, &log, None, stderr) {
             Ok(guard) => Some(guard),
             Err(Error::LockBusy { .. }) => return crate::update_lock::EXIT_LOCK_BUSY,
-            Err(_) => return EXIT_ERROR,
+            Err(error) => {
+                let _ = writeln!(stderr, "dot: {error}");
+                return EXIT_ERROR;
+            }
         }
     } else {
         None

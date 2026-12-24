@@ -977,6 +977,27 @@ fn lock_busy_reports_75() {
     let _ = guard;
 }
 
+#[cfg(unix)]
+#[test]
+fn a_lock_that_cannot_be_taken_says_why() {
+    // A run without the lock ends before it writes any record, so this line is
+    // all that a person or a cron mail gets.
+    let scratch = Scratch::new("update-run-no-lock").expect("scratch dir");
+    let (home, state) = (scratch.path().join("home"), scratch.path().join("state"));
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::create_dir_all(&state).expect("state");
+    std::os::unix::fs::symlink(&home, state.join("dot")).expect("link state");
+    let expected = format!(
+        "dot: lock state directory is unsafe: {}\n",
+        state.join("dot").display()
+    );
+    for args in [&["update"][..], &["update", "--cron"]] {
+        let output = dot(args, &home, &state);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(output.stderr, expected.as_bytes(), "{args:?}");
+    }
+}
+
 /// A `Write` sink that keeps every `write` call's bytes as its own chunk, so
 /// tests can observe emission granularity without changing what is emitted.
 struct ChunkWriter {

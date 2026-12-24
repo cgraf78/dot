@@ -106,7 +106,10 @@ pub fn run(
     let guard = match acquired {
         Ok(guard) => guard,
         Err(Error::LockBusy { .. }) => return update_lock::EXIT_LOCK_BUSY,
-        Err(_) => return crate::cli::EXIT_ERROR,
+        Err(error) => {
+            let _ = writeln!(stderr, "dot: {error}");
+            return crate::cli::EXIT_ERROR;
+        }
     };
     // The command boundary leaves `update`'s config warnings to this point:
     // a run that never gets the lock (busy, exit 75) does nothing, so it
