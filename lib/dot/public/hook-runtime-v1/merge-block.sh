@@ -49,7 +49,7 @@ _mb_strip() {
     # metacharacters (and the `/` delimiter) in case a source name ever
     # contains them; otherwise the address could over-match or break sed.
     local esc
-    esc=$(printf '%s' "$marker" | sed 's/[][\.*^$/]/\\&/g')
+    esc=$(printf '%s' "$marker" | sed 's/[][\.*^$/]/\\&/g') || return 1
     printf '%s\n' "$input" | sed "/$esc begin/,/$esc end/d"
   else
     printf '%s\n' "$input"
@@ -94,7 +94,7 @@ _mb_finalize() {
   rest="$(printf '%s\n' "$rest" | awk '
     length($0) { blank = 0; print; next }
     !blank { blank = 1; print }
-  ')"
+  ')" || return 1
   rest="${rest#"${rest%%[![:space:]]*}"}"
   rest="${rest%"${rest##*[![:space:]]}"}"
 
@@ -154,8 +154,13 @@ _mb_merge() {
     chmod 700 "$dst_dir"
   fi
 
+  # Every step below must succeed before the file is replaced: what a failed one
+  # leaves out is the hand-managed content, for example when the disk is full
+  # and Bash cannot store a here-string, or when the file cannot be read.
   local current=""
-  [[ -f "$dst" ]] && current="$(cat "$dst")"
+  if [[ -f "$dst" ]]; then
+    current="$(cat "$dst")" || return 1
+  fi
 
   # Strip existing managed blocks from the current config.
   local rest="$current"
@@ -163,7 +168,7 @@ _mb_merge() {
   for block in "${blocks[@]}"; do
     # Extract marker from the first line ("# marker begin" → "# marker")
     marker="${block%% begin*}"
-    rest="$(_mb_strip "$marker" "$rest")"
+    rest="$(_mb_strip "$marker" "$rest")" || return 1
   done
 
   _mb_finalize "$dst" "$rest" "${blocks[@]}"
@@ -192,14 +197,19 @@ _mb_merge_family() {
     chmod 700 "$dst_dir"
   fi
 
+  # Every step below must succeed before the file is replaced: what a failed one
+  # leaves out is the hand-managed content, for example when the disk is full
+  # and Bash cannot store a here-string, or when the file cannot be read.
   local current=""
-  [[ -f "$dst" ]] && current="$(cat "$dst")"
+  if [[ -f "$dst" ]]; then
+    current="$(cat "$dst")" || return 1
+  fi
 
   # Strip the entire managed family in memory. This keeps source migrations
   # atomic: replacing one source fragment path with another removes the stale
   # block in the same final write that installs the replacement blocks.
   local rest="$current"
-  rest="$(_mb_strip_family "$marker_prefix" "$rest")"
+  rest="$(_mb_strip_family "$marker_prefix" "$rest")" || return 1
 
   _mb_finalize "$dst" "$rest" "${blocks[@]}"
 }

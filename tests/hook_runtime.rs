@@ -666,6 +666,63 @@ fn family_merge_has_exact_order_and_keeps_inode_when_unchanged() {
     assert_eq!(std::fs::read_to_string(&destination).unwrap(), expected);
 }
 
+/// A step that fails while the old blocks are stripped leaves out hand-managed
+/// content, so the merge must fail and keep the file instead of publishing the
+/// blocks alone.
+#[test]
+fn merge_keeps_hand_managed_content_when_a_step_fails() {
+    // Longer than a pipe holds, so that every Bash stores the here-string on
+    // disk, where the limit below stops it as a full disk does.
+    let hand: String = (0..6000).map(|n| format!("Host mine-{n}\n")).collect();
+    let current = format!("{hand}\n{}\n", block("# dot-app", "/old", "Host stale"));
+    let managed = block("# dot-app", "/src/app", "Host managed");
+    let failures = [
+        ("full disk", "trap '' XFSZ\nulimit -f 16\n"),
+        ("sed fails", "sed() { return 1; }\n"),
+        // Only the call that escapes the marker: an empty marker matches more.
+        (
+            "sed escape fails",
+            "sed() { case $1 in s/*) return 1 ;; esac; command sed \"$@\"; }\n",
+        ),
+        ("awk fails", "awk() { return 1; }\n"),
+        ("cat fails", "cat() { return 1; }\n"),
+    ];
+    for (label, setup) in failures {
+        for (function, prefix) in [
+            ("dot_managed_block_merge", None),
+            ("dot_managed_block_merge_family", Some("# dot")),
+        ] {
+            // The family form strips without sed.
+            if label.starts_with("sed ") && prefix.is_some() {
+                continue;
+            }
+            let dir = TempDir::new("block-merge-failure").expect("fixture");
+            let destination = stage(dir.path(), "ssh_config", current.as_bytes());
+            let scratch = home("block-merge");
+            let mut runtime = Runtime::new(
+                scratch.path(),
+                &format!("{setup}rc {function} \"$@\" 2>/dev/null\n"),
+            )
+            .arg(&destination);
+            if let Some(prefix) = prefix {
+                runtime = runtime.arg(prefix);
+            }
+            let status = String::from_utf8(runtime.arg(&managed).stdout()).expect("utf8 status");
+            assert_eq!(status.trim(), "1", "{label} {function}");
+            assert_eq!(
+                std::fs::read_to_string(&destination).expect("kept"),
+                current,
+                "{label} {function}"
+            );
+            assert_eq!(
+                std::fs::read_dir(dir.path()).unwrap().count(),
+                1,
+                "{label} {function} leaves no staged file"
+            );
+        }
+    }
+}
+
 #[test]
 fn merge_refuses_directory_destination_without_nesting_stage() {
     let dir = TempDir::new("block-merge-directory").expect("fixture");
