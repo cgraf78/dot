@@ -1391,7 +1391,6 @@ fn bootstrap(
     }
     let prefix = b"dot-shdeps-bootstrap-v1\0";
     let path = bytes
-        .as_slice()
         .strip_prefix(prefix)
         .ok_or(EnsureFailure::Unavailable)?;
     let path = path.strip_suffix(b"\0").ok_or(EnsureFailure::Unavailable)?;
