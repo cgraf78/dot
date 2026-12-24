@@ -1879,6 +1879,27 @@ fn cron_update(home: &TempDir, state: &TempDir) -> (Option<i32>, String, String)
 
 #[cfg(unix)]
 #[test]
+fn a_cron_update_pulls_a_new_version_of_a_touched_file() {
+    // The new time alone made the file look edited, and since its content is
+    // not that of the new commit either, every cron run skipped from then on.
+    let (scope, home, state) = client_pulling("cli-cron-touched", &[("tracked", b"one\n")]);
+    let (code, stderr, outcome) = cron_update(&home, &state);
+    assert_eq!((code, outcome.as_str()), (Some(0), "ok update"), "{stderr}");
+
+    let tracked = home.path().join("tracked");
+    std::fs::File::options()
+        .write(true)
+        .open(&tracked)
+        .and_then(|file| file.set_modified(std::time::UNIX_EPOCH))
+        .expect("touch the file");
+    seed_advance(&scope.path().join("dotfiles-seed"), "tracked", b"two\n");
+    let (code, stderr, outcome) = cron_update(&home, &state);
+    assert_eq!((code, outcome.as_str()), (Some(0), "ok update"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&tracked).expect("tracked"), "two\n");
+}
+
+#[cfg(unix)]
+#[test]
 fn update_leaves_a_config_that_would_stop_every_command_upstream() {
     // Every command reads the config first and stops when it is not valid. A
     // host that had pulled such a config could never pull its correction.

@@ -44,11 +44,26 @@ fn git_lines(prefix: &[OsString], args: &[&str]) -> Vec<String> {
     }
 }
 
+/// Whether tracked files differ from HEAD in content or mode.
+///
+/// `diff-index` also reports a file that only has a new time. Git clears that
+/// up when it refreshes its index, so look again after that. A clean tree needs
+/// no refresh. One that fails, on a locked index for example, leaves the tree
+/// dirty.
+fn is_dirty(prefix: &[OsString]) -> bool {
+    let is_clean = || git_quiet_ok(prefix, &["diff-index", "--quiet", "HEAD"]);
+    if is_clean() {
+        return false;
+    }
+    let _ = run_git(prefix, &["update-index", "-q", "--refresh"]);
+    !is_clean()
+}
+
 /// `_is_worktree_dirty`: uncommitted changes in the base repository
 /// or in any git-synchronized overlay worktree.
 pub fn is_worktree_dirty(base: Option<&[OsString]>, overlays: &[String]) -> bool {
     if let Some(prefix) = base {
-        if !git_quiet_ok(prefix, &["diff-index", "--quiet", "HEAD"]) {
+        if is_dirty(prefix) {
             return true;
         }
     }
@@ -61,7 +76,7 @@ pub fn is_worktree_dirty(base: Option<&[OsString]>, overlays: &[String]) -> bool
             continue;
         }
         let prefix = [OsString::from("-C"), OsString::from(&path)];
-        if !git_quiet_ok(&prefix, &["diff-index", "--quiet", "HEAD"]) {
+        if is_dirty(&prefix) {
             return true;
         }
     }
@@ -124,7 +139,7 @@ pub fn checkout_dirty_files(prefix: &[OsString]) {
 /// the dirty files only when every one matches the remote.
 /// Returns true when the repository is clean afterwards.
 fn resolve_one(worktree: &str, prefix: &[OsString]) -> bool {
-    if git_quiet_ok(prefix, &["diff-index", "--quiet", "HEAD"]) {
+    if !is_dirty(prefix) {
         return true;
     }
     let upstream = configured_upstream(prefix).unwrap_or_default();

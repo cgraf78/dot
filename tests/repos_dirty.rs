@@ -292,6 +292,44 @@ fn try_resolve_dirty_restores_only_remote_matching_content() {
     ));
 }
 #[test]
+fn a_file_with_only_a_new_time_is_not_dirty() {
+    let base = repo("dirty-touched-base");
+    let overlay = repo("dirty-touched-overlay");
+    let records = [format!("o|{}||||git", overlay.path().display())];
+    let dirty = || repos_dirty::is_worktree_dirty(Some(&prefix(base.path())), &records);
+    for work in [base.path(), overlay.path()] {
+        filetime_touch(&work.join("tracked"));
+        assert!(!dirty(), "{}", work.display());
+    }
+    // An edit beside it still counts, and only that is named.
+    std::fs::write(overlay.path().join("second"), b"new\n").unwrap();
+    git(overlay.path(), &["add", "second"]);
+    filetime_touch(&overlay.path().join("tracked"));
+    assert!(dirty());
+    assert_eq!(
+        repos_dirty::dirty_file_list(Some(&prefix(base.path())), &records),
+        [format!("{}/second", overlay.path().display())]
+    );
+}
+
+#[test]
+fn a_touched_file_stays_dirty_while_the_index_is_locked() {
+    let work = repo("dirty-touched-locked");
+    filetime_touch(&work.path().join("tracked"));
+    let lock = work.path().join(".git/index.lock");
+    std::fs::write(&lock, b"").unwrap();
+    assert!(repos_dirty::is_worktree_dirty(
+        Some(&prefix(work.path())),
+        &[]
+    ));
+    std::fs::remove_file(&lock).unwrap();
+    assert!(!repos_dirty::is_worktree_dirty(
+        Some(&prefix(work.path())),
+        &[]
+    ));
+}
+
+#[test]
 fn checkout_dirty_files_restores_exact_tracked_paths_not_untracked() {
     let d = repo("dirty-checkout");
     std::fs::write(d.path().join("tracked"), b"changed\n").unwrap();
