@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# The completion files repeat dot's commands and options so that Tab needs no
+# subprocess. This test fails when they differ from what dot itself reports.
+
+# shellcheck source=tests/lib/test.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test.sh"
+
+zsh_file=$DOT_TEST_ROOT/completions/dot.zsh
+bash_file=$DOT_TEST_ROOT/completions/dot.bash
+home=$DOT_TEST_TMP/home
+mkdir -p "$home"
+
+dot() { HOME=$home "$DOT_TEST_ROOT/bin/dot" "$@"; }
+
+# Every option on stdin, once per line. A hyphen inside a word is no option.
+options() {
+  grep -oE -- "(^|[^[:alnum:]-])--?[[:alpha:]][[:alpha:]-]*" |
+    sed 's/^[^-]*//' | LC_ALL=C sort -u
+}
+
+# The specs of one command in the zsh file, with empty exclusion lists and
+# descriptions: both can name options that the command does not offer.
+specs() {
+  sed -n "/^    $1)\$/,/^      ;;\$/{s/([^)]*)//g;s/\[[^]]*\]/[]/g;p;}" "$zsh_file"
+}
+
+# What Bash offers for a command line; the last word is the one to complete.
+offered() {
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  BASH_ENV='' PATH=$DOT_TEST_TMP/bin:$PATH "$BASH" -c '
+    . "$1"
+    shift
+    COMP_WORDS=("$@") COMP_CWORD=$(($# - 1))
+    _dot
+    printf "%s\n" ${COMPREPLY[@]+"${COMPREPLY[@]}"}
+  ' _ "$bash_file" "$@"
+}
+
+help=$(dot help)
+expected=$(sed -n 's/^  \([a-z][a-z-]*\)  *\(.*\)$/\1:\2/p' <<<"$help")
+assert_contains 'update:' "$expected" 'dot help lists its commands'
+assert_eq "$expected" "$(sed -n "s/^    '\([a-z][a-z-]*:.*\)'\$/\1/p" "$zsh_file")" \
+  'zsh completes the commands of dot help'
+assert_eq "$(cut -d: -f1 <<<"$expected")" "$(offered dot '')" \
+  'bash completes the commands of dot help'
+
+for command in update pull doctor test init; do
+  usage=$(dot "$command" --help)
+  # The synopsis is everything before the first empty line.
+  expected=$({
+    sed '/^$/q' <<<"$usage"
+    printf '%s\n' '-h --help'
+  } | options)
+  arm=$command
+  case $command in update | pull) arm='update | pull' ;; esac
+  assert_eq "$expected" "$(specs "$arm" | options)" \
+    "zsh completes the options of dot $command"
+  assert_eq "$expected" "$(offered dot "$command" - | LC_ALL=C sort -u)" \
+    "bash completes the options of dot $command"
+done
+
+# Commands that hand their arguments to Git, or take none, offer nothing.
+for command in fetch push status diff cron help unknown; do
+  assert_eq '' "$(offered dot "$command" -)" "bash offers nothing for dot $command"
+done
+
+# Options that take a value, whose next word is neither an option nor a suite.
+assert_contains "{-j,--jobs}'[]:" "$(specs test)" \
+  'zsh takes a value for dot test --jobs'
+assert_contains "'--branch[]:" "$(specs init)" \
+  'zsh takes a value for dot init --branch'
+for line in 'test -j' 'test --jobs' 'init --branch'; do
+  # shellcheck disable=SC2086 # a command and its option
+  assert_eq '' "$(offered dot $line '')" "bash offers nothing as the value of dot $line"
+done
+
+mkdir -p "$DOT_TEST_TMP/bin"
+cat >"$DOT_TEST_TMP/bin/dot" <<'EOF'
+#!/bin/sh
+[ "$*" = 'test --list' ] && printf 'alpha\nbeta\n'
+EOF
+chmod +x "$DOT_TEST_TMP/bin/dot"
+assert_eq $'alpha\nbeta' "$(offered dot test '')" 'bash completes suite names'
+assert_eq 'beta' "$(offered dot test alpha b)" 'bash completes a second suite name'
+
+# The file text is compared above for hosts without zsh; here it also runs.
+if command -v zsh >/dev/null 2>&1; then
+  # shellcheck disable=SC2016 # expanded by zsh
+  completed=$(PATH=$DOT_TEST_TMP/bin:$PATH zsh -fc '
+    _describe() { print -r -- "describe ${#commands}"; }
+    _arguments() { print -r -- "$@[-1]"; _dot_suites; }
+    compadd() { print -r -- "$suites"; }
+    _default() { print -r -- "files"; }
+    for line in "dot :" "dot test :" "dot diff :" "dot unknown :"; do
+      words=(${=line}) CURRENT=${#${=line}}
+      . "$1"
+    done
+  ' _ "$zsh_file" 2>&1)
+  assert_eq "describe $(grep -c . <<<"$(offered dot '')")"$'\n*:suite:_dot_suites\nalpha beta\nfiles' \
+    "$completed" 'zsh runs the completion for commands and suite names'
+fi
+
+printf 'completion-test: ok\n'
