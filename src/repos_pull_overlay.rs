@@ -452,6 +452,7 @@ pub fn pull_overlay(
         }
         Err(_) => {
             if inputs.optional {
+                emit_fetch_output(inputs, &fetch_output, true, warnings);
                 return done(PullOverlayStatus::Empty, live);
             }
             if counted {
