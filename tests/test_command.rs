@@ -552,6 +552,15 @@ fn native_registered_source_keeps_non_utf8_path_identity() {
             .windows(source_bin.len())
             .any(|part| part == source_bin)
     );
+
+    // Named suites test the worktree they are started from, as its source home.
+    f.suite(
+        "named",
+        "printf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\"",
+    );
+    let output = fixture::finish(f.command(&["named"]).current_dir(&source).spawn().unwrap());
+    success(&output);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(NOTICE));
 }
 
 #[test]
@@ -751,4 +760,243 @@ fn native_suites_keep_terminal_identity() {
     );
     assert_eq!(observed["TERM_PROGRAM"].as_deref(), Some("tmux"));
     assert_eq!(observed["TERM_PROGRAM_VERSION"].as_deref(), Some("3.8"));
+}
+
+/// A client with an installed `client-test` suite, and an overlay checkout
+/// (`linked`, as a worktree would be) with an `overlay-test` of its own.
+struct OverlayClient {
+    f: Fixture,
+    extensions: std::path::PathBuf,
+    linked: std::path::PathBuf,
+}
+
+const OVERLAY_TESTS: &str = "home/.local/lib/dotfiles/tests";
+
+impl OverlayClient {
+    fn new() -> Self {
+        let f = Fixture::new();
+        let extensions = f.scope.path().join("extensions");
+        let pass = "printf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\"";
+        fixture::executable(&extensions.join("tests/client-test"), pass);
+        std::fs::create_dir_all(f.home.join(".config/dot")).unwrap();
+        std::fs::write(
+            f.home.join(".config/dot/config"),
+            format!(
+                "version=1\nextension_api=1\nextensions_dir={}\ndependency_provider=none\n",
+                extensions.display()
+            ),
+        )
+        .unwrap();
+        let linked = f.scope.path().join("overlay worktree");
+        fixture::executable(&linked.join(OVERLAY_TESTS).join("overlay-test"), pass);
+        checkout(&f, &linked);
+        Self {
+            f,
+            extensions,
+            linked,
+        }
+    }
+
+    /// Runs the client's installed suites from `cwd`.
+    fn run(&self, cwd: &std::path::Path, args: &[&str]) -> std::process::Output {
+        fixture::finish(
+            self.f
+                .command(args)
+                .env_remove("DOT_TEST_TESTS_DIR")
+                .current_dir(cwd)
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn notice(&self) -> String {
+        let own = self.linked.canonicalize().unwrap().join(OVERLAY_TESTS);
+        format!(
+            "\n{NOTICE}\n  running:     {}\n  not running: {}\n\
+             A pass says nothing about changes in this checkout.\n\
+             To run its test files:\n  DOT_TEST_TESTS_DIR={} dot test\n\
+             Those that find their code through DOT_TEST_SOURCE_HOME \
+             still test the installed code.\n",
+            self.extensions.join("tests").display(),
+            own.display(),
+            own.to_str().unwrap().replace(' ', "\\ "),
+        )
+    }
+}
+
+/// Makes `path` the root of a Git checkout.
+fn checkout(f: &Fixture, path: &std::path::Path) {
+    let git = dot_test_support::git()
+        .args(["init", "-q"])
+        .arg(path)
+        .env("HOME", &f.home)
+        .output()
+        .unwrap();
+    assert!(git.status.success());
+}
+
+const NOTICE: &str = "The test files in this checkout do not run:";
+
+#[test]
+fn native_overlay_checkout_is_told_that_its_suites_do_not_run() {
+    let client = OverlayClient::new();
+    for (cwd, args) in [
+        (client.linked.clone(), &[][..]),
+        (client.linked.join(OVERLAY_TESTS), &["-s"][..]),
+        (client.linked.clone(), &["client"][..]),
+    ] {
+        let output = client.run(&cwd, args);
+        success(&output);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.matches(&client.notice()).count(), 2, "{text}");
+        assert!(text.ends_with(&client.notice()), "{text}");
+        let first = text.find(NOTICE).unwrap();
+        assert!(
+            first < text.find("client-test").unwrap(),
+            "before the suites: {text}"
+        );
+    }
+}
+
+#[test]
+fn native_overlay_checkout_is_told_after_a_failure_too() {
+    let client = OverlayClient::new();
+    fixture::executable(&client.extensions.join("tests/client-test"), "exit 1");
+    let output = client.run(&client.linked, &[]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Failed: client-test"), "{text}");
+    assert!(text.ends_with(&client.notice()), "{text}");
+}
+
+#[test]
+fn native_named_overlay_suites_run_without_the_notice() {
+    let client = OverlayClient::new();
+    let output = fixture::finish(
+        client
+            .f
+            .command(&[])
+            .env("DOT_TEST_TESTS_DIR", client.linked.join(OVERLAY_TESTS))
+            .current_dir(&client.linked)
+            .spawn()
+            .unwrap(),
+    );
+    success(&output);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("overlay-test"), "{text}");
+    assert!(!text.contains(NOTICE), "{text}");
+}
+
+#[test]
+fn native_other_directories_and_listings_get_no_notice() {
+    let client = OverlayClient::new();
+    let bare = client.f.scope.path().join("unrelated");
+    std::fs::create_dir_all(bare.join(OVERLAY_TESTS)).unwrap();
+    std::fs::write(bare.join(OVERLAY_TESTS).join("helpers.sh"), "").unwrap();
+    checkout(&client.f, &bare);
+    for cwd in [&client.f.home, client.f.scope.path(), &bare] {
+        let output = client.run(cwd, &[]);
+        success(&output);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains(NOTICE), "{}: {text}", cwd.display());
+    }
+    let list = client.run(&client.linked, &["--list"]);
+    success(&list);
+    assert_eq!(list.stdout, b"dot\nclient\n");
+}
+
+#[test]
+fn native_provider_suite_alone_gets_no_notice() {
+    let client = OverlayClient::new();
+    fixture::executable(
+        &client.f.root.join("tests/run"),
+        "printf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\"",
+    );
+    let output = client.run(&client.linked, &["dot"]);
+    success(&output);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains(NOTICE), "{text}");
+}
+
+#[test]
+fn native_separate_base_clone_is_told_to_use_a_worktree() {
+    let client = OverlayClient::new();
+    let clone = client.f.scope.path().join("base clone");
+    fixture::executable(&clone.join(".local/lib/dotfiles/tests/base-test"), "exit 1");
+    checkout(&client.f, &clone);
+    let output = client.run(&clone, &[]);
+    success(&output);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.matches(NOTICE).count(), 2, "{text}");
+    assert!(
+        text.ends_with("use a linked worktree of the base repository, not a separate clone.\n"),
+        "{text}"
+    );
+    assert!(!text.contains("DOT_TEST_TESTS_DIR="), "{text}");
+}
+
+/// In the checkout behind the installed links, a filter can select only the
+/// client's suites. The overlay's still are the installed ones.
+#[test]
+fn native_installed_overlay_checkout_gets_no_notice() {
+    let client = OverlayClient::new();
+    let home = &client.f.home;
+    let tests = home.join(".local/lib/dotfiles/tests");
+    let pass = "printf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\"";
+    fixture::executable(&tests.join("client-test"), pass);
+    let config = home.join(".config/dot");
+    std::fs::write(
+        config.join("config"),
+        format!(
+            "version=1\nextension_api=1\nextensions_dir={}\ndependency_provider=none\n",
+            home.join(".local/lib/dotfiles").display()
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(config.join("overlays.d")).unwrap();
+    std::fs::write(
+        config.join("overlays.d/20-ov.conf"),
+        "url=file:///fixture/ov.git\n",
+    )
+    .unwrap();
+    let overlay = home.join(".dotfiles-ov");
+    fixture::executable(&overlay.join(OVERLAY_TESTS).join("overlay-test"), pass);
+    checkout(&client.f, &overlay);
+    let remote = dot_test_support::git()
+        .arg("-C")
+        .arg(&overlay)
+        .args(["remote", "add", "origin", "file:///fixture/ov.git"])
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    assert!(remote.status.success());
+    let rel = ".local/lib/dotfiles/tests/overlay-test";
+    let target =
+        dot::repos_overlays::record_link_target(rel, "ov", overlay.to_str().unwrap(), Some("git"))
+            .expect("link target");
+    std::os::unix::fs::symlink(&target, home.join(rel)).unwrap();
+    let state = home.join(".local/state/dot");
+    std::fs::create_dir_all(&state).unwrap();
+    // Dot trusts neither a list nor a folder that others can write to.
+    let manifest = state.join("overlay-links");
+    std::fs::write(&manifest, format!("{rel}\tov\t{target}\n")).unwrap();
+    seal(&manifest, 0o600);
+    for dir in overlay.join(OVERLAY_TESTS).ancestors().take(6) {
+        seal(dir, 0o700);
+    }
+
+    for args in [&[][..], &["client"][..], &["overlay"][..]] {
+        let output = client.run(&overlay, args);
+        success(&output);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains(NOTICE), "{args:?}: {text}");
+    }
+    let output = client.run(&client.linked, &["client"]);
+    success(&output);
+    assert!(String::from_utf8_lossy(&output.stdout).contains(NOTICE));
+}
+
+fn seal(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }

@@ -41,6 +41,24 @@ impl Source {
     }
 }
 
+/// Where a configuration home and an overlay's linked tree keep suites.
+const TESTS: &str = ".local/lib/dotfiles/tests";
+
+/// The caller stands in a checkout whose own suites do not run.
+///
+/// `dot test` picks up a linked worktree of the base repository, but neither
+/// another clone of it nor a checkout of an overlay. Started from one of
+/// those, a green run looks like a test of the changes there.
+pub(crate) struct Bypassed {
+    /// The directory whose suites run.
+    pub(crate) running: PathBuf,
+    /// The checkout's own suite directory.
+    pub(crate) checkout: PathBuf,
+    /// Whether the checkout is an overlay's, whose suites can run from there.
+    /// A base repository's suites need its whole tree as the source home.
+    pub(crate) overlay: bool,
+}
+
 pub(crate) struct Suite {
     pub(crate) name: String,
     pub(crate) path: PathBuf,
@@ -56,6 +74,7 @@ pub(crate) struct Context<'a> {
     pub(crate) trust: crate::extension_trust::Inputs,
     pub(crate) overlays: Vec<String>,
     pub(crate) euid: u32,
+    pub(crate) bypassed: Option<Bypassed>,
 }
 
 /// Run `dot test` from an immutable invocation snapshot.
@@ -167,11 +186,11 @@ fn prepare<'a>(
     let tests = if let Some(dir) = override_dir {
         PathBuf::from(dir)
     } else if source_home != home {
-        source_home.join(".local/lib/dotfiles/tests")
+        source_home.join(TESTS)
     } else {
         PathBuf::from(format!("{extensions}/tests"))
     };
-    let context = Context {
+    let mut context = Context {
         runtime,
         home: home.clone(),
         source_home,
@@ -187,6 +206,7 @@ fn prepare<'a>(
         },
         overlays: overlays.overlays,
         euid: uid,
+        bypassed: None,
     };
     let mut suites = Vec::new();
     if override_dir.is_none() {
@@ -292,6 +312,9 @@ fn prepare<'a>(
         }
         return Ok(None);
     }
+    // Judged on every discovered suite: a filter can select only another
+    // repository's suites while the caller stands in the installed checkout.
+    let bypassed = bypassed(runtime, [&home, &context.source_home], &tests, &suites);
     let unfiltered = filters.is_empty();
     if unfiltered {
         suites.retain(|suite| suite.source != Source::Provider || include_provider);
@@ -328,6 +351,9 @@ fn prepare<'a>(
     }
     if suites.is_empty() {
         return Err((1, format!("no tests found in {}", tests.display())));
+    }
+    if suites.iter().any(|suite| suite.source != Source::Provider) {
+        context.bypassed = bypassed;
     }
     let jobs = resolve_jobs(
         &raw_jobs.to_string_lossy(),
@@ -460,15 +486,7 @@ fn source_home(
         .map(PathBuf::from)
         .map(|path| canonical(&path))
         .or_else(|| {
-            git(
-                runtime,
-                &[OsString::from("-C"), runtime.cwd().as_os_str().to_owned()],
-                &["rev-parse", "--show-toplevel"],
-            )
-            .map(OsString::from_vec)
-            .map(PathBuf::from)
-            .map(|path| canonical(&path))
-            .filter(|path| tree_ok(path) && matches_base(runtime, path, base))
+            toplevel(runtime).filter(|path| tree_ok(path) && matches_base(runtime, path, base))
         })
         .unwrap_or_else(|| home.to_path_buf());
     if selected != home {
@@ -492,8 +510,57 @@ fn source_home(
 }
 
 fn tree_ok(path: &Path) -> bool {
-    path.join(".local/lib/dotfiles/tests").is_dir()
-        && path.join(".local/lib/dotfiles/tests/helpers.sh").is_file()
+    path.join(TESTS).is_dir() && path.join(TESTS).join("helpers.sh").is_file()
+}
+
+/// Finds the checkout around the working directory whose own suites are not
+/// among `suites`, which are the ones `tests` holds. An installed overlay's
+/// suites are links into its checkout, so standing there reports nothing. Nor
+/// does the source home, which is under test whatever suites run.
+fn bypassed(
+    runtime: &Runtime,
+    homes: [&Path; 2],
+    tests: &Path,
+    suites: &[Suite],
+) -> Option<Bypassed> {
+    let checkout = toplevel(runtime).filter(|path| !homes.contains(&path.as_path()))?;
+    // `home/` is the tree an overlay links into the configuration home; a base
+    // repository is that home itself.
+    let overlay = checkout.join("home").join(TESTS);
+    let base = checkout.join(TESTS);
+    let own = [&overlay, &base]
+        .into_iter()
+        .find(|dir| holds_suites(dir))?;
+    let runs_own = suites
+        .iter()
+        .filter(|suite| suite.source != Source::Provider)
+        .any(|suite| canonical(&suite.path).starts_with(canonical(own)));
+    (!runs_own).then(|| Bypassed {
+        running: tests.to_path_buf(),
+        checkout: own.clone(),
+        overlay: *own == overlay,
+    })
+}
+
+fn holds_suites(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            let name = entry.file_name();
+            !name.as_bytes().starts_with(b".") && name.as_bytes().ends_with(b"-test")
+        })
+    })
+}
+
+/// The root of the Git checkout around the working directory.
+fn toplevel(runtime: &Runtime) -> Option<PathBuf> {
+    git(
+        runtime,
+        &[OsString::from("-C"), runtime.cwd().as_os_str().to_owned()],
+        &["rev-parse", "--show-toplevel"],
+    )
+    .map(OsString::from_vec)
+    .map(PathBuf::from)
+    .map(|path| canonical(&path))
 }
 
 fn matches_base(runtime: &Runtime, path: &Path, base: &crate::repos_base::Base) -> bool {
@@ -831,7 +898,7 @@ pub(crate) fn label(suite: &Suite) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{child_style, system_tmpdir};
+    use super::{Source, Suite, TESTS, bypassed, child_style, system_tmpdir};
     use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::path::PathBuf;
@@ -847,6 +914,63 @@ mod tests {
     fn runtime_with(env: BTreeMap<OsString, OsString>) -> crate::app::Runtime {
         let cwd = std::env::temp_dir();
         crate::app::Runtime::from_env(&env, &cwd).expect("runtime")
+    }
+
+    /// An installed overlay's suites are links into its checkout. Standing
+    /// there is no trap; standing in another checkout of it is one.
+    #[test]
+    fn only_a_checkout_whose_suites_do_not_run_is_bypassed() {
+        let dir = dot_test_support::TempDir::new("bypassed").expect("scratch");
+        let root = dir.path().canonicalize().expect("scratch root");
+        let home = root.join("home");
+        let tests = home.join(TESTS);
+        std::fs::create_dir_all(&tests).expect("tests");
+        let [installed, worktree] = ["installed", "worktree"].map(|name| {
+            let checkout = root.join(name);
+            let own = checkout.join("home").join(TESTS);
+            std::fs::create_dir_all(&own).expect("own tests");
+            std::fs::write(own.join("overlay-test"), "").expect("own suite");
+            let status = dot_test_support::git()
+                .args(["init", "-q"])
+                .arg(&checkout)
+                .status()
+                .expect("git");
+            assert!(status.success());
+            checkout
+        });
+        let link = tests.join("overlay-test");
+        std::os::unix::fs::symlink(
+            installed.join("home").join(TESTS).join("overlay-test"),
+            &link,
+        )
+        .expect("installed link");
+        let suites = [Suite {
+            name: "overlay".into(),
+            path: link,
+            source: Source::Extension,
+            early: false,
+        }];
+        let env: BTreeMap<OsString, OsString> = std::env::vars_os()
+            .filter(|(key, _)| key == "PATH")
+            .chain([("HOME".into(), home.clone().into())])
+            .collect();
+        let found_from = |cwd: &std::path::Path, source: &std::path::Path| {
+            let runtime = crate::app::Runtime::from_env(&env, cwd).expect("runtime");
+            bypassed(&runtime, [&home, source], &tests, &suites)
+                .map(|found| (found.running, found.checkout, found.overlay))
+        };
+        let found = |cwd: &std::path::Path| found_from(cwd, &home);
+        assert_eq!(found(&installed), None);
+        assert_eq!(found(&home), None);
+        let own = worktree.join("home").join(TESTS);
+        assert_eq!(found(&worktree), Some((tests.clone(), own.clone(), true)));
+        assert_eq!(found(&own), Some((tests.clone(), own, true)));
+        // A separate clone of the base repository holds them at its top.
+        std::fs::rename(worktree.join("home/.local"), worktree.join(".local")).expect("base");
+        let base = worktree.join(TESTS);
+        assert_eq!(found(&worktree), Some((tests.clone(), base, false)));
+        // A linked worktree of it is the source home.
+        assert_eq!(found_from(&worktree, &worktree), None);
     }
 
     #[test]

@@ -432,6 +432,7 @@ fn execute(
                 format!("Running {} test suites...", suites.len())
             },
         )?;
+        name_bypassed(streams.stdout, options, context)?;
         if options.parallel {
             writeln!(streams.stdout)?;
         }
@@ -593,8 +594,48 @@ fn execute(
                 &format!("Failed: {}", failed.join(" ")),
             )?;
         }
+        // Again after the result: the end is what a reader of a long run sees.
+        name_bypassed(streams.stdout, options, context)?;
         Ok(i32::from(!failed.is_empty()))
     })()
+}
+
+/// Says that the suites of the caller's checkout do not run, and how to run
+/// them.
+fn name_bypassed(
+    out: &mut dyn std::io::Write,
+    options: &Options,
+    context: &Context<'_>,
+) -> std::io::Result<()> {
+    let Some(bypassed) = &context.bypassed else {
+        return Ok(());
+    };
+    writeln!(out)?;
+    styled(
+        out,
+        options,
+        "yellow",
+        "The test files in this checkout do not run:",
+    )?;
+    writeln!(out, "  running:     {}", bypassed.running.display())?;
+    writeln!(out, "  not running: {}", bypassed.checkout.display())?;
+    writeln!(out, "A pass says nothing about changes in this checkout.")?;
+    if !bypassed.overlay {
+        return writeln!(
+            out,
+            "To test them, use a linked worktree of the base repository, not a separate clone."
+        );
+    }
+    writeln!(
+        out,
+        "To run its test files:\n  DOT_TEST_TESTS_DIR={} dot test",
+        crate::repos_pull_support::shell_quote(bypassed.checkout.as_os_str().as_encoded_bytes())
+    )?;
+    // Only the suite knows where it finds the code it tests.
+    writeln!(
+        out,
+        "Those that find their code through DOT_TEST_SOURCE_HOME still test the installed code."
+    )
 }
 
 fn styled(
