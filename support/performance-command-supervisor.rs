@@ -2610,9 +2610,29 @@ fn wait_at_test_start_barrier(child: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Wait until the coordinator has bound this guardian and recorded its PID.
+///
+/// A coordinator that is not scheduled right after the spawn would otherwise
+/// find the guardian gone already, and end before the state that the crash
+/// fixtures wait for. It gives up on an unarmed guardian after `setup_grace`.
+#[cfg(performance_supervisor_test)]
+fn wait_for_test_guardian_record() {
+    let Some(path) = env::var_os(TEST_GUARDIAN_PID_FILE_ENV) else {
+        return;
+    };
+    let record = format!("{}\n", std::process::id());
+    let deadline = Instant::now() + setup_grace();
+    while Instant::now() < deadline
+        && !fs::read_to_string(&path).is_ok_and(|recorded| recorded == record)
+    {
+        std::thread::sleep(POLL);
+    }
+}
+
 #[cfg(performance_supervisor_test)]
 fn exit_at_test_guardian_phase(phase: &str) {
     if env::var(TEST_GUARDIAN_EXIT_PHASE_ENV).as_deref() == Ok(phase) {
+        wait_for_test_guardian_record();
         wait_at_test_phase(phase);
         // SAFETY: this deterministic crash fixture deliberately bypasses all
         // guardian cleanup so the coordinator's fallback owns it.
