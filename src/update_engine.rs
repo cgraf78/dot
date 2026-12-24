@@ -1050,6 +1050,13 @@ pub fn sync_repos(
     crate::startup::invalidate_revision_cache();
     crate::repos_base::invalidate_client_match_cache();
     crate::overlays::invalidate_upstream_cache();
+    if outcome.base_skip == Some(crate::repos_pull::SkipReason::LostUpstream) {
+        inputs.fail(
+            crate::update_status::STAGE_REPOS,
+            "dotfiles",
+            crate::repos_pull::LOST_UPSTREAM,
+        );
+    }
     if outcome.rc != 0 || outcome.failed > 0 {
         // This pull covers only the base (no overlays yet), and apart from a
         // refused config the pull lanes report no reason beyond their stderr
@@ -1294,6 +1301,13 @@ fn pull_overlays_only(
     // is the one place that names the repositories that failed.
     for name in outcome.failed_names() {
         inputs.fail(crate::update_status::STAGE_REPOS, name, "pull failed");
+    }
+    for name in outcome.lost_upstream_names() {
+        inputs.fail(
+            crate::update_status::STAGE_REPOS,
+            name,
+            crate::repos_pull::LOST_UPSTREAM,
+        );
     }
     if outcome.rc != 0 {
         inputs.fail(
@@ -2307,6 +2321,13 @@ fn finalize(
     // below). `state.config` is final here: the defensive reload ran.
     let mut stages = crate::update_status::Degraded {
         config: config_degraded(inputs.caller, &state.config),
+        // A repository that failed also fails `status`, which outranks this.
+        // `dot init` can finish all the same: it has brought what it can.
+        repos: inputs.caller == Caller::Update
+            && inputs
+                .failures
+                .borrow()
+                .has_stage(crate::update_status::STAGE_REPOS),
         ..crate::update_status::Degraded::default()
     };
     if stages.config {

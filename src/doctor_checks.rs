@@ -3339,6 +3339,18 @@ fn headless_record(
 
 /// The row for a branch with no upstream: update skips pulling it.
 fn no_upstream_record(subject: &Subject<'_>, head: &str) -> Record {
+    // Git's status names no upstream either when it cannot follow the setting.
+    if let Some(lost) = crate::repos_pull::lost_upstream(subject.git, &format!("refs/heads/{head}"))
+    {
+        return Record::warn(
+            subject.message("upstream cannot be read"),
+            Some(format!(
+                "{}; dot update skips pulling {}",
+                lost.problem, subject.object
+            )),
+        )
+        .with_hint(lost.step);
+    }
     let target = crate::repos_pull_support::shell_quote(format!("origin/{head}").as_bytes());
     Record::warn(
         subject.message("upstream is not configured"),

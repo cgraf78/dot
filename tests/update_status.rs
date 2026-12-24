@@ -70,6 +70,7 @@ fn convergence_stamp_round_trips_failing_stages() {
     assert_eq!(update_status::read_last_converged(state), None);
     let degraded = update_status::Degraded {
         config: false,
+        repos: false,
         tools: true,
         prune: true,
     };
@@ -103,30 +104,24 @@ fn convergence_stamp_round_trips_failing_stages() {
 
 #[test]
 fn degraded_detail_lists_stages_in_run_order() {
-    let only = |config, tools, prune| {
-        update_status::Degraded {
-            config,
-            tools,
-            prune,
-        }
-        .detail()
+    let only = |config, repos, tools, prune| update_status::Degraded {
+        config,
+        repos,
+        tools,
+        prune,
     };
-    assert_eq!(only(false, false, false), "");
-    assert_eq!(only(true, false, false), "config");
-    assert_eq!(only(false, true, false), "tools");
-    assert_eq!(only(false, false, true), "prune");
-    assert_eq!(only(true, true, true), "config,tools,prune");
-    assert!(update_status::Degraded::default().is_empty());
-    for (config, prune) in [(false, true), (true, false)] {
-        assert!(
-            !update_status::Degraded {
-                config,
-                tools: false,
-                prune,
-            }
-            .is_empty()
-        );
+    for (degraded, detail) in [
+        (only(false, false, false, false), ""),
+        (only(true, false, false, false), "config"),
+        (only(false, true, false, false), "repos"),
+        (only(false, false, true, false), "tools"),
+        (only(false, false, false, true), "prune"),
+        (only(true, true, true, true), "config,repos,tools,prune"),
+    ] {
+        assert_eq!(degraded.detail(), detail);
+        assert_eq!(degraded.is_empty(), detail.is_empty(), "{detail}");
     }
+    assert!(update_status::Degraded::default().is_empty());
 }
 
 #[test]
@@ -801,6 +796,7 @@ fn log_detail_names_each_failing_item_once_without_its_output() {
 fn degraded_detail_names_items_and_keeps_a_stage_without_any() {
     let degraded = |config, tools, prune| update_status::Degraded {
         config,
+        repos: false,
         tools,
         prune,
     };

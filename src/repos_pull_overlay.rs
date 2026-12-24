@@ -42,6 +42,8 @@ pub enum PullOverlayStatus {
     Cloned,
     /// No upstream tracks the checkout.
     Skipped,
+    /// Skipped, because its upstream cannot be read.
+    LostUpstream,
     /// The checkout already matches upstream.
     Current,
     /// The pull moved the checkout.
@@ -57,6 +59,7 @@ impl PullOverlayStatus {
             PullOverlayStatus::Empty => "",
             PullOverlayStatus::Cloned => "cloned",
             PullOverlayStatus::Skipped => "skipped",
+            PullOverlayStatus::LostUpstream => "lost-upstream",
             PullOverlayStatus::Current => "current",
             PullOverlayStatus::Changed => "changed",
             PullOverlayStatus::Failed => "failed",
@@ -367,11 +370,14 @@ pub fn pull_overlay(
     let mut upstream_ok = has_upstream(&prefix);
     if !upstream_ok {
         if let Some(stranded) = stranded_head(&prefix) {
+            let lost = stranded.kind == StrandedHead::LostUpstream;
             if stranded.warn_now(quiet) {
                 live = warn_row(
                     inputs,
                     quiet,
-                    counted,
+                    // Cron hides every row, and nothing else tells that this
+                    // checkout no longer follows anything.
+                    counted && !(quiet && lost),
                     live,
                     &format!("{name} overlay {}", stranded.describe(&prefix)),
                     out,
@@ -380,6 +386,9 @@ pub fn pull_overlay(
             }
             if stranded.fails() {
                 return done(PullOverlayStatus::Failed, live);
+            }
+            if lost {
+                return done(PullOverlayStatus::LostUpstream, live);
             }
             upstream_ok = stranded.kind == StrandedHead::Healed && has_upstream(&prefix);
             if !upstream_ok {

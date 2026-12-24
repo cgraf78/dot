@@ -2337,6 +2337,21 @@ fn interrupted_client_rebase_reads_like_update() {
         ),
         "{gone}"
     );
+
+    // A bare clone has no copy to compare with, and Git's status then names no
+    // upstream. Doctor gives the same step as update does.
+    git(home, &["config", "--unset-all", "remote.origin.fetch"]);
+    let bare = rows();
+    assert!(
+        bare.contains(
+            "⚠ client upstream cannot be read\n    its remote origin is not set up to fetch main; dot update skips pulling the client\n"
+        ),
+        "{bare}"
+    );
+    assert!(
+        bare.contains("remote set-branches --add origin main'"),
+        "{bare}"
+    );
 }
 
 /// A bare remote with one commit on `main`, plus `count` clones of it.
