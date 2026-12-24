@@ -3205,6 +3205,50 @@ struct ProcessIdentity {
     start: Option<u64>,
 }
 
+/// The processes of one session, as [`process_snapshot`] would report them.
+///
+/// Reading every stat file is most of the CPU time of an update on a host with
+/// thousands of processes, and the check after each supervised command wants
+/// one session only. `getsid` answers that for a small part of the cost.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn session_snapshot(session: u32, deadline: Instant) -> Option<Vec<ProcessInfo>> {
+    #[cfg(test)]
+    let force_portable = FORCE_PROC_SNAPSHOT_UNAVAILABLE.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(test))]
+    let force_portable = false;
+    let rows = if force_portable {
+        None
+    } else {
+        proc_process_rows(Path::new("/proc"), deadline, |pid| {
+            in_another_session(pid, session)
+        })
+    };
+    #[cfg(test)]
+    if rows.is_some() {
+        GLOBAL_PROCESS_SNAPSHOT_CALLS.with(|calls| calls.set(calls.get() + 1));
+    }
+    let mut members = rows.or_else(|| process_snapshot(deadline))?;
+    members.retain(|process| process.session == session);
+    Some(members)
+}
+
+/// Whether `pid` is known to be outside `session`.
+///
+/// The answer holds for the rest of the walk: a process can leave its session
+/// (`setsid`) but never join one that exists, and its children start in its
+/// own. Session 0 is one that this PID namespace cannot name, as for kernel
+/// threads, or a process that is already being released. An error leaves the
+/// decision to the stat file.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn in_another_session(pid: u32, session: u32) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: getsid takes a PID and no pointers.
+    let found = unsafe { libc::getsid(raw) };
+    found >= 0 && found as u32 != session
+}
+
 /// Snapshot all live processes once per polling pass, so a busy first session
 /// cannot consume the discovery budget allocated to later workers.
 fn process_snapshot(deadline: Instant) -> Option<Vec<ProcessInfo>> {
@@ -3816,6 +3860,17 @@ impl DirentWalk {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn proc_process_snapshot(root: &Path, deadline: Instant) -> Option<Vec<ProcessInfo>> {
+    proc_process_rows(root, deadline, |_| false)
+}
+
+/// The rows of a procfs process table, without the PIDs that `foreign`
+/// rules out before their stat file is read.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn proc_process_rows(
+    root: &Path,
+    deadline: Instant,
+    foreign: impl Fn(u32) -> bool,
+) -> Option<Vec<ProcessInfo>> {
     use std::os::unix::ffi::OsStrExt as _;
 
     // Check the deadline once: never start past-due work, but never
@@ -3853,6 +3908,9 @@ fn proc_process_snapshot(root: &Path, deadline: Instant) -> Option<Vec<ProcessIn
         else {
             continue;
         };
+        if foreign(pid) {
+            continue;
+        }
         path.truncate(prefix);
         path.extend_from_slice(name);
         path.extend_from_slice(b"/stat");
@@ -6702,7 +6760,8 @@ fn drain_retained_group_zombies(pgid: u32) {
 /// ours, and nested owned sessions isolate theirs, so none of them can
 /// trigger. The retained zombie leader never matches `live`.
 ///
-/// Cost: one bounded host snapshot per strict stop. Detached leaf tools
+/// Cost: one bounded walk of the process list per strict stop, which reads the
+/// stat files of the session only. Detached leaf tools
 /// (the thousands of git invocations per update) bypass this probe
 /// entirely, so only the rare strict stops pay for it.
 ///
@@ -6784,7 +6843,7 @@ fn normal_completion_needs_discovery(leader: u32, deadline: Instant) -> std::io:
         return Err(std::io::Error::last_os_error());
     }
     let session = session as u32;
-    let processes = process_snapshot(deadline).ok_or_else(|| {
+    let processes = session_snapshot(session, deadline).ok_or_else(|| {
         std::io::Error::other(format!(
             "could not verify the completed session ({})",
             snapshot_failure_hint()
@@ -6889,7 +6948,7 @@ fn verify_retained_group_kill(leader: u32, lease: &mut SessionLease, deadline: I
         return false;
     }
     let session = session as u32;
-    let Some(processes) = process_snapshot(deadline) else {
+    let Some(processes) = session_snapshot(session, deadline) else {
         return false;
     };
     let (retained, moved) = partition_session_members(&processes, session, leader);
@@ -6903,7 +6962,7 @@ fn verify_retained_group_kill(leader: u32, lease: &mut SessionLease, deadline: I
     // rejoined the retained group since) are live here and force the
     // full discovery path; only a second clean pass plus a closed lease
     // proves the kill absorbed every holder.
-    let Some(processes) = process_snapshot(deadline) else {
+    let Some(processes) = session_snapshot(session, deadline) else {
         return false;
     };
     if processes
@@ -17559,6 +17618,92 @@ time.sleep(60)' "$1" </dev/null >/dev/null 2>&1 & until [[ -s $1 ]]; do sleep 0.
                 .expect("multi-read walk");
         snapshot.sort_by_key(|process| process.pid);
         assert_eq!(snapshot, fake_proc_expected(64));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn session_snapshot_reports_the_same_members_as_the_full_walk() {
+        // A leader with a member in its own group, one in a group of its own,
+        // a zombie, and a child that left the session.
+        let root = dot_test_support::TempDir::new("session-snapshot").unwrap();
+        let ready = root.path().join("ready");
+        let script = r#"
+import os, sys, time
+def child(prepare):
+    pid = os.fork()
+    if pid == 0:
+        prepare()
+        time.sleep(60)
+        os._exit(0)
+    return pid
+pids = [child(lambda: None), child(lambda: os.setpgid(0, 0)), child(lambda: os._exit(0)), child(os.setsid)]
+os.waitid(os.P_PID, pids[2], os.WEXITED | os.WNOWAIT)
+while os.getpgid(pids[1]) != pids[1] or os.getsid(pids[3]) != pids[3]:
+    time.sleep(0.01)
+with open(sys.argv[1] + ".new", "w") as ready:
+    ready.write(" ".join(map(str, pids)))
+os.rename(sys.argv[1] + ".new", sys.argv[1])
+time.sleep(60)
+"#;
+        let mut command = Command::new("/usr/bin/python3");
+        command
+            .args(["-c", script])
+            .arg(&ready)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut owned = spawn_owned_session(command).unwrap().into_live().unwrap();
+        let leader = owned.child().id();
+        let pids = poll_until(Instant::now() + Duration::from_secs(20), || {
+            Ok(std::fs::read_to_string(&ready).ok())
+        })
+        .unwrap();
+        let pids: Vec<u32> = pids.split(' ').map(|pid| pid.parse().unwrap()).collect();
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut members = session_snapshot(leader, deadline).unwrap();
+        let mut expected = process_snapshot(deadline).unwrap();
+        expected.retain(|process| process.session == leader);
+        members.sort_by_key(|process| process.pid);
+        expected.sort_by_key(|process| process.pid);
+        // SAFETY: positive PID of a direct descendant that the test started.
+        unsafe { libc::kill(pids[3] as i32, libc::SIGKILL) };
+        let stopped = owned.stop(libc::SIGKILL);
+
+        assert_eq!(members, expected);
+        let mut found: Vec<u32> = members.iter().map(|process| process.pid).collect();
+        found.sort_unstable();
+        let mut own = vec![leader, pids[0], pids[1], pids[2]];
+        own.sort_unstable();
+        assert_eq!(found, own, "the session's processes, dead one included");
+        assert!(stopped.is_ok(), "{stopped:?}");
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn only_a_known_other_session_rules_a_process_out() {
+        let own = std::process::id();
+        // SAFETY: getsid takes a PID and no pointers.
+        let session = unsafe { libc::getsid(0) } as u32;
+        assert!(!in_another_session(own, session));
+        assert!(in_another_session(own, session + 1));
+        // No such process, and a PID that no process can have.
+        assert!(!in_another_session(1 << 30, session));
+        assert!(!in_another_session(u32::MAX, session));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn a_ruled_out_process_is_not_read() {
+        let root = fake_proc_root("proc-ruled-out", 3);
+        // Unreadable as a stat row, so that reading it fails the walk.
+        std::fs::create_dir(root.path().join("77")).unwrap();
+        std::fs::write(root.path().join("77/stat"), b"broken").unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let mut rows = proc_process_rows(root.path(), deadline(), |pid| pid == 77).unwrap();
+        rows.sort_by_key(|process| process.pid);
+        assert_eq!(rows, fake_proc_expected(3));
+        assert!(proc_process_snapshot(root.path(), deadline()).is_none());
     }
 
     #[test]
