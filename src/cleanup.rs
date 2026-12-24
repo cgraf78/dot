@@ -29,6 +29,10 @@ pub const GRACE_ATTEMPTS: u32 = 20;
 pub const GRACE_INTERVAL_MS: u64 = 50;
 /// Exit status used when owned subprocess cleanup could not be proven.
 pub(crate) const CLEANUP_INCOMPLETE_STATUS: i32 = 125;
+
+/// Status of a foreground command that was stopped at its deadline, as
+/// `timeout` reports it.
+pub(crate) const TIMED_OUT_STATUS: i32 = 124;
 /// Maximum combined stdout/stderr retained from an inspection subprocess.
 /// Repository and provider-preparation queries are data producers, not
 /// unbounded streaming commands; exceeding this boundary fails the query and
@@ -5425,7 +5429,7 @@ pub(crate) fn run_foreground_status(command: Command) -> i32 {
 /// caller's. Forwarding is unbounded by design (the relay owns
 /// backpressure), so a whole-repo diff never trips a capture limit.
 pub(crate) fn run_foreground_forward_stdout(command: Command, out: &mut dyn std::io::Write) -> i32 {
-    run_foreground_forward(command, Forwarded::Stdout, out)
+    run_foreground_forward(command, Forwarded::Stdout, out, None)
 }
 
 /// Preserve terminal detection for caller-visible Git output without letting
@@ -5455,8 +5459,13 @@ pub(crate) fn run_foreground_forward_stdout_terminal(
 /// keeps one ordered writer, so the caller's stream can start the
 /// diagnostic on a fresh line. Stdin and stdout stay the caller's,
 /// so prompts (which use the controlling terminal) keep working.
-pub(crate) fn run_foreground_forward_stderr(command: Command, err: &mut dyn std::io::Write) -> i32 {
-    run_foreground_forward(command, Forwarded::Stderr, err)
+/// Returns [`TIMED_OUT_STATUS`] for a child stopped at `deadline`.
+pub(crate) fn run_foreground_forward_stderr(
+    command: Command,
+    err: &mut dyn std::io::Write,
+    deadline: Option<Instant>,
+) -> i32 {
+    run_foreground_forward(command, Forwarded::Stderr, err, deadline)
 }
 
 /// [`run_foreground_forward_stderr`] for a child that may talk to the
@@ -5470,12 +5479,13 @@ pub(crate) fn run_foreground_forward_stderr(command: Command, err: &mut dyn std:
 pub(crate) fn run_foreground_forward_stderr_terminal(
     command: Command,
     err: &mut dyn std::io::Write,
+    deadline: Option<Instant>,
 ) -> i32 {
     match forward_terminal() {
         Some((master, slave)) => {
-            run_foreground_forward_with(command, Forwarded::Stderr, err, master, slave)
+            run_foreground_forward_with(command, Forwarded::Stderr, err, deadline, master, slave)
         }
-        None => run_foreground_forward(command, Forwarded::Stderr, err),
+        None => run_foreground_forward(command, Forwarded::Stderr, err, deadline),
     }
 }
 
@@ -5688,6 +5698,7 @@ fn run_foreground_forward(
     command: Command,
     forwarded: Forwarded,
     sink: &mut dyn std::io::Write,
+    deadline: Option<Instant>,
 ) -> i32 {
     let (reader, writer) = match SessionCapture::new() {
         Ok(pair) => pair,
@@ -5697,6 +5708,7 @@ fn run_foreground_forward(
         command,
         forwarded,
         sink,
+        deadline,
         ForwardReader::Socket(reader),
         writer,
     )
@@ -5708,48 +5720,76 @@ fn run_foreground_forward_with(
     mut command: Command,
     forwarded: Forwarded,
     sink: &mut dyn std::io::Write,
-    mut reader: ForwardReader,
+    deadline: Option<Instant>,
+    reader: ForwardReader,
     writer: Stdio,
 ) -> i32 {
-    let prompting = matches!(reader, ForwardReader::Terminal(_));
     match forwarded {
         Forwarded::Stdout => command.stdout(writer),
         Forwarded::Stderr => command.stderr(writer),
     };
-    let mut scratch = Vec::new();
-    let mut sink_failed = false;
     session_end_status(supervise_child_with_policy(
         command,
-        None,
-        |final_pass| {
-            let budget = if final_pass {
-                COMMAND_CAPTURE_FINAL_BYTES
-            } else {
-                COMMAND_CAPTURE_TICK_BYTES
-            };
-            reader.drain(&mut scratch, budget)?;
-            let delivered = if sink_failed {
-                Ok(())
-            } else {
-                sink.write_all(&scratch).and_then(|()| {
-                    // A terminal child can end mid-line while waiting for the
-                    // user. Flush that notice instead of holding its fragment.
-                    if prompting && !scratch.is_empty() {
-                        sink.flush()
-                    } else {
-                        Ok(())
-                    }
-                })
-            };
-            // A failed write may already have delivered a prefix. Never replay
-            // that chunk or re-enter the failed sink on later teardown ticks;
-            // keep draining the child into bounded discard-only storage.
-            scratch.clear();
-            sink_failed |= delivered.is_err();
-            delivered
-        },
+        deadline,
+        forward_drained(reader, sink),
         ForegroundLeasePolicy::TrustLeader,
     ))
+}
+
+/// Run a command in a session of its own, where it can be stopped with all that
+/// it started but cannot ask the user, and forward its stderr like
+/// [`run_foreground_forward_stderr`]. Daemons that outlive it are left alone.
+pub(crate) fn run_session_forward_stderr(
+    mut command: Command,
+    err: &mut dyn std::io::Write,
+    deadline: Option<Instant>,
+) -> i32 {
+    let Ok((reader, writer)) = SessionCapture::new() else {
+        return 127;
+    };
+    command.stderr(writer);
+    session_end_status(supervise_session_detached(
+        command,
+        deadline,
+        forward_drained(ForwardReader::Socket(reader), err),
+    ))
+}
+
+/// A supervisor's tick that forwards what `reader` has to `sink`.
+fn forward_drained(
+    mut reader: ForwardReader,
+    sink: &mut dyn std::io::Write,
+) -> impl FnMut(bool) -> std::io::Result<()> {
+    let prompting = matches!(reader, ForwardReader::Terminal(_));
+    let mut scratch = Vec::new();
+    let mut sink_failed = false;
+    move |final_pass| {
+        let budget = if final_pass {
+            COMMAND_CAPTURE_FINAL_BYTES
+        } else {
+            COMMAND_CAPTURE_TICK_BYTES
+        };
+        reader.drain(&mut scratch, budget)?;
+        let delivered = if sink_failed {
+            Ok(())
+        } else {
+            sink.write_all(&scratch).and_then(|()| {
+                // A terminal child can end mid-line while waiting for the
+                // user. Flush that notice instead of holding its fragment.
+                if prompting && !scratch.is_empty() {
+                    sink.flush()
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        // A failed write may already have delivered a prefix. Never replay
+        // that chunk or re-enter the failed sink on later teardown ticks;
+        // keep draining the child into bounded discard-only storage.
+        scratch.clear();
+        sink_failed |= delivered.is_err();
+        delivered
+    }
 }
 
 fn session_end_status(end: std::io::Result<SessionEnd>) -> i32 {
@@ -5760,7 +5800,8 @@ fn session_end_status(end: std::io::Result<SessionEnd>) -> i32 {
         }),
         Ok(SessionEnd::Interrupted(signal)) => 128 + signal,
         Ok(SessionEnd::CleanupIncomplete) => CLEANUP_INCOMPLETE_STATUS,
-        Ok(SessionEnd::TimedOut) | Err(_) => 127,
+        Ok(SessionEnd::TimedOut) => TIMED_OUT_STATUS,
+        Err(_) => 127,
     }
 }
 
@@ -6174,8 +6215,9 @@ pub(crate) enum ForegroundLeasePolicy {
     /// interactive sudo): no ownership contract covers the child's
     /// daemons (an ssh mux master legitimately inherits the lease),
     /// so normal completion reports the reaped leader status like
-    /// the shell instead of 125. Cancellation and timeout keep the
-    /// strict outcome.
+    /// the shell instead of 125. A timeout stops the child and its own
+    /// children, but accepts one that ignores the signal. Cancellation
+    /// keeps the strict outcome.
     TrustLeader,
 }
 
@@ -6227,6 +6269,76 @@ pub(crate) fn supervise_child_reported(
     )
 }
 
+fn is_lease_failure(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<ForegroundLeaseFailure>())
+}
+
+/// Ask everything below the unreaped foreground child `leader` to end. It is
+/// left stopped, for the caller to end and resume.
+///
+/// The child shares the terminal and the process group with Dot, so there is no
+/// group to signal. A program that asks for a passphrase would go on reading the
+/// terminal, without echo, after Dot has returned it to the shell. A stopped
+/// parent collects none of its children, so their numbers stay theirs, also
+/// when they end meanwhile.
+fn end_descendants(leader: u32) {
+    let deadline = cleanup_deadline();
+    signal_pid(leader, libc::SIGSTOP);
+    let mut parents = vec![leader];
+    let mut found = Vec::new();
+    while let Some(rows) = process_snapshot(deadline) {
+        parents = rows
+            .iter()
+            .filter(|row| row.live && parents.contains(&row.parent) && !found.contains(&row.pid))
+            .map(|row| row.pid)
+            .collect();
+        if parents.is_empty() {
+            break;
+        }
+        for pid in &parents {
+            signal_pid(*pid, libc::SIGSTOP);
+        }
+        found.extend(&parents);
+    }
+    for signal in [libc::SIGTERM, libc::SIGCONT] {
+        for pid in &found {
+            signal_pid(*pid, signal);
+        }
+    }
+}
+
+/// Stop a foreground child whose deadline has passed.
+fn stop_at_deadline(
+    child: &mut OwnedChild,
+    deadline: Option<Instant>,
+    tick: &mut dyn FnMut(bool) -> std::io::Result<()>,
+    policy: ForegroundLeasePolicy,
+    report: &mut dyn FnMut(&std::io::Error),
+) -> std::io::Result<SessionEnd> {
+    let trusted = policy == ForegroundLeasePolicy::TrustLeader;
+    if trusted && child.reaped_status().is_none() {
+        end_descendants(child.child().id());
+    }
+    let mut stopped = child.stop_with_tick_outcome(libc::SIGTERM, tick);
+    if trusted && stopped.status.as_ref().is_err_and(is_lease_failure) {
+        if let Some(status) = child.reaped_status() {
+            // The child is gone and only one that ignored the signal is not.
+            child.disarm();
+            stopped.status = Ok(status);
+        }
+    }
+    let deferred_error = stopped.tick_error.or_else(|| tick(true).err());
+    decide_after_cleanup_reported(
+        stopped.status,
+        deadline,
+        deferred_error,
+        |_| SessionEnd::TimedOut,
+        report,
+    )
+}
+
 fn supervise_foreground(
     command: Command,
     deadline: Option<Instant>,
@@ -6249,15 +6361,7 @@ fn supervise_foreground(
             ));
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            let stopped = child.stop_with_tick_outcome(libc::SIGTERM, &mut tick);
-            let deferred_error = stopped.tick_error.or_else(|| tick(true).err());
-            return decide_after_cleanup_reported(
-                stopped.status,
-                deadline,
-                deferred_error,
-                |_| SessionEnd::TimedOut,
-                &mut report,
-            );
+            return stop_at_deadline(&mut child, deadline, &mut tick, policy, &mut report);
         }
         match child.try_wait_with_tick(&mut tick) {
             Ok(Some(status)) => {
@@ -6271,33 +6375,23 @@ fn supervise_foreground(
                 );
             }
             Ok(None) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
-                let stopped = child.stop_with_tick_outcome(libc::SIGTERM, &mut tick);
-                let deferred_error = stopped.tick_error.or_else(|| tick(true).err());
-                return decide_after_cleanup_reported(
-                    stopped.status,
-                    deadline,
-                    deferred_error,
-                    |_| SessionEnd::TimedOut,
-                    &mut report,
-                );
+                return stop_at_deadline(&mut child, deadline, &mut tick, policy, &mut report);
             }
             Ok(None) => {}
             Err(error) => {
-                let lease_failure = error
-                    .get_ref()
-                    .is_some_and(|cause| cause.is::<ForegroundLeaseFailure>());
+                let lease_failure = is_lease_failure(&error);
                 let stopped = child.stop_with_tick_outcome(libc::SIGTERM, &mut tick);
                 let final_error = tick(true).err();
                 // Passthrough trust: the leader already exited with a
                 // known status and only the lease proof failed — on
-                // normal completion (no signal, no expired deadline)
-                // report the leader like the shell instead of 125.
-                // Cancellation, timeout, and the Strict provider
-                // policy keep the fail-closed outcome below.
+                // normal completion (no signal) report the leader like
+                // the shell instead of 125, also when the deadline passed
+                // while its lease was being proven: it ended in time.
+                // Cancellation and the Strict provider policy keep the
+                // fail-closed outcome below.
                 if matches!(policy, ForegroundLeasePolicy::TrustLeader)
                     && lease_failure
                     && received_signal().is_none()
-                    && !deadline.is_some_and(|deadline| Instant::now() >= deadline)
                 {
                     if let Some(status) = child.reaped_status() {
                         let failure = error
@@ -6362,15 +6456,7 @@ fn supervise_foreground(
             ));
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            let stopped = child.stop_with_tick_outcome(libc::SIGTERM, &mut tick);
-            let deferred_error = stopped.tick_error.or_else(|| tick(true).err());
-            return decide_after_cleanup_reported(
-                stopped.status,
-                deadline,
-                deferred_error,
-                |_| SessionEnd::TimedOut,
-                &mut report,
-            );
+            return stop_at_deadline(&mut child, deadline, &mut tick, policy, &mut report);
         }
         // One-millisecond exit polling, matching the session supervisor:
         // short foreground commands otherwise overshoot every reap.

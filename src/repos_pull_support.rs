@@ -260,6 +260,76 @@ impl std::io::Write for HeaderFirst<'_> {
     }
 }
 
+/// How long one fetch of an update may take. A remote that stops answering in
+/// the middle can keep Git waiting for ever, and the update lock with it, so
+/// every later update of the host would find it taken. That is far more than a
+/// dotfiles repository needs, and `dot fetch` has no limit.
+pub(crate) const FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How a fetch ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FetchEnd {
+    Done,
+    Failed,
+    /// Stopped at its limit.
+    TimedOut,
+}
+
+/// The line that says why a fetch was stopped after `limit`.
+pub(crate) fn fetch_timeout_notice(limit: std::time::Duration) -> String {
+    let limit = match limit.as_secs() {
+        seconds if seconds >= 60 && seconds % 60 == 0 => format!("{} minutes", seconds / 60),
+        seconds => format!("{seconds} seconds"),
+    };
+    format!("fetch stopped: the remote did not finish within {limit} ('dot fetch' has no limit)")
+}
+
+/// Fetch `remote` under `prefix` for at most `limit`, without any output.
+pub(crate) fn fetch_quietly(
+    prefix: &[std::ffi::OsString],
+    remote: &str,
+    limit: std::time::Duration,
+) -> FetchEnd {
+    fetch_in_session(prefix, remote, &mut std::io::sink(), limit)
+}
+
+/// Fetch in a session of its own, where a stalled transport can be stopped
+/// with Git, but nothing can ask the user. Git's diagnostics go to `sink`.
+fn fetch_in_session(
+    prefix: &[std::ffi::OsString],
+    remote: &str,
+    sink: &mut dyn std::io::Write,
+    limit: std::time::Duration,
+) -> FetchEnd {
+    let mut cmd = crate::init_client_identity::host_git_command();
+    cmd.args(prefix)
+        .args(fetch_args(remote))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null());
+    let deadline = Some(std::time::Instant::now() + limit);
+    fetch_end(crate::cleanup::run_session_forward_stderr(
+        cmd, sink, deadline,
+    ))
+}
+
+fn fetch_end(status: i32) -> FetchEnd {
+    match status {
+        0 => FetchEnd::Done,
+        crate::cleanup::TIMED_OUT_STATUS => FetchEnd::TimedOut,
+        _ => FetchEnd::Failed,
+    }
+}
+
+fn fetch_args(remote: &str) -> [&str; 4] {
+    ["fetch", "--quiet", "--no-write-fetch-head", remote]
+}
+
+/// Whether this process has a controlling terminal, where Git and SSH ask for
+/// passphrases. Cron and services have none.
+fn has_terminal() -> bool {
+    std::fs::File::open("/dev/tty").is_ok()
+}
+
 /// Run `git fetch` under `prefix` in the foreground, its diagnostics
 /// indented under the stage on `warnings` instead of the inherited
 /// descriptor: written straight to the terminal they landed at the end
@@ -271,15 +341,19 @@ impl std::io::Write for HeaderFirst<'_> {
 /// (an SSH security-key touch request) still prints it, through
 /// `warnings`. A failed diagnostic write never fails the fetch;
 /// `warnings` already remembers undelivered output for the exit status.
+/// A fetch stopped after `limit` says so there too. Without a controlling
+/// terminal nobody can be asked, so the fetch runs in its own session, which
+/// can be stopped as a whole.
 fn fetch(
     prefix: &[std::ffi::OsString],
-    args: &[&str],
+    remote: &str,
     warnings: &mut dyn std::io::Write,
     terminal: bool,
-) -> i32 {
+    limit: std::time::Duration,
+) -> FetchEnd {
     /// Forwards to `inner`, reporting success either way.
-    struct Lenient<'a>(&'a mut dyn std::io::Write);
-    impl std::io::Write for Lenient<'_> {
+    struct Lenient<'a, 'b>(&'a mut crate::progress_ui::IndentedLines<'b>);
+    impl std::io::Write for Lenient<'_, '_> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             let _ = self.0.write_all(bytes);
             Ok(bytes.len())
@@ -289,20 +363,42 @@ fn fetch(
             Ok(())
         }
     }
-    let mut cmd = crate::init_client_identity::host_git_command();
-    cmd.args(prefix)
-        .args(args)
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit());
     let mut indented = crate::progress_ui::IndentedLines::new(warnings);
     let mut sink = Lenient(&mut indented);
+    let end = if has_terminal() {
+        fetch_in_foreground(prefix, remote, &mut sink, terminal, limit)
+    } else {
+        fetch_in_session(prefix, remote, &mut sink, limit)
+    };
+    if end == FetchEnd::TimedOut {
+        let _ = indented.write_line(&fetch_timeout_notice(limit));
+    }
+    end
+}
+
+/// Fetch beside Dot, where the user can answer prompts.
+fn fetch_in_foreground(
+    prefix: &[std::ffi::OsString],
+    remote: &str,
+    sink: &mut dyn std::io::Write,
+    terminal: bool,
+    limit: std::time::Duration,
+) -> FetchEnd {
+    let mut cmd = crate::init_client_identity::host_git_command();
+    cmd.args(prefix)
+        .args(fetch_args(remote))
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit());
+    let deadline = Some(std::time::Instant::now() + limit);
     // The pseudo-terminal's bytes reach stderr: only when stderr is the
     // terminal too, or terminal formatting would land in a log file.
-    if terminal && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-        crate::cleanup::run_foreground_forward_stderr_terminal(cmd, &mut sink)
-    } else {
-        crate::cleanup::run_foreground_forward_stderr(cmd, &mut sink)
-    }
+    fetch_end(
+        if terminal && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+            crate::cleanup::run_foreground_forward_stderr_terminal(cmd, sink, deadline)
+        } else {
+            crate::cleanup::run_foreground_forward_stderr(cmd, sink, deadline)
+        },
+    )
 }
 
 /// `_repo_prepare_base_upstream`: fetch the base checkout's upstream
@@ -315,16 +411,19 @@ pub fn prepare_base_upstream(
     warnings: &mut dyn std::io::Write,
     terminal: bool,
 ) -> Result<String, u8> {
+    prepare_base_upstream_within(base, warnings, terminal, FETCH_LIMIT)
+}
+
+fn prepare_base_upstream_within(
+    base: &crate::repos_base::Base,
+    warnings: &mut dyn std::io::Write,
+    terminal: bool,
+    limit: std::time::Duration,
+) -> Result<String, u8> {
     let prefix = base.git_prefix().ok_or(1u8)?;
     let upstream = upstream_name(&prefix).ok_or(1u8)?;
     let remote = upstream_remote(&upstream).ok_or(1u8)?;
-    if fetch(
-        &prefix,
-        &["fetch", "--quiet", "--no-write-fetch-head", remote],
-        warnings,
-        terminal,
-    ) != 0
-    {
+    if fetch(&prefix, remote, warnings, terminal, limit) != FetchEnd::Done {
         return Err(2);
     }
     let tip = format!("{upstream}^{{commit}}");
@@ -335,7 +434,8 @@ pub fn prepare_base_upstream(
 /// remote and resolve the fetched tip. Same shape as
 /// [`prepare_base_upstream`], except an unresolvable tip is also a 2
 /// and fetch diagnostics stay quiet when `quiet_errors` holds (otherwise
-/// they go to `warnings`). The fetch is skipped when `prefetch` holds a
+/// they go to `warnings`). That one was stopped at its limit is said either
+/// way: it kept every other repository waiting. The fetch is skipped when `prefetch` holds a
 /// probe proving it would change nothing.
 pub fn prepare_overlay_upstream(
     path: &std::path::Path,
@@ -343,20 +443,34 @@ pub fn prepare_overlay_upstream(
     prefetch: Option<&crate::repos_prefetch::Prefetch>,
     warnings: &mut dyn std::io::Write,
 ) -> Result<String, u8> {
+    prepare_overlay_upstream_within(path, quiet_errors, prefetch, warnings, FETCH_LIMIT)
+}
+
+fn prepare_overlay_upstream_within(
+    path: &std::path::Path,
+    quiet_errors: bool,
+    prefetch: Option<&crate::repos_prefetch::Prefetch>,
+    warnings: &mut dyn std::io::Write,
+    limit: std::time::Duration,
+) -> Result<String, u8> {
     let prefix = vec![std::ffi::OsString::from("-C"), path.as_os_str().to_owned()];
     let upstream = upstream_name(&prefix).ok_or(1u8)?;
     let remote = upstream_remote(&upstream).ok_or(1u8)?;
-    let fetch = ["fetch", "--quiet", "--no-write-fetch-head", remote];
     // A probe started alongside the base fetch may already prove this fetch
     // would change nothing; see `crate::repos_prefetch`.
     let fetched = if prefetch.is_some_and(|probes| probes.take_proof(path, &upstream)) {
         true
     } else if quiet_errors {
-        crate::repos_base::run_git(&prefix, &fetch).is_some_and(|output| output.status.success())
+        let end = fetch_quietly(&prefix, remote, limit);
+        if end == FetchEnd::TimedOut {
+            let _ = crate::progress_ui::IndentedLines::new(warnings)
+                .write_line(&fetch_timeout_notice(limit));
+        }
+        end == FetchEnd::Done
     } else {
         // Overlay fetches run in parallel workers whose output is replayed
         // later, so a pseudo-terminal would only delay what it shows.
-        self::fetch(&prefix, &fetch, warnings, false) == 0
+        fetch(&prefix, remote, warnings, false, limit) == FetchEnd::Done
     };
     if !fetched {
         return Err(2);
@@ -535,4 +649,213 @@ pub fn origin_mismatch(
         err.push(b'\n');
     }
     (Vec::new(), err, live_active)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::time::{Duration, Instant};
+
+    const LIMIT: Duration = Duration::from_secs(2);
+
+    /// A checkout whose remote accepts the connection and then says nothing.
+    pub(crate) struct StalledRemote {
+        root: dot_test_support::TempDir,
+        pub(crate) work: std::path::PathBuf,
+    }
+
+    impl StalledRemote {
+        pub(crate) fn new(label: &str) -> Self {
+            Self::with_transport(label, "exec sleep 300")
+        }
+
+        /// `wait` is the shell code of the stand-in for `ssh`.
+        fn with_transport(label: &str, wait: &str) -> Self {
+            let root = dot_test_support::TempDir::new(label).expect("fixture");
+            let work = root.path().join("work");
+            let script = root.path().join("ssh");
+            let pid = root.path().join("pid");
+            std::fs::write(
+                &script,
+                format!(
+                    "echo $$ >'{}.new' && mv '{0}.new' '{0}'\n{wait}\n",
+                    pid.display()
+                ),
+            )
+            .expect("stand-in for ssh");
+            std::fs::create_dir(&work).expect("work tree");
+            std::fs::write(work.join("tracked"), "one\n").expect("tracked file");
+            let ssh = format!("core.sshCommand=/bin/sh '{}'", script.display());
+            let git = |args: &[&str]| {
+                let status = dot_test_support::git()
+                    .arg("-C")
+                    .arg(&work)
+                    .args(args)
+                    .status()
+                    .expect("git");
+                assert!(status.success(), "git {args:?}");
+            };
+            git(&["init", "--quiet", "-b", "main"]);
+            git(&["add", "tracked"]);
+            git(&[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "one",
+            ]);
+            let (key, value) = ssh.split_once('=').expect("a setting");
+            git(&["config", key, value]);
+            // Else Git first runs it with `-G` and without its stderr.
+            git(&["config", "ssh.variant", "ssh"]);
+            git(&["remote", "add", "origin", "ssh://example.invalid/repo"]);
+            git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            git(&["config", "branch.main.remote", "origin"]);
+            git(&["config", "branch.main.merge", "refs/heads/main"]);
+            StalledRemote { root, work }
+        }
+
+        pub(crate) fn prefix(&self) -> Vec<OsString> {
+            vec!["-C".into(), self.work.clone().into()]
+        }
+
+        /// The connection must not outlive the fetch that was stopped.
+        pub(crate) fn assert_transport_ended(&self) {
+            self.assert_ended("pid");
+        }
+
+        fn assert_ended(&self, record: &str) {
+            let pid = std::fs::read_to_string(self.root.path().join(record))
+                .expect("the fetch reached its remote");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // One that has ended can wait to be collected (`Z`).
+            let state = || {
+                let output = std::process::Command::new("ps")
+                    .args(["-o", "stat=", "-p", pid.trim()])
+                    .output()
+                    .expect("ps");
+                String::from_utf8_lossy(&output.stdout).trim().to_string()
+            };
+            while !(state().is_empty() || state().starts_with('Z')) {
+                assert!(
+                    Instant::now() < deadline,
+                    "process {} still runs: {}",
+                    pid.trim(),
+                    state()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    const NOTICE: &str = "    fetch stopped: the remote did not finish within 2 seconds ('dot fetch' has no limit)\n";
+
+    #[test]
+    fn a_stalled_base_fetch_ends_and_says_so() {
+        let stalled = StalledRemote::new("stalled-base");
+        let base = crate::repos_base::Base {
+            topology: crate::repos_base::Topology::Ordinary,
+            client_git_dir: String::new(),
+            home: stalled.work.to_string_lossy().into_owned(),
+        };
+        let mut warnings = Vec::new();
+        let started = Instant::now();
+        assert_eq!(
+            prepare_base_upstream_within(&base, &mut warnings, false, LIMIT),
+            Err(2)
+        );
+        assert!(started.elapsed() >= LIMIT);
+        assert_eq!(String::from_utf8(warnings).expect("UTF-8"), NOTICE);
+        stalled.assert_transport_ended();
+    }
+
+    #[test]
+    fn a_stalled_overlay_fetch_ends_and_says_so_even_when_it_is_optional() {
+        for (label, optional) in [("stalled-overlay", false), ("stalled-optional", true)] {
+            let stalled = StalledRemote::new(label);
+            let mut warnings = Vec::new();
+            assert_eq!(
+                prepare_overlay_upstream_within(
+                    &stalled.work,
+                    optional,
+                    None,
+                    &mut warnings,
+                    LIMIT
+                ),
+                Err(2),
+                "{label}"
+            );
+            assert_eq!(
+                String::from_utf8(warnings).expect("UTF-8"),
+                NOTICE,
+                "{label}"
+            );
+            stalled.assert_transport_ended();
+        }
+    }
+
+    #[test]
+    fn a_stalled_transport_that_ignores_term_does_not_hold_the_fetch() {
+        let stubborn = "trap '' TERM HUP; while :; do sleep 0.1; done";
+        let stalled = StalledRemote::with_transport("stalled-stubborn", stubborn);
+        assert_eq!(
+            fetch_quietly(&stalled.prefix(), "origin", LIMIT),
+            FetchEnd::TimedOut
+        );
+        stalled.assert_transport_ended();
+    }
+
+    #[test]
+    fn a_fetch_beside_the_users_terminal_ends_with_its_transport() {
+        // Git and its helpers run in Dot's own process group there.
+        let nested = "sh -c 'echo $$ >\"$0\"; sleep 300; true' \"${0%ssh}inner\"; true";
+        let stalled = StalledRemote::with_transport("stalled-foreground", nested);
+        assert_eq!(
+            fetch_in_foreground(&stalled.prefix(), "origin", &mut Vec::new(), false, LIMIT),
+            FetchEnd::TimedOut
+        );
+        stalled.assert_transport_ended();
+        stalled.assert_ended("inner");
+    }
+
+    #[test]
+    fn a_transport_that_ignores_term_beside_the_terminal_does_not_hold_the_fetch() {
+        let stalled = StalledRemote::with_transport(
+            "stalled-foreground-stubborn",
+            "trap '' TERM; i=0; while [ $i -lt 120 ]; do sleep 0.1; i=$((i+1)); done",
+        );
+        let started = Instant::now();
+        assert_eq!(
+            fetch_in_foreground(&stalled.prefix(), "origin", &mut Vec::new(), false, LIMIT),
+            FetchEnd::TimedOut
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn what_the_remote_said_stays_before_the_notice() {
+        let stalled = StalledRemote::with_transport(
+            "stalled-banner",
+            "printf 'a banner' >&2; exec sleep 300",
+        );
+        let mut warnings = Vec::new();
+        assert_eq!(
+            fetch(&stalled.prefix(), "origin", &mut warnings, false, LIMIT),
+            FetchEnd::TimedOut
+        );
+        assert_eq!(
+            String::from_utf8(warnings).expect("UTF-8"),
+            format!("    a banner\n{NOTICE}")
+        );
+    }
+
+    #[test]
+    fn the_limit_reads_in_minutes() {
+        assert!(fetch_timeout_notice(FETCH_LIMIT).contains("within 10 minutes ("));
+        assert!(fetch_timeout_notice(Duration::from_secs(90)).contains("within 90 seconds ("));
+    }
 }

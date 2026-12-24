@@ -3879,7 +3879,7 @@ fn run_gathered(
         .and_then(crate::repos_base::Base::git_prefix);
     if inputs.flags.cron
         && crate::repos_dirty::is_worktree_dirty(base.as_deref(), inputs.entries)
-        && !crate::repos_dirty::try_resolve_dirty(inputs.home, base.as_deref(), inputs.entries)
+        && !crate::repos_dirty::try_resolve_dirty(inputs.home, base.as_deref(), inputs.entries, err)
     {
         let files = crate::repos_dirty::dirty_file_list(base.as_deref(), inputs.entries);
         let detail = crate::update_status::format_skip_detail(&files);

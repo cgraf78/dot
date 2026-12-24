@@ -1606,6 +1606,13 @@ impl<'a> IndentedLines<'a> {
             at_line_start: true,
         }
     }
+
+    /// Write `line` on a line of its own, also after an unfinished one.
+    pub(crate) fn write_line(&mut self, line: &str) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let start = if self.at_line_start { "" } else { "\n" };
+        writeln!(self, "{start}{line}")
+    }
 }
 
 impl std::io::Write for IndentedLines<'_> {

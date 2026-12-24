@@ -21,6 +21,7 @@ use std::path::Path;
 
 use crate::overlays::is_worktree;
 use crate::repos_base::{RepoKind, overlay_path_sync, run_git};
+use crate::repos_pull_support::{FETCH_LIMIT, FetchEnd, fetch_quietly, fetch_timeout_notice};
 
 /// A quiet boolean git probe: success decides, output ignored.
 fn git_quiet_ok(prefix: &[OsString], args: &[&str]) -> bool {
@@ -137,18 +138,28 @@ pub fn checkout_dirty_files(prefix: &[OsString]) {
 
 /// Resolve one dirty repository: fetch its upstream and check out
 /// the dirty files only when every one matches the remote.
-/// Returns true when the repository is clean afterwards.
-fn resolve_one(worktree: &str, prefix: &[OsString]) -> bool {
+/// Returns true when the repository is clean afterwards. A fetch that was
+/// stopped at `limit` is reported to `warnings`; the files are then compared
+/// with the upstream as it was fetched before.
+fn resolve_one(
+    worktree: &str,
+    prefix: &[OsString],
+    limit: std::time::Duration,
+    warnings: &mut dyn std::io::Write,
+) -> bool {
     if !is_dirty(prefix) {
         return true;
     }
     let upstream = configured_upstream(prefix).unwrap_or_default();
     if !upstream.is_empty() {
         let remote = upstream.split('/').next().unwrap_or("");
-        let _ = run_git(
-            prefix,
-            &["fetch", "--quiet", "--no-write-fetch-head", remote],
-        );
+        if fetch_quietly(prefix, remote, limit) == FetchEnd::TimedOut {
+            let _ = writeln!(
+                warnings,
+                "  warning: {worktree}: {}",
+                fetch_timeout_notice(limit)
+            );
+        }
     }
     if !upstream.is_empty() && dirty_files_match_ref(worktree, &upstream, prefix) {
         checkout_dirty_files(prefix);
@@ -162,9 +173,14 @@ fn resolve_one(worktree: &str, prefix: &[OsString]) -> bool {
 /// match the configured upstream, across the base repository and
 /// git-synchronized overlays. Real local edits keep the tree dirty.
 /// Returns true when every repository is clean afterwards.
-pub fn try_resolve_dirty(home: &str, base: Option<&[OsString]>, overlays: &[String]) -> bool {
+pub fn try_resolve_dirty(
+    home: &str,
+    base: Option<&[OsString]>,
+    overlays: &[String],
+    warnings: &mut dyn std::io::Write,
+) -> bool {
     let mut clean = match base {
-        Some(prefix) => resolve_one(home, prefix),
+        Some(prefix) => resolve_one(home, prefix, FETCH_LIMIT, warnings),
         None => true,
     };
     for entry in overlays {
@@ -176,7 +192,7 @@ pub fn try_resolve_dirty(home: &str, base: Option<&[OsString]>, overlays: &[Stri
             continue;
         }
         let prefix = [OsString::from("-C"), OsString::from(&path)];
-        if !resolve_one(&path, &prefix) {
+        if !resolve_one(&path, &prefix, FETCH_LIMIT, warnings) {
             clean = false;
         }
     }
@@ -298,5 +314,31 @@ pub fn normalize_filtered(base: Option<&[OsString]>, overlays: &[String]) {
             continue;
         }
         normalize_repo(RepoKind::Overlay, &path, base);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stalled_fetch_leaves_the_repository_dirty_and_is_reported() {
+        let stalled = crate::repos_pull_support::tests::StalledRemote::new("dirty-stalled");
+        std::fs::write(stalled.work.join("tracked"), "edit\n").expect("edit");
+        let mut warnings = Vec::new();
+        assert!(!resolve_one(
+            &stalled.work.to_string_lossy(),
+            &stalled.prefix(),
+            std::time::Duration::from_secs(2),
+            &mut warnings,
+        ));
+        assert_eq!(
+            String::from_utf8(warnings).expect("UTF-8"),
+            format!(
+                "  warning: {}: fetch stopped: the remote did not finish within 2 seconds ('dot fetch' has no limit)\n",
+                stalled.work.display()
+            )
+        );
+        stalled.assert_transport_ended();
     }
 }

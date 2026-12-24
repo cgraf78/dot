@@ -248,7 +248,8 @@ fn try_resolve_dirty_restores_only_remote_matching_content() {
     assert!(repos_dirty::try_resolve_dirty(
         &w.path().to_string_lossy(),
         Some(&prefix(w.path())),
-        &[]
+        &[],
+        &mut Vec::new()
     ));
     assert!(!repos_dirty::is_worktree_dirty(
         Some(&prefix(w.path())),
@@ -258,7 +259,8 @@ fn try_resolve_dirty_restores_only_remote_matching_content() {
     assert!(!repos_dirty::try_resolve_dirty(
         &w.path().to_string_lossy(),
         Some(&prefix(w.path())),
-        &[]
+        &[],
+        &mut Vec::new()
     ));
     assert_eq!(std::fs::read(w.path().join("tracked")).unwrap(), b"mine\n");
     assert!(up.to_str().unwrap().starts_with("origin/"));
@@ -267,7 +269,8 @@ fn try_resolve_dirty_restores_only_remote_matching_content() {
     assert!(!repos_dirty::try_resolve_dirty(
         &plain.path().to_string_lossy(),
         Some(&prefix(plain.path())),
-        &[]
+        &[],
+        &mut Vec::new()
     ));
     assert_eq!(
         std::fs::read(plain.path().join("tracked")).unwrap(),
@@ -277,14 +280,16 @@ fn try_resolve_dirty_restores_only_remote_matching_content() {
     assert!(repos_dirty::try_resolve_dirty(
         &clean.path().to_string_lossy(),
         Some(&prefix(clean.path())),
-        &[]
+        &[],
+        &mut Vec::new()
     ));
     let (_overlay_remote, overlay, overlay_up) = upstream("dirty-resolve-overlay");
     stage_listed_matching(overlay.path(), overlay_up.to_str().unwrap());
     assert!(repos_dirty::try_resolve_dirty(
         "",
         None,
-        &[format!("web|{}||||git", overlay.path().display())]
+        &[format!("web|{}||||git", overlay.path().display())],
+        &mut Vec::new()
     ));
     assert!(!repos_dirty::is_worktree_dirty(
         None,
