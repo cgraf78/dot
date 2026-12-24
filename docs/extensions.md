@@ -379,7 +379,16 @@ Test extensions are executable `tests/*-test` programs. By default, `dot test`
 runs those client suites in parallel. The provider-owned `dot` suite remains
 available through `dot test dot`, or alongside client suites in an unfiltered
 run when `DOT_TEST_INCLUDE_PROVIDER=1`; exact and prefix filters otherwise
-select a subset. Each suite receives isolated temp, cache, and state roots,
+select a subset. Started from a linked worktree of the base repository, it runs
+that worktree's suites. A separate clone of the base repository and any
+checkout of an overlay are not picked up: started from one whose suites do not
+run, it says so before the first suite and after the result. An overlay
+checkout's own test files run with
+`DOT_TEST_TESTS_DIR=<checkout>/home/.local/lib/dotfiles/tests dot test`. That
+only chooses the test files: from there, `DOT_TEST_SOURCE_HOME` stays the
+installed home, so a suite that finds its code through it still tests the
+installed code. A suite that should test its own checkout finds it from its own
+path. Each suite receives isolated temp, cache, and state roots,
 closed stdin, `DOT_TEST_HOST_HOME`,
 `DOT_TEST_SOURCE_HOME`, and an absolute `DOT_TEST_REPORTER`. The runner
 removes the caller's live-session pointers: `TMUX`, `TMUX_PANE`,
