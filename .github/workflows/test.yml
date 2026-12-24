@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   rust:
-    uses: cgraf78/actions/.github/workflows/rust-ci.yml@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
+    uses: cgraf78/actions/.github/workflows/rust-ci.yml@465430a378c694c061dfd0dc63dcb8f544b44f55
     with:
       # The pull request already ran macOS on the files that a merge pushes.
       macos-on-main: when-changed
@@ -100,7 +100,7 @@ jobs:
         tar -C .termux-ci -xzf "$archive"
 
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@465430a378c694c061dfd0dc63dcb8f544b44f55
     with:
       # The pull request already ran macOS on the files that a merge pushes.
       macos-on-main: when-changed
@@ -156,7 +156,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: cgraf78/actions/.github/actions/rust-toolchain@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
+        uses: cgraf78/actions/.github/actions/rust-toolchain@465430a378c694c061dfd0dc63dcb8f544b44f55
 
       - name: Verify performance source provenance
         run: bash tests/provenance-test
@@ -226,4 +226,4 @@ jobs:
           GIT_CONFIG_VALUE_0: main
         with:
           persist-credentials: false
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@465430a378c694c061dfd0dc63dcb8f544b44f55
