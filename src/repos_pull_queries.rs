@@ -77,6 +77,8 @@ pub struct CandidateEnv {
     pub overlay_paths: Vec<String>,
     /// `$DOT_INIT_BACKUP` when set and not `-`.
     pub init_backup: Option<String>,
+    /// Dot's own config file, relative to `$HOME`; `None` when it is elsewhere.
+    pub config_file: Option<String>,
 }
 
 impl CandidateEnv {
@@ -246,6 +248,44 @@ pub(crate) fn terminated_records(output: &[u8]) -> Vec<&[u8]> {
         rest = &rest[ix + 1..];
     }
     records
+}
+
+/// Why the config file of the base commit `git_ref` must not be pulled, or
+/// `None` when it is valid or there is none.
+///
+/// Every command reads this file first and stops when it is not valid, `update`
+/// included. Once pulled, a bad value could not be corrected by a later commit:
+/// each host would need a repair by hand.
+pub fn candidate_config_problem(
+    prefix: &[OsString],
+    git_ref: &str,
+    env: &CandidateEnv,
+    warnings: &mut dyn std::io::Write,
+) -> Option<String> {
+    let path = env.config_file.as_deref()?;
+    let unreadable = || Some(format!("cannot read {path} of the new commit"));
+    let args = ["ls-tree", "-z", "--full-tree", git_ref, "--", path];
+    let Some((true, entry)) = run_validation_git(prefix, &args, warnings) else {
+        return unreadable();
+    };
+    if entry.is_empty() {
+        return None;
+    }
+    let entry = String::from_utf8_lossy(&entry);
+    let mut fields = entry.split_ascii_whitespace();
+    let (Some(mode), Some(_), Some(oid)) = (fields.next(), fields.next(), fields.next()) else {
+        return unreadable();
+    };
+    if !matches!(mode, "100644" | "100755") {
+        return Some(format!("{path} of the new commit is not a regular file"));
+    }
+    let Some((true, bytes)) = run_validation_git(prefix, &["cat-file", "blob", oid], warnings)
+    else {
+        return unreadable();
+    };
+    crate::config::check(&bytes, std::path::Path::new(path), &env.home)
+        .err()
+        .map(|error| error.to_string())
 }
 
 /// `_repo_validate_candidate_tree`: every leaf of the fetched

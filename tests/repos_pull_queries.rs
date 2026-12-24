@@ -130,6 +130,7 @@ impl Fixture {
             provider_state: text(&state.join("shdeps")),
             overlay_paths: Vec::new(),
             init_backup: None,
+            config_file: None,
         };
         Self { dir, env }
     }

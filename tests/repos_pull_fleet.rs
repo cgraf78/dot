@@ -82,6 +82,7 @@ fn candidate(home: &str) -> CandidateEnv {
         provider_state: format!("{home}/.local/state/shdeps"),
         overlay_paths: Vec::new(),
         init_backup: None,
+        config_file: None,
     }
 }
 

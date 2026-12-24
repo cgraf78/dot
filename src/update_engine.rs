@@ -1051,9 +1051,14 @@ pub fn sync_repos(
     crate::repos_base::invalidate_client_match_cache();
     crate::overlays::invalidate_upstream_cache();
     if outcome.rc != 0 || outcome.failed > 0 {
-        // This pull covers only the base (no overlays yet), and the pull
-        // lanes report no reason beyond their stderr warning.
-        inputs.fail(crate::update_status::STAGE_REPOS, "dotfiles", "pull failed");
+        // This pull covers only the base (no overlays yet), and apart from a
+        // refused config the pull lanes report no reason beyond their stderr
+        // warning.
+        let detail = match &outcome.config_problem {
+            Some(problem) => format!("pull failed: {problem}"),
+            None => "pull failed".to_string(),
+        };
+        inputs.fail(crate::update_status::STAGE_REPOS, "dotfiles", &detail);
         let close = Agg::base(&outcome).close(stage, "1", inputs.dot_verbose, None);
         let _ = out.write_all(&close);
         restore_generation(inputs, base, &snapshot, &[], err);
@@ -4172,7 +4177,29 @@ fn candidate_env(
             .unwrap_or_else(|| format!("{}/shdeps", inputs.state_home)),
         overlay_paths,
         init_backup: inputs.dest.init_backup.clone(),
+        config_file: crate::xdg::path(
+            crate::xdg::Kind::Config,
+            "dot/config",
+            inputs.config_home,
+            inputs.home,
+        )
+        .ok()
+        .and_then(|path| path_below(&path, inputs.home)),
     }
+}
+
+/// `path` relative to `home`, as Git names it: single slashes and no `.`
+/// parts. `None` outside `home`, and for a path with `..`, whose target
+/// cannot be told from its text.
+fn path_below(path: &str, home: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for part in Path::new(path).strip_prefix(home).ok()?.components() {
+        let std::path::Component::Normal(part) = part else {
+            return None;
+        };
+        parts.push(part.to_str()?);
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// Quarantine support from the installed-link snapshot (the shell
@@ -4195,6 +4222,23 @@ fn quarantine_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_below_home_is_named_as_git_names_it() {
+        for (path, below) in [
+            ("/home/u/.config/dot/config", Some(".config/dot/config")),
+            ("/home/u//.config/./dot//config", Some(".config/dot/config")),
+            ("//home/u/.config/dot/config", Some(".config/dot/config")),
+            ("/home/u/../u/.config/dot/config", None),
+            ("/home/u/.config/../x/dot/config", None),
+            ("/home/user/.config/dot/config", None),
+            ("/etc/dot/config", None),
+            ("/home/u", None),
+        ] {
+            assert_eq!(path_below(path, "/home/u").as_deref(), below, "{path}");
+            assert_eq!(path_below(path, "/home/u/").as_deref(), below, "{path}");
+        }
+    }
 
     #[test]
     fn overlay_count_requires_git_sync_and_an_active_checkout() {
