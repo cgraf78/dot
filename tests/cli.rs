@@ -1879,6 +1879,103 @@ fn cron_update(home: &TempDir, state: &TempDir) -> (Option<i32>, String, String)
 
 #[cfg(unix)]
 #[test]
+fn update_leaves_a_config_that_would_stop_every_command_upstream() {
+    // Every command reads the config first and stops when it is not valid. A
+    // host that had pulled such a config could never pull its correction.
+    let config = ".config/dot/config";
+    let (scope, home, state) = client_pulling(
+        "cli-update-bad-config",
+        &[(config, b"version=1\nshdeps_update_policy=sometimes\n")],
+    );
+    let pulled = || std::fs::read_to_string(home.path().join(config)).expect("client config");
+    for run in 0..2 {
+        let (code, stderr, outcome) = cron_update(&home, &state);
+        assert_eq!(code, Some(1), "run {run}: {stderr}");
+        assert!(
+            stderr.contains("the new config would stop every dot command: dot: config: shdeps_update_policy must be pinned or latest, found: sometimes"),
+            "run {run}: {stderr}"
+        );
+        assert_eq!(outcome, "fail update repos:dotfiles", "run {run}");
+        assert_eq!(pulled(), "version=1\n", "run {run}");
+    }
+    // `dot doctor` reads the reason from here.
+    let record =
+        std::fs::read_to_string(state.path().join("dot/update.last-failure")).expect("record");
+    assert!(
+        record.contains("\tdotfiles\tpull failed: dot: config: shdeps_update_policy must be"),
+        "{record}"
+    );
+
+    let seed = scope.path().join("dotfiles-seed");
+    seed_advance(&seed, config, b"version=1\nshdeps_update_policy=latest\n");
+    let (code, stderr, outcome) = cron_update(&home, &state);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(outcome, "ok update");
+    assert_eq!(pulled(), "version=1\nshdeps_update_policy=latest\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn update_leaves_a_config_that_is_a_link_upstream() {
+    let (scope, home, state) = client_pulling("cli-update-link-config", &[("other", b"x\n")]);
+    let seed = scope.path().join("dotfiles-seed");
+    let config = seed.join(".config/dot/config");
+    std::fs::remove_file(&config).expect("remove config");
+    std::os::unix::fs::symlink("../../other", &config).expect("link config");
+    seed_advance(&seed, "another", b"y\n");
+    let (code, stderr, _) = cron_update(&home, &state);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("is not a regular file"), "{stderr}");
+    assert!(!home.path().join("another").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn update_checks_the_pulled_config_however_its_folder_is_written() {
+    for (label, folder, refused) in [
+        ("slashes", "//./.config", true),
+        // Nothing tells where `..` leads, so the pull goes on unchecked.
+        ("parent", "/.config/../.config", false),
+    ] {
+        let (scope, home, state) = client_pulling(
+            &format!("cli-update-config-{label}"),
+            &[(
+                ".config/dot/config",
+                b"version=1\nshdeps_update_policy=latest\n",
+            )],
+        );
+        let update = |home: &TempDir| {
+            init_bin(home, &state)
+                .env(
+                    "XDG_CONFIG_HOME",
+                    format!("{}{folder}", home.path().display()),
+                )
+                .args(["update", "--cron"])
+                .output()
+                .expect("cron update")
+        };
+        let output = update(&home);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(0), "{label}: {stderr}");
+
+        let seed = scope.path().join("dotfiles-seed");
+        seed_advance(
+            &seed,
+            ".config/dot/config",
+            b"version=1\nshdeps_update_policy=x\n",
+        );
+        let output = update(&home);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(
+            stderr.contains("the new config would stop every dot command"),
+            refused,
+            "{label}: {stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn update_pulling_a_newer_dot_config_key_stays_quiet_until_the_next_run() {
     // The run that pulls a key no suggestion explains converges cleanly
     // and silently: its Tools stage may be about to install the Dot that

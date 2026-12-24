@@ -170,6 +170,7 @@ fn run_with(
         provider_state: format!("{home}/.local/state/shdeps"),
         overlay_paths: Vec::new(),
         init_backup: None,
+        config_file: None,
     };
     let dest = DestinationInputs {
         pwd: home.clone(),

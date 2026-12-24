@@ -273,6 +273,7 @@ impl CloneFixture {
             provider_state: format!("{home}/.local/state/shdeps"),
             overlay_paths: vec![],
             init_backup: None,
+            config_file: None,
         }
     }
     fn clone(&self, url: &str, mask: u32) -> (bool, Vec<u8>) {

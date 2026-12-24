@@ -19,7 +19,8 @@ use crate::repos_overlays::{DestinationInputs, QuarantineInputs};
 use crate::repos_pull_backup::{BackupConflictsInputs, backup_pull_conflicts};
 use crate::repos_pull_normalize::{normalize_updated_paths, snapshot_updated_path_parents};
 use crate::repos_pull_queries::{
-    CandidateEnv, accept_current_generation, repo_head, repo_head_is, validate_candidate_tree,
+    CandidateEnv, accept_current_generation, candidate_config_problem, repo_head, repo_head_is,
+    validate_candidate_tree,
 };
 use crate::repos_pull_support::prepare_base_upstream;
 use crate::temp::{MoveCache, MoveTool, read_umask};
@@ -912,6 +913,9 @@ pub struct PullBaseOutcome {
     pub rc: i32,
     /// Why a `Skipped` pull skipped (`None` otherwise).
     pub skip: Option<SkipReason>,
+    /// What is wrong with the new commit's config, when that is why a
+    /// `Failed` pull failed.
+    pub config_problem: Option<String>,
 }
 
 /// Why [`pull_base`] skipped, for the verbose status row.
@@ -1001,16 +1005,19 @@ pub fn pull_base(
         status: PullStatus::Failed,
         rc: 1,
         skip: None,
+        config_problem: None,
     };
     let done = |status| PullBaseOutcome {
         status,
         rc: 0,
         skip: None,
+        config_problem: None,
     };
     let skipped = |reason| PullBaseOutcome {
         status: PullStatus::Skipped,
         rc: 0,
         skip: Some(reason),
+        config_problem: None,
     };
     // A missing topology has no git function to probe, like the
     // shell's failing `_base_git`.
@@ -1099,6 +1106,19 @@ pub fn pull_base(
         warnings,
     ) {
         return failed();
+    }
+    if let Some(problem) = candidate_config_problem(&prefix, &upstream, inputs.candidate, warnings)
+    {
+        inputs.log.warn(
+            warnings,
+            &format!(
+                "  warning: dotfiles stay as they are, because the new config would stop every dot command: {problem}"
+            ),
+        );
+        return PullBaseOutcome {
+            config_problem: Some(problem),
+            ..failed()
+        };
     }
     // The snapshot is in-memory `identity\trelative` text, not a temp
     // file: nothing to release, and it must never reach a path API

@@ -141,6 +141,7 @@ impl Fixture {
             provider_state: format!("{}/.local/state/shdeps", self.home_text),
             overlay_paths: vec![],
             init_backup: None,
+            config_file: None,
         };
         let base = Base {
             topology: Topology::Ordinary,

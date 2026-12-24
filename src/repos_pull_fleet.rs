@@ -925,6 +925,9 @@ pub struct PullAllOutcome {
     pub skipped: i64,
     /// True when the stage finish stays deferred.
     pub deferred: bool,
+    /// What is wrong with the config of the base's new commit, when that is
+    /// why the base failed.
+    pub config_problem: Option<String>,
 }
 
 /// `_repo_pull_all`: pull the base first, then the pull-eligible
@@ -1167,6 +1170,7 @@ pub fn pull_all(
             failed,
             skipped,
             deferred: true,
+            config_problem: base_outcome.config_problem,
         };
     }
     let mut parts: Vec<Vec<u8>> = Vec::new();
@@ -1215,6 +1219,7 @@ pub fn pull_all(
         failed,
         skipped,
         deferred: false,
+        config_problem: base_outcome.config_problem,
     }
 }
 
@@ -1308,6 +1313,7 @@ mod tests {
             provider_state: format!("{home}/.local/state/shdeps"),
             overlay_paths: Vec::new(),
             init_backup: None,
+            config_file: None,
         };
         let base = Base {
             topology: crate::repos_base::Topology::Ordinary,

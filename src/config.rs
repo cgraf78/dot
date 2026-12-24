@@ -290,17 +290,7 @@ pub fn load(request: &Request<'_>) -> Result<Config> {
         }
     };
 
-    let mut config = Config {
-        version: 1,
-        extension_api: false,
-        extensions_dir: None,
-        provider: Provider::None,
-        default_profile: "base".to_string(),
-        shdeps_update_policy: env_policy.unwrap_or(UpdatePolicy::Pinned),
-        policy_from_env: env_policy.is_some(),
-        unknown_keys: Vec::new(),
-    };
-    let mut configured_policy = UpdatePolicy::Pinned;
+    let config = defaults(env_policy);
 
     let Some(path) = request.config_path else {
         // No path argument: XDG resolution happens in the xdg module.
@@ -321,6 +311,31 @@ pub fn load(request: &Request<'_>) -> Result<Config> {
     }
     let bytes =
         std::fs::read(path).map_err(|_| reject(format!("cannot size file: {}", path.display())))?;
+    parse(&bytes, path, request.home, config)
+}
+
+/// Check the content of a config file that is not in place yet, such as the
+/// one of a commit to pull. `path` only names it in a rejection.
+pub fn check(bytes: &[u8], path: &Path, home: &str) -> Result<()> {
+    parse(bytes, path, home, defaults(None)).map(|_| ())
+}
+
+fn defaults(env_policy: Option<UpdatePolicy>) -> Config {
+    Config {
+        version: 1,
+        extension_api: false,
+        extensions_dir: None,
+        provider: Provider::None,
+        default_profile: "base".to_string(),
+        shdeps_update_policy: env_policy.unwrap_or(UpdatePolicy::Pinned),
+        policy_from_env: env_policy.is_some(),
+        unknown_keys: Vec::new(),
+    }
+}
+
+/// Apply the content of a config file to `config`, which holds the defaults.
+fn parse(bytes: &[u8], path: &Path, home: &str, mut config: Config) -> Result<Config> {
+    let mut configured_policy = UpdatePolicy::Pinned;
     // `wc -c` counts bytes; the limit compares the decimal byte count.
     if (bytes.len() as u64) > MAX_CONFIG_BYTES {
         return Err(reject(format!(
@@ -340,7 +355,7 @@ pub fn load(request: &Request<'_>) -> Result<Config> {
     // range or >= 128, and the shell's byte-oriented `case` patterns only
     // distinguish ASCII tokens. (Non-UTF8 high bytes pass through into
     // values exactly like the shell keeps them.)
-    let text = String::from_utf8_lossy(&bytes);
+    let text = String::from_utf8_lossy(bytes);
 
     let mut seen_version = false;
     let mut seen_extension_api = false;
@@ -411,7 +426,7 @@ pub fn load(request: &Request<'_>) -> Result<Config> {
                     return Err(reject("duplicate extensions_dir".to_string()));
                 }
                 seen_extensions_dir = true;
-                match expand_path(value, request.home) {
+                match expand_path(value, home) {
                     Some(dir) => config.extensions_dir = Some(dir),
                     None => {
                         return Err(reject(format!("invalid extensions_dir: {value}")));
