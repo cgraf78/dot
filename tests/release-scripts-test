@@ -2723,9 +2723,11 @@ EOF
       exec 9>"$directory/inherited-lock"
       /usr/bin/flock -x -n 9 ||
         fail "$label could not hold its inherited lock"
+      # The limit also bounds the setup itself and the time to read the identities
+      # below: a shorter one fails on a busy machine.
       # shellcheck disable=SC2016 # Positional parameters belong to the fixture shell.
       env DOT_PERF_TEST_STALL_GUARDIAN_PHASE="$stall_phase" \
-        DOT_PERF_TEST_SETUP_GRACE_MS=500 \
+        DOT_PERF_TEST_SETUP_GRACE_MS=2000 \
         DOT_PERF_TEST_GUARDIAN_PID_FILE="$directory/guardian-pid" \
         DOT_PERF_TEST_GUARDIAN_TARGET_PID_FILE="$directory/stalled-target-pid" \
         DOT_PERF_TEST_RELAY_PID_DIR="$directory/relay-pids" \
@@ -2847,7 +2849,7 @@ EOF
         fail "$label could not hold its inherited lock"
       # shellcheck disable=SC2016 # Positional parameters belong to the fixture shell.
       env DOT_PERF_TEST_STALL_COORDINATOR_PHASE="$stall_phase" \
-        DOT_PERF_TEST_SETUP_GRACE_MS=500 \
+        DOT_PERF_TEST_SETUP_GRACE_MS=2000 \
         DOT_PERF_TEST_GUARDIAN_PID_FILE="$directory/guardian-pid" \
         DOT_PERF_TEST_COORDINATOR_TARGET_PID_FILE="$directory/target-pid" \
         DOT_PERF_TEST_RELAY_PID_DIR="$directory/relay-pids" \
@@ -3292,7 +3294,11 @@ exec 9>"$directory/lifecycle-lock"
 wait
 EOF
       chmod 0700 "$directory/driver"
+      # The guardian stays until the release below. Otherwise the supervisor
+      # could end by itself before its identity is read here.
       env DOT_PERF_TEST_GUARDIAN_EXIT_PHASE=arming \
+        DOT_PERF_TEST_PHASE_MARKER="$directory/phase-marker" \
+        DOT_PERF_TEST_PHASE_RELEASE="$directory/phase-release" \
         DOT_PERF_TEST_GUARDIAN_PID_FILE="$directory/guardian-pid" \
         DOT_PERF_TEST_RELAY_PID_DIR="$directory/relay-pids" \
         "$directory/driver" >"$directory/stdout" 2>"$directory/output" &
@@ -3302,19 +3308,34 @@ EOF
         fail 'driver death driver identity was unavailable'
       guarded_job_identity=$driver_identity
       for _ in {1..500}; do
-        if [[ -s $directory/supervisor-pid && -s $directory/guardian-pid ]]; then
+        if [[ -s $directory/supervisor-pid && -s $directory/phase-marker ]]; then
           break
         fi
         process_is_live "$driver_pid" "$driver_identity" || break
         sleep 0.01
       done
-      [[ -s $directory/supervisor-pid && -s $directory/guardian-pid ]] ||
+      [[ -s $directory/supervisor-pid && -s $directory/phase-marker ]] ||
         fail 'driver death fixture did not reach its setup boundary'
+      # Guarded first: nothing else ends a guardian that waits for its release.
+      guarded_guardian_pid=$(cat "$directory/guardian-pid")
+      process_identity "$guarded_guardian_pid" guarded_guardian_identity ||
+        fail 'driver death guardian identity was unavailable'
       supervisor_pid=$(cat "$directory/supervisor-pid")
       guarded_inner_pid=$supervisor_pid
       process_identity "$supervisor_pid" supervisor_identity ||
         fail 'driver death supervisor identity was unavailable'
       guarded_inner_identity=$supervisor_identity
+      # Kill the driver only after the guardian is gone, while the supervisor
+      # reports that into the full pipe.
+      : >"$directory/phase-release"
+      for _ in {1..500}; do
+        process_is_live "$guarded_guardian_pid" "$guarded_guardian_identity" || break
+        sleep 0.01
+      done
+      process_is_live "$guarded_guardian_pid" "$guarded_guardian_identity" &&
+        fail 'driver death guardian outlived its release'
+      guarded_guardian_pid=
+      guarded_guardian_identity=
       # Reap the killed driver at once inside a silenced group: Bash would
       # otherwise print its "Killed" job notice at whichever later command
       # happens to reap it.
