@@ -1080,7 +1080,8 @@ fn cleanup_deadline() -> Instant {
 /// loaded host, plus the `ps` fallback. The 1s teardown grace starves
 /// it and fails teardown (loaded-host DOT_TEARDOWN_FAIL); 5s covers
 /// loaded hosts and slow CI with headroom while staying bounded. This
-/// budget covers verification snapshots only — interruption paths keep
+/// budget covers verification snapshots, and the search for what a
+/// timed-out child has started (see `end_descendants`). Interruption paths keep
 /// the 1s grace and their shared KILL window so Ctrl-C stays responsive,
 /// with one exception: once KILL has reached every known member, a proof
 /// still pending at the end of that window may run up to
@@ -6283,8 +6284,12 @@ fn is_lease_failure(error: &std::io::Error) -> bool {
 /// terminal, without echo, after Dot has returned it to the shell. A stopped
 /// parent collects none of its children, so their numbers stay theirs, also
 /// when they end meanwhile.
+///
+/// This takes one walk over the process table for each level of the tree. On a
+/// busy host a single one can use up most of the teardown grace, and a level
+/// that is not reached keeps running, so the walks have the longer budget.
 fn end_descendants(leader: u32) {
-    let deadline = cleanup_deadline();
+    let deadline = completion_snapshot_deadline();
     signal_pid(leader, libc::SIGSTOP);
     let mut parents = vec![leader];
     let mut found = Vec::new();
