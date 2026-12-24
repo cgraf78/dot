@@ -178,8 +178,11 @@ pub struct Owner {
 /// proceeds to reclaim, exactly like the shell's `|| return 1` flow
 /// (a corrupt owner file must never wedge updates forever).
 pub fn read_owner(lock_dir: &Path) -> Option<Owner> {
-    let text = std::fs::read_to_string(owner_file(lock_dir)).ok()?;
-    parse_owner(&text)
+    read_record(&owner_file(lock_dir))
+}
+
+fn read_record(path: &Path) -> Option<Owner> {
+    parse_owner(&std::fs::read_to_string(path).ok()?)
 }
 
 /// Parse owner text: tab-separated `pid`/`start`/`token` lines.
@@ -444,104 +447,143 @@ fn is_plain_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
-/// First reclaim-candidate claim file in a lock dir, if any.
-fn find_claim(lock_dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(lock_dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with(CLAIM_PREFIX))
-            && is_plain_file(&path)
-        {
-            return Some(path);
+/// What runs that were killed while they reclaimed left in a lock without an
+/// owner record. `None` when the lock holds anything else, the record of a run
+/// that has just taken it included: then it is not up for taking.
+fn leftovers(lock_dir: &Path) -> Option<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(lock_dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(CLAIM_PREFIX) && name != GUARD_DIR_NAME {
+            return None;
         }
+        found.push(entry.path());
     }
-    None
+    Some(found)
 }
 
-/// Reclaim an empty (ownerless) lock: exactly one cleaner wins via the
-/// inner guard dir; a dead cleaner's guard is itself reclaimable.
-/// Mirrors `_dot_update_lock_reclaim_empty` including its return
-/// contract (true = reclaimed).
-fn reclaim_empty(lock_dir: &Path) -> bool {
-    let guard = lock_dir.join(GUARD_DIR_NAME);
-    match std::fs::symlink_metadata(&guard) {
-        Ok(meta) if meta.is_dir() => {
-            if is_initializing(&guard) {
-                return false;
-            }
-            if std::fs::remove_dir(&guard).is_err() {
-                return false;
-            }
-        }
-        Ok(_) | Err(_) if guard.exists() || guard.is_symlink() => {
-            // Non-directory occupant (or inaccessible): not ours.
-            return false;
-        }
-        _ => {
-            if std::fs::create_dir(&guard).is_err() {
-                return false;
-            }
-            let _ = std::fs::remove_dir(&guard);
-        }
+/// Claim the owner record, but only the judged one: another run can have
+/// replaced it since the last look. Its record goes back. Until then the lock
+/// has no owner but a fresh change time, which every other run takes for a lock
+/// that is initializing.
+fn claim_judged(owner: &Path, judged: Option<&Owner>) -> Option<PathBuf> {
+    let claim = claim_file(owner)?;
+    if !is_plain_file(&claim) {
+        return None;
     }
-    std::fs::remove_dir(lock_dir).is_ok()
+    if read_record(&claim).as_ref() != judged {
+        let _ = std::fs::rename(&claim, owner);
+        return None;
+    }
+    Some(claim)
 }
 
-/// Reclaim a stale lock (dead owner, or none). Mirrors
-/// `_dot_update_lock_reclaim_stale`.
-fn reclaim_stale(lock_dir: &Path) -> bool {
+/// Reclaim a lock with a stale record. `judged` is the owner that was found
+/// dead, or `None` when the record was not valid.
+///
+/// Asking whether an owner lives takes time, and another run can take the lock
+/// over meanwhile. So only the judged record may go; with any other the lock is
+/// busy.
+fn reclaim_stale(lock_dir: &Path, judged: Option<&Owner>) -> bool {
     let owner = owner_file(lock_dir);
-    if is_plain_file(&owner) {
-        let Some(claim) = claim_file(&owner) else {
-            return false;
-        };
-        if !is_plain_file(&claim) || std::fs::remove_file(&claim).is_err() {
-            return false;
-        }
-        let _ = std::fs::remove_dir(lock_dir);
-        return true;
+    // A record that is being written is not valid yet either, but it is young.
+    if read_record(&owner).as_ref() != judged || (judged.is_none() && is_initializing(&owner)) {
+        return false;
     }
-    if let Some(stale) = find_claim(lock_dir) {
-        let Some(claim) = claim_file(&stale) else {
-            return false;
-        };
-        if !is_plain_file(&claim) || std::fs::remove_file(&claim).is_err() {
-            return false;
-        }
-        let _ = std::fs::remove_dir(lock_dir);
-        return true;
+    let Some(claim) = claim_judged(&owner, judged) else {
+        return false;
+    };
+    if std::fs::remove_file(&claim).is_err() {
+        return false;
     }
-    reclaim_empty(lock_dir)
+    let _ = std::fs::remove_dir(lock_dir);
+    true
 }
 
-/// Write the owner record with `0600` permissions (shell `umask 077` +
-/// `chmod 600`). Returns the minted token.
-fn write_owner(lock_dir: &Path) -> Result<String> {
-    let Some(start) = process_start(std::process::id(), None) else {
-        return Err(Error::Io {
+/// This process's own start identity for its owner record.
+///
+/// Procfs comes first here: it needs no child process, and unlike the `ps`
+/// date its tick does not move when the clock is set. Readers follow the
+/// record's own backend, so locks of either kind stay readable.
+fn own_start() -> Result<String> {
+    let pid = std::process::id();
+    process_start_proc(pid)
+        .or_else(|| process_start(pid, None))
+        .ok_or_else(|| Error::Io {
             context: "lock could not identify its own process",
             source: std::io::Error::other("no process start identity"),
-        });
-    };
-    let token = mint_token();
+        })
+}
+
+/// Write the owner record with `0600` permissions and return the minted token,
+/// or `None` when another run was first.
+///
+/// Creating the record is what takes the lock, not creating the directory: of
+/// several runs that find the same abandoned directory only one can create it.
+fn write_owner(lock_dir: &Path, start: &str) -> Result<Option<String>> {
     let owner = Owner {
         pid: std::process::id(),
-        start,
-        token: token.clone(),
+        start: start.to_string(),
+        token: mint_token(),
     };
-    std::fs::write(owner_file(lock_dir), format_owner(&owner)).map_err(|source| Error::Io {
+    let path = owner_file(lock_dir);
+    let failed = |source| Error::Io {
         context: "lock could not write its owner record",
         source,
-    })?;
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(source) => return Err(failed(source)),
+    };
+    if let Err(source) = fill_owner(file, &owner) {
+        let _ = std::fs::remove_file(&path);
+        return Err(failed(source));
+    }
+    Ok(holds(lock_dir, &owner).then_some(owner.token))
+}
+
+fn fill_owner(mut file: std::fs::File, owner: &Owner) -> std::io::Result<()> {
+    std::io::Write::write_all(&mut file, format_owner(owner).as_bytes())
+}
+
+/// Whether the lock names `owner`. A run that stood still for seconds before it
+/// filled its record, on a host that slept for example, has lost the lock:
+/// another one took the empty record for a damaged one.
+fn holds(lock_dir: &Path, owner: &Owner) -> bool {
+    read_record(&owner_file(lock_dir)).as_ref() == Some(owner)
+}
+
+/// Take a lock directory that has no owner record, or `None` when another run
+/// was first.
+fn take(lock_dir: &Path, start: &str) -> Result<Option<LockGuard>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ =
-            std::fs::set_permissions(owner_file(lock_dir), std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(lock_dir, std::fs::Permissions::from_mode(0o700));
     }
-    Ok(token)
+    Ok(write_owner(lock_dir, start)?.map(|token| LockGuard {
+        lock_dir: lock_dir.to_path_buf(),
+        token,
+        pid: std::process::id(),
+        released: false,
+    }))
 }
 
 /// An acquired update lock. Releases (verified: pid + token must still
@@ -680,24 +722,24 @@ pub fn acquire(
         }
     }
 
+    let start = own_start()?;
+    let running = || "  warning: dot update already running".to_string();
+    // Every busy answer is said once, except to cron.
+    let mut busy = |message: String| {
+        if !cron {
+            log.warn(warn_sink, &message);
+        }
+        Error::LockBusy { message }
+    };
     for _ in 0..ACQUIRE_ATTEMPTS {
         match std::fs::create_dir(&lock_dir) {
             Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o700));
-                }
-                return match write_owner(&lock_dir) {
-                    Ok(token) => Ok(LockGuard {
-                        lock_dir,
-                        token,
-                        pid: std::process::id(),
-                        released: false,
-                    }),
+                return match take(&lock_dir, &start) {
+                    Ok(Some(guard)) => Ok(guard),
+                    Ok(None) => Err(busy(running())),
                     Err(err) => {
-                        remove_dir(&lock_dir);
+                        // Stays when another run has put its record there.
+                        let _ = std::fs::remove_dir(&lock_dir);
                         Err(err)
                     }
                 };
@@ -728,15 +770,14 @@ pub fn acquire(
             });
         }
 
-        if let Some(owner) = read_owner(&lock_dir) {
-            match owner_activity(&owner) {
+        let judged = read_owner(&lock_dir);
+        if let Some(owner) = &judged {
+            match owner_activity(owner) {
                 OwnerActivity::Active => {
-                    let message =
-                        format!("  warning: dot update already running (pid {})", owner.pid);
-                    if !cron {
-                        log.warn(warn_sink, &message);
-                    }
-                    return Err(Error::LockBusy { message });
+                    return Err(busy(format!(
+                        "  warning: dot update already running (pid {})",
+                        owner.pid
+                    )));
                 }
                 OwnerActivity::Stale => {}
                 OwnerActivity::Interrupted => {
@@ -753,22 +794,30 @@ pub fn acquire(
                 }
             }
         } else if is_initializing(&lock_dir) {
-            let message = "  warning: dot update lock is initializing".to_string();
-            if !cron {
-                log.warn(warn_sink, &message);
+            return Err(busy(
+                "  warning: dot update lock is initializing".to_string(),
+            ));
+        } else if std::fs::symlink_metadata(owner_file(&lock_dir)).is_err() {
+            // Its run was killed before it wrote its record. Removing the
+            // directory by name could hit the new one of a faster run, so it
+            // is taken as it is.
+            let Some(old) = leftovers(&lock_dir) else {
+                return Err(busy(running()));
+            };
+            let Some(guard) = take(&lock_dir, &start)? else {
+                return Err(busy(running()));
+            };
+            for path in old {
+                let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
             }
-            return Err(Error::LockBusy { message });
+            return Ok(guard);
         }
 
-        if !reclaim_stale(&lock_dir) {
-            return Err(Error::LockBusy {
-                message: "  warning: dot update already running".to_string(),
-            });
+        if !reclaim_stale(&lock_dir, judged.as_ref()) {
+            return Err(busy(running()));
         }
     }
-    Err(Error::LockBusy {
-        message: "  warning: dot update already running".to_string(),
-    })
+    Err(busy(running()))
 }
 
 #[cfg(test)]
@@ -1050,6 +1099,180 @@ mod tests {
             0o755,
             "refusal must not chmod the symlink target"
         );
+    }
+
+    fn record(pid: u32, token: &str) -> Owner {
+        Owner {
+            pid,
+            start: "proc:1".to_string(),
+            token: token.to_string(),
+        }
+    }
+
+    /// A lock directory with this owner record.
+    fn lock_of(root: &Path, owner: &Owner) -> PathBuf {
+        let lock_dir = root.join("lock");
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        std::fs::write(owner_file(&lock_dir), format_owner(owner)).unwrap();
+        lock_dir
+    }
+
+    fn names(lock_dir: &Path) -> Vec<String> {
+        std::fs::read_dir(lock_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_lock_taken_over_since_the_judgement_is_not_reclaimed() {
+        let root = dot_test_support::TempDir::new("lock-taken-over").unwrap();
+        let (dead, next) = (record(1 << 30, "dead"), record(std::process::id(), "next"));
+        let lock_dir = lock_of(root.path(), &next);
+        assert!(!reclaim_stale(&lock_dir, Some(&dead)));
+        assert!(!reclaim_stale(&lock_dir, None));
+        assert_eq!(read_owner(&lock_dir), Some(next));
+    }
+
+    #[test]
+    fn a_record_claimed_by_mistake_goes_back() {
+        // The takeover comes after the first look, right before the claim.
+        let root = dot_test_support::TempDir::new("lock-claimed").unwrap();
+        let (dead, next) = (record(1 << 30, "dead"), record(std::process::id(), "next"));
+        let lock_dir = lock_of(root.path(), &next);
+        assert_eq!(claim_judged(&owner_file(&lock_dir), Some(&dead)), None);
+        assert_eq!(read_owner(&lock_dir), Some(next));
+        assert_eq!(names(&lock_dir).len(), 1, "a claim was left behind");
+    }
+
+    #[test]
+    fn a_new_lock_without_a_record_is_not_reclaimed() {
+        let root = dot_test_support::TempDir::new("lock-new").unwrap();
+        let lock_dir = root.path().join("lock");
+        std::fs::create_dir(&lock_dir).unwrap();
+        assert!(!reclaim_stale(&lock_dir, None));
+        assert!(lock_dir.is_dir());
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_reclaimed_is_reported_except_to_cron() {
+        let state = dot_test_support::TempDir::new("lock-foreign").unwrap();
+        std::fs::create_dir_all(state.path().join("dot")).unwrap();
+        let lock_dir = lock_path(state.path());
+        std::fs::create_dir(&lock_dir).unwrap();
+        std::fs::write(lock_dir.join("foreign"), "").unwrap();
+        age(&lock_dir);
+        for (cron, said) in [
+            (false, "  warning: dot update already running\n"),
+            (true, ""),
+        ] {
+            let mut sink = Vec::new();
+            assert!(matches!(
+                acquire(state.path(), cron, &test_log(), None, &mut sink),
+                Err(Error::LockBusy { .. })
+            ));
+            assert_eq!(String::from_utf8(sink).unwrap(), said, "cron {cron}");
+        }
+    }
+
+    #[test]
+    fn what_killed_reclaimers_left_does_not_block_the_lock() {
+        let state = dot_test_support::TempDir::new("lock-leftovers").unwrap();
+        std::fs::create_dir_all(state.path().join("dot")).unwrap();
+        let lock_dir = lock_path(state.path());
+        std::fs::create_dir(&lock_dir).unwrap();
+        std::fs::write(lock_dir.join(format!("{CLAIM_PREFIX}1.2.3")), "old").unwrap();
+        std::fs::create_dir(lock_dir.join(GUARD_DIR_NAME)).unwrap();
+        age(&lock_dir);
+        let guard = acquire(state.path(), false, &test_log(), None, &mut Vec::new()).unwrap();
+        assert_eq!(names(&lock_dir), ["owner"]);
+        assert!(guard.release(&test_log(), &mut Vec::new()));
+        assert!(!lock_dir.exists());
+    }
+
+    #[test]
+    fn a_damaged_record_is_reclaimed_once_it_is_old() {
+        let root = dot_test_support::TempDir::new("lock-damaged").unwrap();
+        let lock_dir = root.path().join("lock");
+        std::fs::create_dir(&lock_dir).unwrap();
+        std::fs::write(owner_file(&lock_dir), "pid").unwrap();
+        // The directory can be old while a run writes its record.
+        age(&lock_dir);
+        assert!(!reclaim_stale(&lock_dir, None));
+        assert!(owner_file(&lock_dir).exists());
+        age(&owner_file(&lock_dir));
+        assert!(reclaim_stale(&lock_dir, None));
+        assert!(!lock_dir.exists());
+    }
+
+    #[test]
+    fn a_run_that_stood_still_before_its_record_has_lost_the_lock() {
+        let state = dot_test_support::TempDir::new("lock-stood-still").unwrap();
+        let lock_dir = lock_path(state.path());
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        let path = owner_file(&lock_dir);
+        let (slow, file) = (record(1, "slow"), std::fs::File::create(&path).unwrap());
+        age(&path);
+        age(&lock_dir);
+        let guard = acquire(state.path(), false, &test_log(), None, &mut Vec::new()).unwrap();
+        fill_owner(file, &slow).unwrap();
+        assert!(!holds(&lock_dir, &slow));
+        assert!(guard.is_current());
+    }
+
+    /// Make a file or directory look long untouched.
+    fn age(path: &Path) {
+        std::fs::File::open(path)
+            .and_then(|file| file.set_modified(std::time::UNIX_EPOCH))
+            .unwrap();
+        assert!(!is_initializing(path));
+    }
+
+    #[test]
+    fn a_dead_owners_lock_goes_to_one_run_only() {
+        contend(|lock_dir, round| {
+            let dead = record(1 << 30, &format!("dead-{round}"));
+            std::fs::write(owner_file(lock_dir), format_owner(&dead)).unwrap();
+        });
+    }
+
+    #[test]
+    fn an_old_lock_without_a_record_goes_to_one_run_only() {
+        contend(|lock_dir, _| age(lock_dir));
+    }
+
+    /// Several runs want a lock that `abandon` made look left behind.
+    fn contend(abandon: impl Fn(&Path, u32)) {
+        use std::sync::atomic::AtomicUsize;
+
+        let root = dot_test_support::TempDir::new("lock-contenders").unwrap();
+        let state = root.path();
+        for round in 0..20 {
+            std::fs::create_dir_all(state.join("dot")).unwrap();
+            let lock_dir = lock_path(state);
+            std::fs::create_dir(&lock_dir).unwrap();
+            abandon(&lock_dir, round);
+            let (holding, taken) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        start.wait();
+                        let mut sink = Vec::new();
+                        let Ok(guard) = acquire(state, true, &test_log(), None, &mut sink) else {
+                            return;
+                        };
+                        taken.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(holding.fetch_add(1, Ordering::SeqCst), 0, "two holders");
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        assert!(guard.is_current(), "the lock was taken from its holder");
+                        holding.fetch_sub(1, Ordering::SeqCst);
+                        assert!(guard.release(&test_log(), &mut sink));
+                    });
+                }
+            });
+            assert!(taken.load(Ordering::SeqCst) >= 1, "nobody got the lock");
+        }
     }
 
     #[test]
