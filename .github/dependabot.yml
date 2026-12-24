@@ -12,3 +12,12 @@ updates:
     # consumer-ci/sync.sh instead of accepting an incomplete one-line bump.
     ignore:
       - dependency-name: "cgraf78/actions"
+
+  # Raises .github/rust-toolchain.toml, the release that CI installs as stable.
+  - package-ecosystem: "rust-toolchain"
+    directory: "/.github"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "07:00"
+      timezone: "America/Chicago"
