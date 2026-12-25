@@ -2237,7 +2237,13 @@ pub fn recover_replacement(
         return settled() && remove_optional(record);
     }
     if !replacement_transaction_safe(&transaction, euid) {
-        return false;
+        // Older versions made the new folder private in a second step, and could
+        // be killed before it. Nothing is parked in an empty folder, and
+        // `remove_dir` refuses any other.
+        return std::fs::symlink_metadata(&transaction).is_ok_and(|meta| meta.uid() == euid)
+            && settled()
+            && std::fs::remove_dir(&transaction).is_ok()
+            && remove_optional(record);
     }
     let next = transaction.join("next");
     if any_presence(&next) {

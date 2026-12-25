@@ -793,6 +793,42 @@ fn log_detail_names_each_failing_item_once_without_its_output() {
 }
 
 #[test]
+fn log_detail_tells_why_a_pull_failed_and_nothing_else() {
+    let mut failures = update_status::Failures::default();
+    failures.push_pull("dotfiles", Some("fatal: no\tway \u{1b}[31mto\u{1b}[0m it"));
+    failures.push_pull("silent", None);
+    failures.push(update_status::STAGE_CONFIGS, "dotfiles", "a line of output");
+    assert_eq!(
+        failures.log_detail(),
+        "repos:dotfiles (fatal: no way to it), configs:dotfiles, repos:silent"
+    );
+    let details: Vec<&str> = failures
+        .items()
+        .iter()
+        .map(|item| item.detail.as_str())
+        .collect();
+    assert_eq!(
+        details,
+        [
+            "pull failed: fatal: no way to it",
+            "pull failed",
+            "a line of output"
+        ]
+    );
+
+    // A token in an address stays out, and a long reason is cut.
+    let mut secret = update_status::Failures::default();
+    let made_up = format!(
+        "fatal: https://user:made-up-token@example.com/ {}",
+        "x".repeat(500)
+    );
+    secret.push_pull("dotfiles", Some(&made_up));
+    let line = secret.log_detail();
+    assert!(!line.contains("made-up-token"), "{line}");
+    assert!(line.len() < 160, "{line}");
+}
+
+#[test]
 fn degraded_detail_names_items_and_keeps_a_stage_without_any() {
     let degraded = |config, tools, prune| update_status::Degraded {
         config,

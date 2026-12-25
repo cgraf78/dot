@@ -242,6 +242,9 @@ fn recover_replacement_converges_settled_parked_and_linked_crash_states() {
         "previous-mismatch",
         "parent-changed",
         "transaction-unsafe",
+        "transaction-open-empty",
+        "transaction-open-empty-mismatch",
+        "transaction-open-filled",
         "next-wrong",
         "bad-record",
         "stale-transaction-cleanup",
@@ -296,6 +299,28 @@ fn recover_replacement_converges_settled_parked_and_linked_crash_states() {
                 private_dir(&fixture.transaction);
                 stage(&fixture.transaction, "stray", b"x");
             }
+            // An older version was killed before it made the folder private.
+            "transaction-open-empty" | "transaction-open-empty-mismatch" => {
+                std::fs::create_dir(&fixture.transaction).unwrap();
+                std::fs::set_permissions(
+                    &fixture.transaction,
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+                if case == "transaction-open-empty-mismatch" {
+                    std::fs::write(&fixture.physical, b"new").unwrap();
+                }
+            }
+            "transaction-open-filled" => {
+                private_dir(&fixture.transaction);
+                std::os::unix::fs::symlink("want-target", fixture.transaction.join("next"))
+                    .unwrap();
+                std::fs::set_permissions(
+                    &fixture.transaction,
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
             "next-wrong" => {
                 private_dir(&fixture.transaction);
                 std::os::unix::fs::symlink("other", fixture.transaction.join("next")).unwrap();
@@ -338,12 +363,15 @@ fn recover_replacement_converges_settled_parked_and_linked_crash_states() {
                 | "converged-link"
                 | "diverted-link"
                 | "stale-transaction-cleanup"
+                | "transaction-open-empty"
                 | "link-cleanup"
         );
         assert_eq!(ok, expected_ok, "{case}");
         assert_eq!(fixture.record.exists(), !expected_ok, "record {case}");
         if expected_ok {
             assert!(!fixture.transaction.exists(), "transaction {case}");
+        } else if case.starts_with("transaction-") {
+            assert!(fixture.transaction.exists(), "transaction {case}");
         }
         let expected_state = match case {
             "settled-no-transaction"
@@ -351,7 +379,7 @@ fn recover_replacement_converges_settled_parked_and_linked_crash_states() {
             | "diverted-link"
             | "stale-transaction-cleanup" => "file:old",
             "converged-link" | "link-cleanup" | "link-no-transaction" => "link:want-target",
-            "settled-mismatch" => "file:new",
+            "settled-mismatch" | "transaction-open-empty-mismatch" => "file:new",
             "previous-mismatch" => "absent",
             _ => "file:old",
         };

@@ -6667,9 +6667,10 @@ fn assert_base_pull_failure_skips_cron_prune(name: &str, mode: Option<&str>) {
         dot::update_status::update_log_path(&fixture.state).exists(),
         "no cron outcome recorded: {cron:?}"
     );
-    assert_eq!(
-        last_cron_outcome(&fixture),
-        ["fail", "update", "repos:dotfiles"]
+    let outcome = last_cron_outcome(&fixture).join(" ");
+    assert!(
+        outcome.starts_with("fail update repos:dotfiles (fatal: "),
+        "{outcome}"
     );
     assert!(!dot::update_status::last_success_path(&fixture.state).exists());
     assert!(!dot::update_status::last_converged_path(&fixture.state).exists());
@@ -6816,12 +6817,13 @@ fn cron_sync_failure_stays_a_failed_outcome_without_convergence() {
         .output()
         .expect("cron update with sync failure");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_eq!(
-        last_cron_outcome(&fixture),
-        ["fail", "update", "repos:broken"]
+    // The overlay whose pull failed is named with the reason, not just the stage.
+    let outcome = last_cron_outcome(&fixture).join(" ");
+    assert!(
+        outcome.starts_with("fail update repos:broken (fatal: "),
+        "{outcome}"
     );
     assert_eq!(converged_stages(&fixture), None);
-    // The overlay whose pull failed is named, not just the stage.
     let items = last_failure_items(&fixture);
     assert_eq!(
         items.first().map(|item| (item.0.as_str(), item.1.as_str())),

@@ -29,9 +29,11 @@
 //! shell: [`pull_all`] covers the no-replacement common path where
 //! it succeeds silently (every differential row).
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 
@@ -48,6 +50,9 @@ use crate::repos_pull_overlay::{PullOverlayInputs, PullOverlayOutcome, pull_over
 use crate::repos_pull_queries::CandidateEnv;
 use crate::repos_pull_support::{PullTally, overlay_active, record_status, result_prefix};
 use crate::temp::{MoveCache, MoveTool};
+
+/// Why the pull of a worker failed, by the worker's number.
+type WorkerReasons = Mutex<BTreeMap<i64, crate::pull_reason::Reason>>;
 
 /// Allocation counter behind [`alloc_result_dir`].
 static FLEET_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -224,6 +229,8 @@ pub struct PullOverlaysOutcome {
     pub done: i64,
     /// Shell return code (0, or 1 on worker-plumbing failure).
     pub rc: i32,
+    /// Overlay name and cause of each failed pull that has one.
+    pub reasons: Vec<(String, crate::pull_reason::Reason)>,
 }
 
 impl PullOverlaysOutcome {
@@ -231,6 +238,14 @@ impl PullOverlaysOutcome {
     /// back from the [`record_status`] summary lines this module writes.
     pub fn failed_names(&self) -> impl Iterator<Item = &str> {
         self.names_with("failed")
+    }
+
+    /// Why the pull of overlay `name` failed, when that is known.
+    pub fn reason(&self, name: &str) -> Option<&crate::pull_reason::Reason> {
+        self.reasons
+            .iter()
+            .find(|(failed, _)| failed == name)
+            .map(|(_, reason)| reason)
     }
 
     /// Names of the overlays skipped because their upstream cannot be read.
@@ -320,11 +335,13 @@ fn overlay_inputs<'a>(
 /// the system temp dir, `None` when nothing is creatable — the
 /// shell's failed `_dot_cleanup_mktemp -d` plus serial fallback.
 fn alloc_result_dir(root: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt as _;
     for _ in 0..100 {
         let serial = FLEET_COUNTER.fetch_add(1, Ordering::Relaxed);
         let leaf = format!("dot.{}.{serial:016x}", std::process::id());
         let candidate = root.join(leaf);
-        match std::fs::create_dir(&candidate) {
+        // Private: Git repeats an address with its credentials in a log.
+        match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
             Ok(()) => return Some(candidate),
             Err(_) => continue,
         }
@@ -421,6 +438,7 @@ pub fn pull_overlays_serial(
     let mut done = progress_number(inputs.progress_done);
     let mut tally = PullTally::default();
     let mut summaries: Vec<String> = Vec::new();
+    let mut reasons = Vec::new();
     for entry in &active {
         done += 1;
         // The shell gates on `DOT_UI_TOTAL > 0` and `DOT_VERBOSE ==
@@ -454,6 +472,9 @@ pub fn pull_overlays_serial(
         if let Some(line) = record_status(entry.name, status, &mut tally) {
             summaries.push(line);
         }
+        if let Some(reason) = outcome.reason {
+            reasons.push((entry.name.to_string(), reason));
+        }
     }
     let reply = join_summaries(&summaries);
     PullOverlaysOutcome {
@@ -462,6 +483,7 @@ pub fn pull_overlays_serial(
         reply,
         done,
         rc: 0,
+        reasons,
     }
 }
 
@@ -538,6 +560,7 @@ fn run_chunk(
     stage: &mut Stage,
     out: &mut dyn Write,
     beat: &mut Heartbeat,
+    reasons: &WorkerReasons,
 ) {
     let host_git = crate::init_client_identity::carry_host_git();
     // A required overlay's fetch may ask on the terminal (an SSH passphrase
@@ -644,6 +667,11 @@ fn run_chunk(
                     Ok(outcome) => {
                         drop(out_file);
                         drop(err_file);
+                        if let Some(reason) = outcome.reason {
+                            let mut reasons =
+                                reasons.lock().unwrap_or_else(|held| held.into_inner());
+                            reasons.insert(idx, reason);
+                        }
                         let _ = std::fs::write(&rc_path, outcome.rc.to_string());
                         let _ = std::fs::write(&status_path, outcome.status.as_str());
                     }
@@ -722,6 +750,7 @@ fn fan_out(
             reply: String::new(),
             done,
             rc: 0,
+            reasons: Vec::new(),
         };
     }
     let Some(result_dir) = alloc_result_dir(scratch_root) else {
@@ -756,6 +785,7 @@ fn fan_out(
     // worker at a time; chunks keep at most `bound` in flight with
     // the same ordered replay and the same cap).
     let mut base_idx: i64 = 0;
+    let worker_reasons = WorkerReasons::default();
     for chunk in active.chunks(bound) {
         run_chunk(
             chunk,
@@ -766,9 +796,13 @@ fn fan_out(
             stage,
             out,
             &mut beat,
+            &worker_reasons,
         );
         base_idx += chunk.len() as i64;
     }
+    let mut worker_reasons = worker_reasons
+        .into_inner()
+        .unwrap_or_else(|held| held.into_inner());
     // Ordered replay: collect non-empty logs plus structured
     // statuses first, then emit once. Buffering keeps the
     // plumbing-failure path (missing rc/status files, like the
@@ -776,6 +810,7 @@ fn fan_out(
     // double-printing what the loop already emitted.
     let mut tally = PullTally::default();
     let mut summaries: Vec<String> = Vec::new();
+    let mut reasons = Vec::new();
     let mut ordered_logs: Vec<Vec<u8>> = Vec::with_capacity(active.len());
     let mut plumbing_failed = false;
     for (position, entry) in active.iter().enumerate() {
@@ -809,6 +844,9 @@ fn fan_out(
         if let Some(line) = record_status(entry.name, &status, &mut tally) {
             summaries.push(line);
         }
+        if let Some(reason) = worker_reasons.remove(&idx) {
+            reasons.push((entry.name.to_string(), reason));
+        }
     }
     if plumbing_failed {
         drain_result_dir(&result_dir, out);
@@ -819,6 +857,7 @@ fn fan_out(
             reply,
             done: final_done,
             rc: 1,
+            reasons,
         };
     }
     for bytes in &ordered_logs {
@@ -832,6 +871,7 @@ fn fan_out(
         reply,
         done: final_done,
         rc: 0,
+        reasons,
     }
 }
 
@@ -939,9 +979,8 @@ pub struct PullAllOutcome {
     pub skipped: i64,
     /// True when the stage finish stays deferred.
     pub deferred: bool,
-    /// What is wrong with the config of the base's new commit, when that is
-    /// why the base failed.
-    pub config_problem: Option<String>,
+    /// Why the base failed, when it did.
+    pub base_reason: Option<crate::pull_reason::Reason>,
     /// Why the base was skipped, when it was.
     pub base_skip: Option<crate::repos_pull::SkipReason>,
 }
@@ -1186,7 +1225,7 @@ pub fn pull_all(
             failed,
             skipped,
             deferred: true,
-            config_problem: base_outcome.config_problem,
+            base_reason: base_outcome.reason,
             base_skip: base_outcome.skip,
         };
     }
@@ -1236,7 +1275,7 @@ pub fn pull_all(
         failed,
         skipped,
         deferred: false,
-        config_problem: base_outcome.config_problem,
+        base_reason: base_outcome.reason,
         base_skip: base_outcome.skip,
     }
 }
@@ -1294,6 +1333,7 @@ mod tests {
             status: crate::repos_pull_overlay::PullOverlayStatus::Current,
             rc: 0,
             live_active: false,
+            reason: None,
         }
     }
 
@@ -1409,6 +1449,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_the_user_can_read_what_workers_leave() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scope = dot_test_support::TempDir::new("fleet-private").unwrap();
+        let dir = alloc_result_dir(scope.path()).unwrap();
+        let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
     /// Test pull: logs one line and reports current for every overlay.
     fn pull_current(
         inputs: &PullOverlayInputs<'_>,
@@ -1421,6 +1470,7 @@ mod tests {
             status: crate::repos_pull_overlay::PullOverlayStatus::Current,
             rc: 0,
             live_active: false,
+            reason: None,
         }
     }
 

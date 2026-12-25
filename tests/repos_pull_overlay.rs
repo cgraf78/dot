@@ -373,12 +373,11 @@ fn a_recorded_conflict_is_not_replayed_until_a_side_moves() {
     commit(&diverged.overlay, "local");
     stage(&diverged.origin, "home/overlay.txt", b"remote\n");
     commit(&diverged.origin, "remote");
+    let first = diverged.pull(&diverged.origin_text, false, None, false).0;
+    assert_eq!(first.status, PullOverlayStatus::Failed);
     assert_eq!(
-        diverged
-            .pull(&diverged.origin_text, false, None, false)
-            .0
-            .status,
-        PullOverlayStatus::Failed
+        first.reason.expect("reason").text,
+        "CONFLICT (content): Merge conflict in home/overlay.txt"
     );
     let aborts = || {
         let output = dot_test_support::git()

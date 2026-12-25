@@ -495,6 +495,11 @@ impl EngineInputs<'_> {
         self.failures.borrow_mut().push(stage, name, detail);
     }
 
+    /// Record that the pull of repository `name` failed, and why if known.
+    fn fail_pull(&self, name: &str, reason: Option<&str>) {
+        self.failures.borrow_mut().push_pull(name, reason);
+    }
+
     /// [`EngineInputs::fail`] unless `stage` already has an item: a stage
     /// that failed for a reason recorded deeper down keeps that reason, and
     /// one that did not still names itself.
@@ -796,6 +801,8 @@ struct Agg {
     failed: i64,
     skipped: i64,
     changed_items: Vec<u8>,
+    /// Plain words for each failed pull, or `None` where there are none.
+    causes: Vec<Option<&'static str>>,
 }
 
 impl Agg {
@@ -806,6 +813,7 @@ impl Agg {
             failed: 0,
             skipped: 0,
             changed_items: Vec::new(),
+            causes: Vec::new(),
         }
     }
 
@@ -824,6 +832,11 @@ impl Agg {
             failed: outcome.failed,
             skipped: outcome.skipped,
             changed_items,
+            causes: outcome
+                .base_reason
+                .iter()
+                .map(|reason| reason.short)
+                .collect(),
         }
     }
 
@@ -842,6 +855,17 @@ impl Agg {
             self.changed_items
                 .extend_from_slice(tally.changed_items.as_bytes());
         }
+        self.causes.extend(
+            outcome
+                .failed_names()
+                .map(|name| outcome.reason(name).and_then(|reason| reason.short)),
+        );
+    }
+
+    /// The plain words for the failed pulls, if one cause fits all of them.
+    fn cause(&self) -> Option<&'static str> {
+        let first = *self.causes.first()?;
+        first.filter(|_| self.causes.iter().all(|cause| *cause == first))
     }
 
     /// Merge a phase aggregate into this one.
@@ -856,6 +880,7 @@ impl Agg {
             }
             self.changed_items.extend_from_slice(&other.changed_items);
         }
+        self.causes.extend(&other.causes);
     }
 
     /// The single deferred close
@@ -1078,15 +1103,11 @@ pub fn sync_repos(
         fail_for_edits(inputs, "dotfiles", &prefix);
     }
     if outcome.rc != 0 || outcome.failed > 0 {
-        // This pull covers only the base (no overlays yet), and apart from a
-        // refused config the pull lanes report no reason beyond their stderr
-        // warning.
-        let detail = match &outcome.config_problem {
-            Some(problem) => format!("pull failed: {problem}"),
-            None => "pull failed".to_string(),
-        };
-        inputs.fail(crate::update_status::STAGE_REPOS, "dotfiles", &detail);
-        let close = Agg::base(&outcome).close(stage, "1", inputs.dot_verbose, None);
+        // This pull covers only the base (no overlays yet).
+        let reason = outcome.base_reason.as_ref();
+        inputs.fail_pull("dotfiles", reason.map(|reason| reason.text.as_str()));
+        let agg = Agg::base(&outcome);
+        let close = agg.close(stage, "1", inputs.dot_verbose, agg.cause());
         let _ = out.write_all(&close);
         restore_generation(inputs, base, &snapshot, &[], err);
         return SyncDone {
@@ -1165,7 +1186,12 @@ fn sync_tail(
             "overlay or profile resolution failed",
         );
         if close_active {
-            let close = agg.close(stage, "1", inputs.dot_verbose, conv.reason.as_deref());
+            // Beside failed repositories, only their own cause may stand.
+            let reason = match agg.failed {
+                0 => conv.reason.as_deref(),
+                _ => agg.cause(),
+            };
+            let close = agg.close(stage, "1", inputs.dot_verbose, reason);
             let _ = io.out.write_all(&close);
         }
         if let (Some(base), Some(snapshot)) = (base, snapshot.as_ref()) {
@@ -1327,7 +1353,10 @@ fn pull_overlays_only(
     // Every overlay pull of a converge phase passes through here, so this
     // is the one place that names the repositories that failed.
     for name in outcome.failed_names() {
-        inputs.fail(crate::update_status::STAGE_REPOS, name, "pull failed");
+        inputs.fail_pull(
+            name,
+            outcome.reason(name).map(|reason| reason.text.as_str()),
+        );
     }
     for name in outcome.lost_upstream_names() {
         inputs.fail(
@@ -4284,6 +4313,21 @@ fn quarantine_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_cause_is_named_only_when_it_fits_all_failed_pulls() {
+        let cause = |causes: &[Option<&'static str>]| {
+            let mut agg = Agg::zero();
+            agg.causes = causes.to_vec();
+            agg.cause()
+        };
+        assert_eq!(cause(&[]), None);
+        assert_eq!(cause(&[None]), None);
+        assert_eq!(cause(&[Some("a"), Some("a")]), Some("a"));
+        assert_eq!(cause(&[Some("a"), Some("b")]), None);
+        assert_eq!(cause(&[Some("a"), None]), None);
+        assert_eq!(cause(&[None, Some("a")]), None);
+    }
 
     #[test]
     fn a_path_below_home_is_named_as_git_names_it() {

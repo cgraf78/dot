@@ -15,11 +15,13 @@ use std::path::Path;
 use crate::log::{Log, is_quiet};
 use crate::overlays::{effective_url, is_worktree};
 use crate::progress_ui::Palette;
+use crate::pull_reason::Reason;
 use crate::repos_base::Base;
 use crate::repos_config::{has_upstream, origin_matches};
 use crate::repos_overlays::{DestinationInputs, QuarantineInputs};
 use crate::repos_pull::{
-    IndexCheck, PullRepoInputs, RebaseGuard, StrandedHead, check_index, pull_repo,
+    CANDIDATE, FOLDERS, IndexCheck, LOCAL_GENERATION, MOVED, NO_FETCH, NO_UPSTREAM, NOT_NORMALIZED,
+    PullRepoInputs, REPEATED, RebaseGuard, StrandedHead, UNABORTED, check_index, pull_repo,
     repeated_failure, stranded_head, unaborted,
 };
 use crate::repos_pull_clone::{CloneOverlayInputs, clone_overlay_staged};
@@ -30,6 +32,9 @@ use crate::repos_pull_queries::{
 };
 use crate::repos_pull_support::{OriginMismatch, origin_mismatch, prepare_overlay_upstream};
 use crate::temp::{MoveCache, MoveTool, read_umask};
+
+const NO_CLONE: &str = "git clone failed";
+const NO_WORKTREE: &str = "its path exists but is not a Git worktree";
 
 /// `_pull_overlay` outcome status (`REPLY_STATUS`). `Empty` is the
 /// shell's `REPLY_STATUS=""`: a quiet optional clone failure, a
@@ -82,6 +87,8 @@ pub struct PullOverlayOutcome {
     pub rc: i32,
     /// The `_ui_clear_live` flag after the last status row.
     pub live_active: bool,
+    /// Why a `Failed` pull failed (`None` otherwise).
+    pub reason: Option<Reason>,
 }
 
 /// Inputs for [`pull_overlay`]: the overlay identity, the raw UI
@@ -241,15 +248,15 @@ fn emit_fetch_output(
 }
 
 /// The staged clone with both streams discarded, like the shell's
-/// `>/dev/null 2>&1` redirect. An unreadable umask fails the clone
-/// like any other staging failure.
+/// `>/dev/null 2>&1` redirect. A failure says what they named. An
+/// unreadable umask fails the clone like any other staging failure.
 fn clone_suppressed(
     inputs: &PullOverlayInputs<'_>,
     effective: &str,
     moves: &mut MoveCache,
-) -> bool {
+) -> Result<(), Reason> {
     let Ok(mask) = read_umask().map(crate::startup::ensure_umask_ceiling) else {
-        return false;
+        return Err(Reason::new(NO_CLONE));
     };
     let clone_inputs = CloneOverlayInputs {
         url: effective,
@@ -258,8 +265,11 @@ fn clone_suppressed(
         mask,
         log: inputs.log,
     };
-    let mut sink = Vec::new();
-    clone_overlay_staged(&clone_inputs, moves, &mut sink)
+    let mut said = Vec::new();
+    if clone_overlay_staged(&clone_inputs, moves, &mut said) {
+        return Ok(());
+    }
+    Err(Reason::from_git(&String::from_utf8_lossy(&said), NO_CLONE))
 }
 
 /// `_pull_overlay`: clone a missing checkout or pull an existing
@@ -285,6 +295,11 @@ pub fn pull_overlay(
         status,
         rc: 0,
         live_active,
+        reason: None,
+    };
+    let failed = |reason: Reason, live_active: bool| PullOverlayOutcome {
+        reason: Some(reason),
+        ..done(PullOverlayStatus::Failed, live_active)
     };
     let effective = effective_url(inputs.url, inputs.home);
     let prefix = [OsString::from("-C"), OsString::from(inputs.path)];
@@ -294,7 +309,7 @@ pub fn pull_overlay(
     // and a missing checkout always attempts the staged clone.
     if Path::new(inputs.path).symlink_metadata().is_err() {
         if inputs.optional {
-            if clone_suppressed(inputs, &effective, moves) {
+            if clone_suppressed(inputs, &effective, moves).is_ok() {
                 return done(PullOverlayStatus::Cloned, live);
             }
             return done(PullOverlayStatus::Empty, live);
@@ -316,7 +331,7 @@ pub fn pull_overlay(
                 .log
                 .log_header(out, &format!("==> Cloning {name} dotfiles..."));
         }
-        if !clone_suppressed(inputs, &effective, moves) {
+        if let Err(reason) = clone_suppressed(inputs, &effective, moves) {
             if counted {
                 live = ui_row(
                     inputs.palette,
@@ -333,7 +348,7 @@ pub fn pull_overlay(
                     &format!("  warning: {name} dotfiles clone failed"),
                 );
             }
-            return done(PullOverlayStatus::Failed, live);
+            return failed(reason, live);
         }
         if counted && verbose {
             live = ui_row(
@@ -372,7 +387,7 @@ pub fn pull_overlay(
                 ),
             );
         }
-        return done(PullOverlayStatus::Failed, live);
+        return failed(Reason::new(NO_WORKTREE), live);
     }
 
     let (matched, actual) = origin_matches(Path::new(inputs.path), &effective);
@@ -392,7 +407,7 @@ pub fn pull_overlay(
         );
         let _ = out.write_all(&rows);
         let _ = warnings.write_all(&errs);
-        return done(PullOverlayStatus::Failed, next);
+        return failed(Reason::new("its origin is not the configured one"), next);
     }
 
     // A checkout without `@{u}`: dot's own interrupted rebase is
@@ -418,7 +433,7 @@ pub fn pull_overlay(
                 );
             }
             if stranded.fails() {
-                return done(PullOverlayStatus::Failed, live);
+                return failed(Reason::new(UNABORTED), live);
             }
             if lost {
                 return done(PullOverlayStatus::LostUpstream, live);
@@ -474,7 +489,7 @@ pub fn pull_overlay(
                     warnings,
                 );
             }
-            return done(PullOverlayStatus::Failed, live);
+            return failed(Reason::new(unmerged.reason()), live);
         }
     }
     // The fetch's own diagnostics are held until the outcome is known, so
@@ -492,7 +507,7 @@ pub fn pull_overlay(
             emit_fetch_output(inputs, &fetch_output, true, warnings);
             upstream
         }
-        Err(_) => {
+        Err(problem) => {
             if inputs.optional {
                 emit_fetch_output(inputs, &fetch_output, true, warnings);
                 return done(PullOverlayStatus::Empty, live);
@@ -513,7 +528,11 @@ pub fn pull_overlay(
                     .warn(warnings, &format!("  warning: {name} dotfiles pull failed"));
             }
             emit_fetch_output(inputs, &fetch_output, counted && quiet, warnings);
-            return done(PullOverlayStatus::Failed, live);
+            let reason = match problem {
+                1 => Reason::new(NO_UPSTREAM),
+                _ => Reason::from_git(&String::from_utf8_lossy(&fetch_output), NO_FETCH),
+            };
+            return failed(reason, live);
         }
     };
     settle_interrupted(&prefix, &upstream);
@@ -537,7 +556,7 @@ pub fn pull_overlay(
                     "  warning: {name} overlay local generation failed validation or changed during synchronization"
                 ),
             );
-            return done(PullOverlayStatus::Failed, live);
+            return failed(Reason::new(LOCAL_GENERATION), live);
         }
     }
     if !validate_candidate_tree(
@@ -555,21 +574,21 @@ pub fn pull_overlay(
             warnings,
             &format!("  warning: {name} overlay candidate failed reserved-path validation"),
         );
-        return done(PullOverlayStatus::Failed, live);
+        return failed(Reason::new(CANDIDATE), live);
     }
     // In-memory `identity\trelative` text, not a temp file: nothing to
     // release, and it must never reach a path API (see `pull_base`).
     let snapshot =
         match snapshot_updated_path_parents(&prefix, inputs.path, &head_before, &upstream) {
             Some(snapshot) => snapshot,
-            None => return done(PullOverlayStatus::Failed, live),
+            None => return failed(Reason::new(FOLDERS), live),
         };
     if !repo_head_is(&prefix, &head_before) {
         inputs.log.warn(
             warnings,
             &format!("  warning: {name} overlay changed during synchronization"),
         );
-        return done(PullOverlayStatus::Failed, live);
+        return failed(Reason::new(MOVED), live);
     }
 
     // The prefix carries `-C <path>`; the pull command supplies the
@@ -626,7 +645,7 @@ pub fn pull_overlay(
         }
         edits.prepare(&prefix, &upstream);
         rebase.begin();
-        if pull_repo(&repo_inputs, moves, out, warnings) != 0 {
+        if pull_repo(&repo_inputs, moves, out, warnings).is_err() {
             // A rebase of its own left in progress is not an access
             // problem: surface it (with the command for this checkout)
             // instead of hiding it behind the quiet empty status.
@@ -640,7 +659,7 @@ pub fn pull_overlay(
                     out,
                     warnings,
                 );
-                return done(PullOverlayStatus::Failed, live);
+                return failed(Reason::new(UNABORTED), live);
             }
             return done(PullOverlayStatus::Empty, live);
         }
@@ -665,7 +684,7 @@ pub fn pull_overlay(
                     )
                 });
             if !normalized {
-                return done(PullOverlayStatus::Failed, live);
+                return failed(Reason::new(NOT_NORMALIZED), live);
             }
             status = PullOverlayStatus::Changed;
         }
@@ -732,7 +751,7 @@ pub fn pull_overlay(
             out,
             warnings,
         );
-        return done(PullOverlayStatus::Failed, live);
+        return failed(Reason::new(REPEATED), live);
     }
     if edits.block() {
         return done(
@@ -742,7 +761,7 @@ pub fn pull_overlay(
     }
     edits.prepare(&prefix, &upstream);
     rebase.begin();
-    if pull_repo(&repo_inputs, moves, out, warnings) != 0 {
+    if let Err(reason) = pull_repo(&repo_inputs, moves, out, warnings) {
         if !rebase.abort_failed(&prefix) {
             inputs.log.warn(
                 warnings,
@@ -758,7 +777,7 @@ pub fn pull_overlay(
             out,
             warnings,
         );
-        return done(PullOverlayStatus::Failed, live);
+        return failed(reason, live);
     }
     rebase.succeeded();
     edits.settle(&prefix);
@@ -785,7 +804,7 @@ pub fn pull_overlay(
                 warnings,
                 &format!("  warning: {name} overlay mode normalization failed"),
             );
-            return done(PullOverlayStatus::Failed, live);
+            return failed(Reason::new(NOT_NORMALIZED), live);
         }
         if counted && verbose {
             live = ui_row(
