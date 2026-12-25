@@ -23,6 +23,17 @@ use crate::overlays::is_worktree;
 use crate::repos_base::{RepoKind, overlay_path_sync, run_git};
 use crate::repos_pull_support::{FETCH_LIMIT, FetchEnd, fetch_quietly, fetch_timeout_notice};
 
+/// Arguments of a diff that fails if a file differs, whatever the user has
+/// configured: an external tool would decide by its own status, and without the
+/// refresh a file that only has a new time counts as changed.
+const DIFF_CONTENT: [&str; 5] = [
+    "-c",
+    "diff.autoRefreshIndex=true",
+    "diff",
+    "--quiet",
+    "--no-ext-diff",
+];
+
 /// A quiet boolean git probe: success decides, output ignored.
 fn git_quiet_ok(prefix: &[OsString], args: &[&str]) -> bool {
     run_git(prefix, args).is_some_and(|output| output.status.success())
@@ -219,6 +230,9 @@ pub fn configured_upstream(prefix: &[OsString]) -> Option<String> {
 /// empty listing still runs one empty iteration (`<<<` always feeds
 /// a newline): hashing `"$worktree/"` fails, so clean trees refuse
 /// like the shell.
+///
+/// The caller then restores the files from the index, so a match also says that
+/// this loses nothing: see `is_restorable`.
 pub fn dirty_files_match_ref(worktree: &str, remote_ref: &str, prefix: &[OsString]) -> bool {
     let files = match run_git(prefix, &["diff-index", "--name-only", "HEAD"]) {
         Some(output) if output.status.success() => output.stdout,
@@ -244,7 +258,7 @@ pub fn dirty_files_match_ref(worktree: &str, remote_ref: &str, prefix: &[OsStrin
         );
         match (work, remote) {
             (Some(work), Some(remote)) if work.status.success() && remote.status.success() => {
-                if work.stdout != remote.stdout {
+                if work.stdout != remote.stdout || !is_restorable(prefix, remote_ref, file) {
                     return false;
                 }
             }
@@ -252,6 +266,28 @@ pub fn dirty_files_match_ref(worktree: &str, remote_ref: &str, prefix: &[OsStrin
         }
     }
     true
+}
+
+/// Whether `file`, whose content is that of `remote_ref`, can be restored from
+/// the index without losing an edit.
+///
+/// Its mode and type have to match as well: a file made executable, or replaced
+/// by a link to the same content, is an edit. And the index has to hold the
+/// version of the upstream, or the one that both sides started from. A staged
+/// one, or one from a commit that was not pushed, would overwrite the file,
+/// although the user has put it back since.
+fn is_restorable(prefix: &[OsString], remote_ref: &str, file: &str) -> bool {
+    let path = format!(":(top,literal){file}");
+    let same = |args: &[&str]| {
+        let args: Vec<&str> = args.iter().copied().chain(["--", &path]).collect();
+        git_quiet_ok(prefix, &args)
+    };
+    let indexed = |version: &str| same(&["diff-index", "--cached", "--quiet", version]);
+    same(&[&DIFF_CONTENT[..], &[remote_ref]].concat())
+        && (indexed(remote_ref)
+            || git_lines(prefix, &["merge-base", "HEAD", remote_ref])
+                .first()
+                .is_some_and(|base| indexed(base)))
 }
 
 /// `_dirty_files_match_remote`: the base repository's dirty files
@@ -276,7 +312,10 @@ pub fn normalize_dirty_files(prefix: &[OsString]) {
         if file.is_empty() {
             continue;
         }
-        if git_quiet_ok(prefix, &["diff", "--quiet", "--", file.as_str()]) {
+        if git_quiet_ok(
+            prefix,
+            &[&DIFF_CONTENT[..], &["--", file.as_str()]].concat(),
+        ) {
             let _ = run_git(prefix, &["checkout", "--", file.as_str()]);
         }
     }

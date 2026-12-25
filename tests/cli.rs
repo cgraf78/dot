@@ -2047,6 +2047,153 @@ fn a_bare_client_that_fetches_no_copies_learns_how_to() {
     assert!(home.path().join("new").exists());
 }
 
+/// What a user did to the tracked file `f` of a client: its path, and a `git`
+/// that runs in the client.
+#[cfg(unix)]
+type Edit = fn(&Path, &dyn Fn(&[&str]));
+
+/// Cron updates of a client in which `f` is `head`, with `edit` made, and with
+/// `news` as the upstream's next version, if any: the outcome, and `f` before
+/// and after as mode, link target or content.
+#[cfg(unix)]
+fn cron_with_edit(news: Option<&[u8]>, edit: Edit) -> (String, String, String) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (scope, home, state) = client_pulling("cli-cron-edit", &[("f", b"head\n")]);
+    let (code, stderr, _) = cron_update(&home, &state);
+    assert_eq!(code, Some(0), "{stderr}");
+    let file = home.path().join("f");
+    let git = |args: &[&str]| {
+        let done = dot_test_support::git()
+            .arg("--git-dir")
+            .arg(home.path().join(".dotfiles"))
+            .arg("--work-tree")
+            .arg(home.path())
+            .current_dir(home.path())
+            .args(args)
+            .status()
+            .expect("client git");
+        assert!(done.success(), "git {args:?}");
+    };
+    let look = || {
+        if let Ok(target) = std::fs::read_link(&file) {
+            return format!("-> {}", target.display());
+        }
+        let executable = file.metadata().expect("f").permissions().mode() & 0o100 != 0;
+        let content = std::fs::read_to_string(&file).expect("f");
+        format!("{}{}", if executable { "x " } else { "" }, content.trim())
+    };
+    edit(&file, &git);
+    if let Some(news) = news {
+        seed_advance(&scope.path().join("dotfiles-seed"), "f", news);
+    }
+    let before = look();
+    let (_, _, outcome) = cron_update(&home, &state);
+    (outcome, before, look())
+}
+
+#[cfg(unix)]
+fn write(path: &Path, content: &str) {
+    std::fs::write(path, content).expect("edit");
+}
+
+#[cfg(unix)]
+fn commit_all(git: &dyn Fn(&[&str])) {
+    // In the client's own config: an update that rebases the commit needs it too.
+    git(&["config", "user.name", "T"]);
+    git(&["config", "user.email", "t@e"]);
+    git(&["commit", "-qam", "mine"]);
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("edit");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cron_update_never_overwrites_an_edit() {
+    // The content of each is that of the upstream, so cron took it for its own.
+    let cases: [(&str, Option<&[u8]>, Edit); 7] = [
+        ("staged, then put back", None, |f, git| {
+            write(f, "staged\n");
+            git(&["add", "f"]);
+            write(f, "head\n");
+        }),
+        (
+            "staged, then the new version by hand",
+            Some(b"new\n"),
+            |f, git| {
+                write(f, "staged\n");
+                git(&["add", "f"]);
+                write(f, "new\n");
+            },
+        ),
+        ("committed, then put back", None, |f, git| {
+            write(f, "mine\n");
+            commit_all(git);
+            write(f, "head\n");
+        }),
+        ("removed from the index only", Some(b"new\n"), |f, git| {
+            write(f, "new\n");
+            git(&["rm", "-q", "--cached", "f"]);
+        }),
+        ("made executable", None, |f, _| make_executable(f)),
+        (
+            "the new version, made executable",
+            Some(b"new\n"),
+            |f, _| {
+                write(f, "new\n");
+                make_executable(f);
+            },
+        ),
+        ("a link to the new version", Some(b"new\n"), |f, _| {
+            write(&f.with_file_name("elsewhere"), "new\n");
+            std::fs::remove_file(f).expect("edit");
+            std::os::unix::fs::symlink("elsewhere", f).expect("edit");
+        }),
+    ];
+    for (label, news, edit) in cases {
+        let (outcome, before, after) = cron_with_edit(news, edit);
+        assert_eq!(after, before, "{label}: {outcome}");
+        assert_eq!(outcome, "skip dirty f", "{label}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cron_update_goes_on_when_the_new_version_is_there_already() {
+    let cases: [(&str, Edit); 4] = [
+        ("in the file", |f, _| write(f, "new\n")),
+        (
+            "in the file, beside an unpushed commit of another",
+            |f, git| {
+                write(&f.with_file_name("other"), "mine\n");
+                git(&["add", "other"]);
+                commit_all(git);
+                write(f, "new\n");
+            },
+        ),
+        ("in the file, no index refresh by diff", |f, git| {
+            git(&["config", "diff.autoRefreshIndex", "false"]);
+            write(f, "new\n");
+        }),
+        ("in the file and staged", |f, git| {
+            write(f, "new\n");
+            git(&["add", "f"]);
+        }),
+    ];
+    for (label, edit) in cases {
+        let (outcome, _, after) = cron_with_edit(Some(b"new\n"), edit);
+        assert_eq!(
+            (outcome.as_str(), after.as_str()),
+            ("ok update", "new"),
+            "{label}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn update_leaves_a_config_that_would_stop_every_command_upstream() {

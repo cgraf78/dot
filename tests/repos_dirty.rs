@@ -57,17 +57,12 @@ fn filetime_touch(path: &Path) {
         .set_modified(later)
         .expect("set mtime");
 }
+/// Give the upstream a new version of the file that the work tree has already,
+/// uncommitted. Returns that version.
 fn stage_listed_matching(work: &Path, upstream: &str) -> Vec<u8> {
-    let output = dot_test_support::git()
-        .arg("-C")
-        .arg(work)
-        .args(["show", &format!("{upstream}:tracked")])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .expect("show upstream file");
-    assert!(output.status.success());
-    std::fs::write(work.join("tracked"), b"v2\n").unwrap();
-    git(work, &["add", "tracked"]);
+    let branch = upstream.strip_prefix("origin/").expect("remote branch");
+    let news = b"v2\n";
+    std::fs::write(work.join("tracked"), news).unwrap();
     git(
         work,
         &[
@@ -76,13 +71,14 @@ fn stage_listed_matching(work: &Path, upstream: &str) -> Vec<u8> {
             "-c",
             "user.email=t@e",
             "commit",
-            "-qm",
-            "advance local head",
+            "-qam",
+            "advance upstream",
         ],
     );
-    std::fs::write(work.join("tracked"), &output.stdout).unwrap();
+    git(work, &["push", "-q", "origin", &format!("HEAD:{branch}")]);
+    git(work, &["reset", "-q", "HEAD~1"]);
     assert!(repos_dirty::is_worktree_dirty(Some(&prefix(work)), &[]));
-    output.stdout
+    news.to_vec()
 }
 #[test]
 fn dirty_matrix_covers_base_overlays_sync_and_missing() {
@@ -359,6 +355,18 @@ fn normalize_dirty_files_clears_stat_noise_but_preserves_content_edits() {
     ));
     std::fs::write(d.path().join("tracked"), b"changed\n").unwrap();
     repos_dirty::normalize_repo(RepoKind::Base, "", Some(&prefix(d.path())));
+    assert_eq!(
+        std::fs::read(d.path().join("tracked")).unwrap(),
+        b"changed\n"
+    );
+}
+#[test]
+fn normalize_dirty_files_keeps_an_edit_that_an_external_diff_tool_accepts() {
+    let d = repo("dirty-normalize-external");
+    git(d.path(), &["config", "diff.external", "true"]);
+    git(d.path(), &["config", "diff.trustExitCode", "true"]);
+    std::fs::write(d.path().join("tracked"), b"changed\n").unwrap();
+    repos_dirty::normalize_dirty_files(&prefix(d.path()));
     assert_eq!(
         std::fs::read(d.path().join("tracked")).unwrap(),
         b"changed\n"
