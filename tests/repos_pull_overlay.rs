@@ -1265,6 +1265,66 @@ fn a_rewritten_upstream_is_pulled_beside_an_edit() {
     assert_eq!(after["home/overlay.txt"].1, "edit\n");
 }
 
+/// The upstream got other author names in all of its history or in all but the
+/// first commit. A merge there, resolved by hand, is in conflict if it is
+/// replayed. The commit of the user takes back the last one of the upstream, so
+/// its files are those of an older commit.
+#[cfg(unix)]
+#[test]
+fn a_rewritten_upstream_with_merges_is_pulled_beside_an_edit() {
+    for keeps_first in [false, true] {
+        let fixture = Fixture::new("overlay-rewritten-merges");
+        let (origin, repo) = (&fixture.origin, &fixture.overlay);
+        let first = git_text(origin, &["rev-parse", "HEAD"]);
+        git(origin, &["checkout", "-q", "-b", "side"]);
+        put_staged(origin, "home/line.txt", "side\n");
+        commit(origin, "side");
+        git(origin, &["checkout", "-q", "-"]);
+        put_staged(origin, "home/line.txt", "main\n");
+        commit(origin, "main");
+        git(
+            origin,
+            &["merge", "-q", "-s", "ours", "--no-commit", "side"],
+        );
+        put_staged(origin, "home/line.txt", "both\n");
+        commit(origin, "merge");
+        put_staged(origin, "home/last.txt", "last\n");
+        commit(origin, "last");
+        git(repo, &["pull", "-q", "--ff-only"]);
+        git(repo, &["rm", "-q", "home/last.txt"]);
+        commit(repo, "mine");
+        put(repo, "home/overlay.txt", "edit\n");
+
+        let range = match keeps_first {
+            true => format!("--reference-excluded-parents ^{}", first.trim_end()),
+            false => String::new(),
+        };
+        let rewrite = format!(
+            "git fast-export {range} $(git symbolic-ref HEAD) \
+             | sed 's/^author [^<]*/author Other /' | git fast-import --quiet --force"
+        );
+        let mut shell = std::process::Command::new("sh");
+        let done = dot_test_support::isolate_git(&mut shell)
+            .args(["-c", &rewrite])
+            .current_dir(origin)
+            .status()
+            .unwrap();
+        assert!(done.success());
+        put_staged(origin, "home/other.txt", "news\n");
+        commit(origin, "news");
+
+        let label = format!("keeps_first={keeps_first}");
+        assert_replayed(&fixture, &label, None);
+        let log = git_text(repo, &["log", "--first-parent", "--format=%s", "-5"]);
+        assert_eq!(log, "mine\nnews\nlast\nmerge\nmain\n", "{label}");
+        let after = files(repo);
+        assert_eq!(after["home/line.txt"].1, "both\n", "{label}");
+        assert_eq!(after["home/other.txt"].1, "news\n", "{label}");
+        assert_eq!(after["home/overlay.txt"].1, "edit\n", "{label}");
+        assert!(!after.contains_key("home/last.txt"), "{label}");
+    }
+}
+
 /// Git knows the work tree of a killed update, but its directory is gone, or it
 /// is still there and half filled. Git locks it until it is filled.
 #[cfg(unix)]

@@ -122,10 +122,11 @@ impl LocalEdits {
         match self.obstacle {
             Obstacle::Unedited => rebase_command(prefix, upstream, extra_args),
             _ => {
-                let branch = run_git(prefix, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                let head = run_git(prefix, &["symbolic-ref", "--quiet", "HEAD"])
                     .and_then(|output| String::from_utf8(output.stdout).ok())
                     .unwrap_or_default();
-                fast_forward_command(prefix, branch.trim_end(), self.target(upstream))
+                let branch = head.trim_end().trim_start_matches("refs/heads/");
+                fast_forward_command(prefix, branch, self.target(upstream))
             }
         }
     }
@@ -341,27 +342,42 @@ fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Optio
     let add = [
         "worktree", "add", "--force", "--force", "--detach", path, &head,
     ];
-    let rebase = ["rebase", "--quiet", "--no-autostash", &onto];
     let replayed = extra.and_then(|extra| {
         git(&main, &add)?;
-        if has_merges {
-            // Where they started, the commits have to give the same without them.
-            let base = id(prefix, &["merge-base", &head, &onto])?;
+        // The commits after `base` have to give the same without the merges.
+        let is_same_alone = |base: &str| {
             let alone = [
                 "rebase",
                 "--quiet",
                 "--no-autostash",
                 "--force-rebase",
-                &base,
+                base,
             ];
-            git(&other, &alone)?;
             let files = |commit: &str| id(&other, &["rev-parse", "--verify", &tree(commit)]);
-            if files("HEAD")? != files(&head)? {
-                return None;
+            let done = git(&other, &["checkout", "--quiet", "--detach", &head]).is_some()
+                && git(&other, &alone).is_some();
+            done && files("HEAD").is_some_and(|found| files(&head) == Some(found))
+        };
+        let mut range = vec![onto.as_str()];
+        let known;
+        if has_merges {
+            let base = id(prefix, &["merge-base", &head, &onto]);
+            if !base.is_some_and(|base| is_same_alone(&base)) {
+                // An upstream that was rewritten can have merges of its own.
+                let _ = git(&other, &["rebase", "--abort"]);
+                known = last_known(
+                    &git(&other, &["log", LOG, &onto, "--"])?,
+                    &git(&other, &["log", LOG, "--first-parent", &head, "--"])?,
+                )?;
+                if known != head && !is_same_alone(&known) {
+                    return None;
+                }
+                range = vec!["--onto", &onto, &known];
             }
             git(&other, &["checkout", "--quiet", "--detach", &head])?;
         }
-        git(&other, &[&rebase[..], &extra].concat())?;
+        let rebase = ["rebase", "--quiet", "--no-autostash"];
+        git(&other, &[&rebase[..], &range, &extra].concat())?;
         let tip = id(&other, &["rev-parse", "--verify", "HEAD"])?;
         let files = tree(&tip);
         let commit = ["commit-tree", "-p", &head, "-p", &tip, "-m", BRIDGE, &files];
@@ -370,6 +386,22 @@ fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Optio
     });
     discard_leftovers(prefix, &git_dir);
     replayed
+}
+
+/// What [`last_known`] reads: a commit, then its files, author date and title.
+const LOG: &str = "--format=%H %T %at %s";
+
+/// The newest commit of `ours` that is also in `theirs`, although under another
+/// name, because the upstream was rewritten. The files alone do not tell: a
+/// commit of the user that takes one back has the files of an older one.
+fn last_known(theirs: &str, ours: &str) -> Option<String> {
+    let theirs: std::collections::HashSet<&str> = theirs
+        .lines()
+        .filter_map(|line| Some(line.split_once(' ')?.1))
+        .collect();
+    let mut ours = ours.lines().filter_map(|line| line.split_once(' '));
+    ours.find(|(_, what)| theirs.contains(what))
+        .map(|(commit, _)| commit.to_string())
 }
 
 /// `prefix` for Git commands around a replay.
