@@ -4271,14 +4271,50 @@ fn process_holds_session_lease(pid: u32, lease: u64) -> bool {
     let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
         return false;
     };
+    let mut passing = false;
     let needle = format!("socket:[{lease}]");
     let needle = std::ffi::OsStr::new(&needle);
     for entry in dir.flatten() {
         if std::fs::read_link(entry.path()).is_ok_and(|target| target.as_os_str() == needle) {
-            return true;
+            if !closes_on_exec(pid, &entry.file_name()) {
+                return true;
+            }
+            passing = true;
         }
     }
-    false
+    // Every process of the session has a copy that stays open in the programs it
+    // runs. One that closes there is what a child has that this process has forked
+    // while the session was being launched, and that has not run its program yet.
+    // It belongs to another launch, and a signal would end that one's program.
+    passing && !child_may_be_starting(pid)
+}
+
+/// Whether a descriptor of a process is closed when that runs another program.
+/// False if it cannot be read.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn closes_on_exec(pid: u32, descriptor: &std::ffi::OsStr) -> bool {
+    let path = Path::new("/proc")
+        .join(pid.to_string())
+        .join("fdinfo")
+        .join(descriptor);
+    std::fs::read_to_string(path).is_ok_and(|info| {
+        info.lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .and_then(|flags| i32::from_str_radix(flags.trim(), 8).ok())
+            .is_some_and(|flags| flags & libc::O_CLOEXEC != 0)
+    })
+}
+
+/// Whether a child of this process, seen before it had run its program, can be
+/// one that this module launches.
+///
+/// The order matters: a launch ends after its child is registered, so a child
+/// whose launch is not in progress any more is found in the registration.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn child_may_be_starting(pid: u32) -> bool {
+    STATUS_CHILD_LAUNCHES.load(std::sync::atomic::Ordering::SeqCst) != 0
+        || is_registered_session_leader(pid)
+        || is_registered_status_child(pid)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -18165,12 +18201,8 @@ time.sleep(60)
             });
             let workers: Vec<_> = (1..=4)
                 .map(|worker| {
-                    let reaped = &reaped;
                     threads.spawn(move || {
-                        // On until enough orphans were reaped beside it.
-                        let enough = || reaped.load(std::sync::atomic::Ordering::SeqCst) > 20;
-                        for round in (0..).take_while(|round| *round < 12 || !enough()) {
-                            assert!(Instant::now() < limit, "no orphan is reaped");
+                        for round in 0..12 {
                             let status = worker * 10 + round % 10;
                             let session = supervise_session(exit(status), deadline, |_| Ok(()));
                             assert_eq!(code(session), Some(status));
@@ -18185,11 +18217,78 @@ time.sleep(60)
                 })
                 .collect();
             let results: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
+            // Not while the workers run: nothing is reaped during a launch, and
+            // on a slow host one of them is launching nearly all the time.
+            let enough = || reaped.load(std::sync::atomic::Ordering::SeqCst) > 20;
+            let enough = poll_until(limit, || Ok(enough().then_some(())));
             std::fs::write(&stop, b"").unwrap();
             let churned = churner.join();
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             assert!(results.iter().all(std::result::Result::is_ok));
+            enough.expect("no orphan is reaped");
             assert_eq!(code(churned.unwrap()), Some(0));
+        });
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_program_that_starts_slowly_survives_the_end_of_another_command() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+
+        if ran_apart("a_program_that_starts_slowly_survives_the_end_of_another_command") {
+            return;
+        }
+        // The first command is still being started when the second one forks, so
+        // the second one gets a copy of its lease. It keeps that until it runs
+        // its program, long after the first command has ended.
+        let deadline = Some(Instant::now() + Duration::from_secs(50));
+        let (starts_reader, starts_writer) = internal_stream_pair().unwrap();
+        let (forked_reader, forked_writer) = internal_stream_pair().unwrap();
+        let tell = |writer: i32| {
+            // SAFETY: write is async-signal-safe and the buffer is a constant.
+            let count = unsafe { libc::write(writer, [1u8].as_ptr().cast(), 1) };
+            assert_eq!(count, 1);
+        };
+        let hear = |reader: i32| {
+            let mut byte = [0u8];
+            // SAFETY: read is async-signal-safe and writes one local byte.
+            let count = unsafe { libc::read(reader, byte.as_mut_ptr().cast(), 1) };
+            assert_eq!(count, 1);
+        };
+        let exit = |status: i32| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", &format!("exit {status}")]);
+            command
+        };
+        let mut first = exit(0);
+        let mut second = exit(7);
+        let (starts, forked) = (starts_writer.as_raw_fd(), forked_reader.as_raw_fd());
+        // SAFETY: both callbacks use only system calls that are allowed there.
+        unsafe {
+            first.pre_exec(move || {
+                tell(starts);
+                hear(forked);
+                Ok(())
+            });
+            let forked = forked_writer.as_raw_fd();
+            second.pre_exec(move || {
+                tell(forked);
+                libc::usleep(600_000);
+                Ok(())
+            });
+        }
+        std::thread::scope(|threads| {
+            let first = threads.spawn(|| supervise_session(first, deadline, |_| Ok(())));
+            hear(starts_reader.as_raw_fd());
+            let second = supervise_session(second, deadline, |_| Ok(()));
+            let first = first.join().unwrap();
+            let seen = format!("first {first:?}, second {second:?}");
+            let code = |end: std::io::Result<SessionEnd>| match end {
+                Ok(SessionEnd::Exited(status)) => status.code(),
+                _ => None,
+            };
+            assert_eq!((code(first), code(second)), (Some(0), Some(7)), "{seen}");
         });
     }
 
