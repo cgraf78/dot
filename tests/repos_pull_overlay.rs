@@ -1132,7 +1132,8 @@ fn commits_are_replayed_beside_edits() {
         git(repo, &["merge", "-q", "--no-edit", "side"]);
         put(repo, edited, "edit\n");
         put_staged(repo, "home/staged.txt", "staged\n");
-        // A commit gate must not run.
+        // A commit gate must not run. The path is set, because the host's
+        // settings can name another one.
         let hooks = repo.join(".git/hooks");
         std::fs::create_dir_all(&hooks).unwrap();
         for hook in ["pre-rebase", "post-checkout", "prepare-commit-msg"] {
@@ -1141,6 +1142,10 @@ fn commits_are_replayed_beside_edits() {
             let mode = std::fs::Permissions::from_mode(0o755);
             std::fs::set_permissions(hooks.join(hook), mode).unwrap();
         }
+        git(
+            repo,
+            &["config", "core.hooksPath", &hooks.to_string_lossy()],
+        );
         // What a killed update leaves.
         put(&repo.join(".git"), "dot-replay/home/left.txt", "left\n");
 
@@ -1244,6 +1249,8 @@ fn an_update_that_was_killed_before_its_last_step_is_completed() {
         std::fs::write(&hook, "#!/bin/sh\n! grep -q ' refs/heads/'\n").unwrap();
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(&hook, mode).unwrap();
+        let hooks = hook.parent().unwrap().to_string_lossy();
+        git(repo, &["config", "core.hooksPath", &hooks]);
 
         let mut expected = "mine\nmine\nmine\nnews\n".to_string();
         let mut status = PullOverlayStatus::Current;
