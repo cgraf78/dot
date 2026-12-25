@@ -302,7 +302,7 @@ fn holds_other_version(prefix: &[OsString], target: &str, path: &str) -> bool {
 
 /// Rebase the commits of the checkout on `upstream` in a work tree of its own,
 /// so that neither the checkout nor its edits are touched. `None` if that fails,
-/// or if one of them is a merge: a rebase drops it with whatever it changes.
+/// or if one of them is a merge that changes something itself: a rebase drops it.
 fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Option<Replayed> {
     let git = |prefix: &[OsString], args: &[&str]| {
         let output = run_git_apart(prefix, args).filter(|output| output.status.success())?;
@@ -314,8 +314,17 @@ fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Optio
     let head = id(prefix, &["rev-parse", "--verify", "HEAD"])?;
     // `@{upstream}` means nothing in the other work tree.
     let onto = id(prefix, &["rev-parse", "--verify", upstream])?;
-    let merges = format!("{onto}..{head}");
-    if !git(prefix, &["rev-list", "--merges", "-n1", &merges])?.is_empty() {
+    let range = format!("{onto}..{head}");
+    let merges = git(prefix, &["rev-list", "--merges", "--parents", &range])?;
+    let is_plain = |merge: &str| {
+        let &[merge, one, other] = &merge.split(' ').collect::<Vec<_>>()[..] else {
+            return false;
+        };
+        // An older Git cannot tell, and then it takes the user.
+        let files = id(prefix, &["rev-parse", &format!("{merge}^{{tree}}")]);
+        files.is_some() && files == id(prefix, &["merge-tree", "--write-tree", one, other])
+    };
+    if !merges.lines().all(is_plain) {
         return None;
     }
     let git_dir = absolute_git_dir(prefix)?;

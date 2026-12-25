@@ -1124,6 +1124,12 @@ fn commits_are_replayed_beside_edits() {
         let repo = &fixture.overlay;
         put_staged(repo, "home/mine.txt", "committed\n");
         commit(repo, "mine");
+        // A merge without a change of its own is no obstacle.
+        git(repo, &["checkout", "-q", "-b", "side", "HEAD~1"]);
+        put_staged(repo, "home/side.txt", "side\n");
+        commit(repo, "side");
+        git(repo, &["checkout", "-q", "-"]);
+        git(repo, &["merge", "-q", "--no-edit", "side"]);
         put(repo, edited, "edit\n");
         put_staged(repo, "home/staged.txt", "staged\n");
         // A commit gate must not run.
@@ -1140,7 +1146,8 @@ fn commits_are_replayed_beside_edits() {
 
         let first = git_text(repo, &["log", "--reverse", "--format=%s"]);
         let first = first.lines().next().unwrap().to_string();
-        assert_replayed(&fixture, label, &format!("mine\nnews\nother\n{first}\n"));
+        let subjects = format!("side\nmine\nnews\nother\n{first}\n");
+        assert_replayed(&fixture, label, &subjects);
         let after = files(repo);
         assert_eq!(after["home/overlay.txt"].1, "news\n", "{label}");
         assert_eq!(after[edited].1, "edit\n", "{label}");
