@@ -7714,6 +7714,12 @@ const ORPHAN_REAP_INTERVAL: Duration = Duration::from_millis(250);
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const ORPHANS_AT_ONCE: usize = 4096;
 
+/// After how many looks in a row that ended at a child with an owner the orphans
+/// are searched by number. That takes milliseconds for each thousand processes of
+/// the host, so it must stay rare.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const LOOKS_BEFORE_SEARCH: u32 = 8;
+
 /// Say that no code outside this module starts a child of this process, which
 /// only the entry point of the program can know. [`reap_orphans`] does nothing
 /// before that: whoever embeds this crate waits for children that it cannot see.
@@ -7737,8 +7743,8 @@ pub(crate) fn reap_orphans() {
         use std::sync::atomic::Ordering;
         static STARTED: OnceLock<Instant> = OnceLock::new();
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        // The child with an owner that the last look ended at, or 0.
-        static IN_THE_WAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        // The looks in a row that ended at a child with an owner.
+        static BLOCKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
         if !OWNS_EVERY_CHILD.load(Ordering::Acquire) {
             return;
@@ -7761,15 +7767,19 @@ pub(crate) fn reap_orphans() {
                     break;
                 }
             }
-            // The kernel always shows the oldest one first, and an owner may
-            // take its status late: the output relay does so when `dot` ends,
-            // but it stops early if nobody reads the output any more.
-            let in_the_way = match last {
-                EndedChild::Owned(id) => id,
-                EndedChild::Orphan | EndedChild::Unknown => 0,
-            };
-            if IN_THE_WAY.swap(in_the_way, Ordering::Relaxed) == in_the_way && in_the_way != 0 {
-                reap_orphans_by_number();
+            // The kernel shows the oldest one first, and an owner may take its
+            // status late: the output relay does so when `dot` ends, but it
+            // stops early if nobody reads the output any more. Any child counts,
+            // because the oldest one is another one for each thread.
+            match last {
+                EndedChild::Orphan | EndedChild::Nothing => BLOCKED.store(0, Ordering::Relaxed),
+                EndedChild::Launching => {}
+                EndedChild::Owned => {
+                    if BLOCKED.fetch_add(1, Ordering::Relaxed) + 1 >= LOOKS_BEFORE_SEARCH {
+                        BLOCKED.store(0, Ordering::Relaxed);
+                        reap_orphans_by_number();
+                    }
+                }
             }
         }
     }
@@ -7802,9 +7812,11 @@ enum EndedChild {
     /// It was an orphan and is reaped.
     Orphan,
     /// Someone here waits for it, so it was left alone.
-    Owned(u32),
-    /// No such child has ended, or it cannot be told now whose it is.
-    Unknown,
+    Owned,
+    /// A child is being started, so it cannot be told whose one is.
+    Launching,
+    /// No such child has ended.
+    Nothing,
 }
 
 /// Reap the child `id`, or else the first one that has ended, if it has ended and
@@ -7821,7 +7833,7 @@ fn reap_if_orphan(id: Option<u32>) -> EndedChild {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if STATUS_CHILD_LAUNCHES.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-        return EndedChild::Unknown;
+        return EndedChild::Launching;
     }
     let (kind, number) = id.map_or((libc::P_ALL, 0), |id| (libc::P_PID, id));
     // SAFETY: P_ALL ignores the number, siginfo is initialized, and WNOWAIT leaves
@@ -7829,22 +7841,22 @@ fn reap_if_orphan(id: Option<u32>) -> EndedChild {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
     if unsafe { libc::waitid(kind, number, &mut info, options) } != 0 {
-        return EndedChild::Unknown;
+        return EndedChild::Nothing;
     }
     // SAFETY: a successful waitid initialized the siginfo union, and the PID is
     // zero if no child has ended.
     let pid = unsafe { info.si_pid() };
     let Ok(id @ 1..) = u32::try_from(pid) else {
-        return EndedChild::Unknown;
+        return EndedChild::Nothing;
     };
     if is_registered_session_leader(id) || is_registered_status_child(id) {
-        return EndedChild::Owned(id);
+        return EndedChild::Owned;
     }
     let process = linux_process_info(id);
     let mut status = 0;
     // SAFETY: the child has ended, so this returns at once.
     if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } != pid {
-        return EndedChild::Unknown;
+        return EndedChild::Nothing;
     }
     if let Some(process) = process {
         forget_session_descendant(&process.identity);
@@ -18207,14 +18219,14 @@ time.sleep(60)
             let found = reap_if_orphan(asked);
             assert_eq!(
                 found,
-                EndedChild::Unknown,
+                EndedChild::Launching,
                 "it can be the one that is started"
             );
         }
         let registration = StatusChildRegistration::new(child.id());
         drop(launch);
         for asked in [None, Some(id)] {
-            assert_eq!(reap_if_orphan(asked), EndedChild::Owned(id));
+            assert_eq!(reap_if_orphan(asked), EndedChild::Owned);
         }
         assert!(child.wait().unwrap().success());
         drop(registration);
@@ -18222,7 +18234,7 @@ time.sleep(60)
         // Not known to be anyone's: its status is gone after that.
         let mut orphan = ended();
         assert_eq!(reap_if_orphan(None), EndedChild::Orphan);
-        assert_eq!(reap_if_orphan(None), EndedChild::Unknown);
+        assert_eq!(reap_if_orphan(None), EndedChild::Nothing);
         let error = orphan.wait().expect_err("the orphan is still there");
         assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
     }
@@ -18240,7 +18252,7 @@ time.sleep(60)
         let mut orphans: Vec<_> = (0..5).map(|_| start()).collect();
         // It stands in the way: without a number the kernel shows this one.
         poll_until(Instant::now() + Duration::from_secs(20), || {
-            Ok((reap_if_orphan(None) == EndedChild::Owned(owned.id())).then_some(()))
+            Ok((reap_if_orphan(None) == EndedChild::Owned).then_some(()))
         })
         .unwrap();
         poll_until(Instant::now() + Duration::from_secs(20), || {
@@ -18254,6 +18266,52 @@ time.sleep(60)
         }
         assert!(owned.wait().unwrap().success());
         drop(registration);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn orphans_are_reaped_behind_late_owners_that_take_turns() {
+        if ran_apart("orphans_are_reaped_behind_late_owners_that_take_turns") {
+            return;
+        }
+        own_every_child();
+        let limit = Instant::now() + Duration::from_secs(50);
+        let mut orphans: Vec<_> = (0..5)
+            .map(|_| Command::new("true").spawn().unwrap())
+            .collect();
+        let left = || {
+            let exists = |orphan: &Child| Path::new(&format!("/proc/{}", orphan.id())).exists();
+            orphans.iter().any(exists)
+        };
+        let ready = std::sync::Barrier::new(2);
+        let turn = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|threads| {
+            for own_turn in 0..2 {
+                let (left, ready, turn) = (&left, &ready, &turn);
+                threads.spawn(move || {
+                    // The kernel shows each thread its own children first.
+                    let mut owned = Command::new("true").spawn().unwrap();
+                    let registration = StatusChildRegistration::new(owned.id());
+                    poll_until(limit, || Ok(exited(&owned)?.then_some(()))).unwrap();
+                    ready.wait();
+                    while left() && Instant::now() < limit {
+                        if turn.load(std::sync::atomic::Ordering::SeqCst) % 2 == own_turn {
+                            std::thread::sleep(ORPHAN_REAP_INTERVAL + Duration::from_millis(5));
+                            reap_orphans();
+                            turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    ready.wait();
+                    assert!(owned.wait().unwrap().success());
+                    drop(registration);
+                });
+            }
+        });
+        assert!(!left(), "orphans stay behind two owners");
+        for orphan in &mut orphans {
+            assert!(orphan.wait().is_err());
+        }
     }
 
     #[test]
