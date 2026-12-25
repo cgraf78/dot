@@ -51,6 +51,7 @@ impl World {
         std::fs::write(home.join(".mine"), "mine\n").expect("user file");
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).expect("shim dir");
+        std::fs::create_dir(dir.path().join("tmp")).expect("temp root");
         for tool in ["git", "mv"] {
             let real = dot_test_support::real_tool(tool);
             let body = SHIM.replace("@REAL@", real.to_str().expect("tool path"));
@@ -79,6 +80,8 @@ impl World {
             .env_clear()
             .env("HOME", &self.home)
             .env("PATH", path)
+            // A killed run cannot remove its temporary files.
+            .env("TMPDIR", self.dir.path().join("tmp"))
             .env("DOT_INIT_SKIP_PROVIDER", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("KILL_COUNT", self.count_file())
