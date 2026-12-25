@@ -5363,15 +5363,21 @@ impl SessionLease {
     fn await_closed(&mut self, deadline: Instant) -> std::io::Result<()> {
         let mut result = self.poll_closed(deadline);
         let late = Instant::now();
+        let mut others = false;
         while result.is_err()
             && late.elapsed() < STARTING_CHILD_GRACE
             && starting_child_holds_lease(self.lease_inode)
         {
+            others = true;
             result = self.poll_closed(Instant::now() + Duration::from_millis(100));
+        }
+        // It can have closed after the last look at the starting ones. That look
+        // is a part of the wait too, and takes long on a busy host.
+        let result = result.or_else(|_| self.poll_closed(Instant::now()));
+        if others {
             self.waited_for_others = late.elapsed();
         }
-        // It can have closed after the last look at the starting ones.
-        result.or_else(|_| self.poll_closed(Instant::now()))
+        result
     }
 
     fn poll_closed(&mut self, deadline: Instant) -> std::io::Result<()> {
@@ -18317,9 +18323,6 @@ time.sleep(60)
     #[test]
     #[cfg(target_os = "linux")]
     fn a_program_that_starts_slowly_survives_the_end_of_another_command() {
-        use std::os::fd::AsRawFd as _;
-        use std::os::unix::process::CommandExt as _;
-
         if ran_apart("a_program_that_starts_slowly_survives_the_end_of_another_command") {
             return;
         }
@@ -18327,8 +18330,36 @@ time.sleep(60)
         // the second one gets a copy of its lease. It keeps that until it runs
         // its program, long after the first command has ended and longer than the
         // end of a session waits for its own processes. That is past the deadline
-        // of the first command too, which has ended in time. Seconds, because
-        // the end takes several walks over the process table.
+        // of the first command too, which has ended in time.
+        //
+        // The end also takes several walks over the process table, which count
+        // against its limits. Where they use all of it, try with more time. The
+        // second command must survive each time.
+        let attempts = [3, 6, 9];
+        for seconds in attempts {
+            let (first, second) = end_beside_a_slow_start(Duration::from_secs(seconds));
+            let seen = format!("{seconds} s: first {first:?}, second {second:?}");
+            let code = |end: &std::io::Result<SessionEnd>| match end {
+                Ok(SessionEnd::Exited(status)) => status.code(),
+                _ => None,
+            };
+            assert_eq!(code(&second), Some(7), "{seen}");
+            if code(&first) == Some(0) || Some(&seconds) == attempts.last() {
+                assert_eq!(code(&first), Some(0), "{seen}");
+                return;
+            }
+        }
+    }
+
+    /// Run a command that ends at once and has nearly `start` for it, beside one
+    /// that takes `start` to run its program and ends with 7.
+    #[cfg(target_os = "linux")]
+    fn end_beside_a_slow_start(
+        start: Duration,
+    ) -> (std::io::Result<SessionEnd>, std::io::Result<SessionEnd>) {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+
         let deadline = Some(Instant::now() + Duration::from_secs(50));
         let (starts_reader, starts_writer) = internal_stream_pair().unwrap();
         let (forked_reader, forked_writer) = internal_stream_pair().unwrap();
@@ -18361,25 +18392,23 @@ time.sleep(60)
             let forked = forked_writer.as_raw_fd();
             second.pre_exec(move || {
                 tell(forked)?;
-                libc::usleep(9_000_000);
+                libc::usleep(start.as_micros() as libc::useconds_t);
                 Ok(())
             });
         }
         std::thread::scope(|threads| {
             let first = {
-                let deadline = Some(Instant::now() + Duration::from_secs(8));
+                let deadline = Some(Instant::now() + start - Duration::from_millis(500));
                 threads.spawn(move || supervise_session(first, deadline, |_| Ok(())))
             };
             hear(starts_reader.as_raw_fd()).unwrap();
+            // The standard library closes its own pipe to the first child right
+            // after that fork. A copy of it would hold the first start up until
+            // the second program runs, and nothing shows when it is closed.
+            std::thread::sleep(Duration::from_millis(300));
             let second = supervise_session(second, deadline, |_| Ok(()));
-            let first = first.join().unwrap();
-            let seen = format!("first {first:?}, second {second:?}");
-            let code = |end: std::io::Result<SessionEnd>| match end {
-                Ok(SessionEnd::Exited(status)) => status.code(),
-                _ => None,
-            };
-            assert_eq!((code(first), code(second)), (Some(0), Some(7)), "{seen}");
-        });
+            (first.join().unwrap(), second)
+        })
     }
 
     #[test]
