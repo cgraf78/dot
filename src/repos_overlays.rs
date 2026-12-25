@@ -1410,10 +1410,7 @@ fn append_line(state: &mut Option<std::fs::File>, path: &Path, line: &str) -> bo
             .ok();
     }
     match state {
-        Some(file) => file
-            .write_all(line.as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .is_ok(),
+        Some(file) => file.write_all(format!("{line}\n").as_bytes()).is_ok(),
         None => false,
     }
 }
@@ -2122,26 +2119,23 @@ pub fn ensure_destination_parent_recording(
 /// `_overlay_record_final`: append one installed record and mark
 /// its rel current. A failed append records nothing, like the
 /// shell `|| return 1` before the map assignment.
+///
+/// The caller keeps `manifest_new` open for all records. Opening it for each one
+/// would be cheap by itself, but security software on macOS inspects a file on
+/// every close after a write, which took 2 to 3 ms for each installed link.
 pub fn record_final(
     rel: &str,
     owner: &str,
     target: &str,
-    manifest_new: &Path,
+    mut manifest_new: &std::fs::File,
     current: &mut HashSet<String>,
 ) -> bool {
     use std::io::Write as _;
     if crate::cancellation::check().is_err() {
         return false;
     }
-    let mut file = match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(manifest_new)
-    {
-        Ok(file) => file,
-        Err(_) => return false,
-    };
-    if writeln!(file, "{rel}\t{owner}\t{target}").is_err() {
+    let record = format!("{rel}\t{owner}\t{target}\n");
+    if manifest_new.write_all(record.as_bytes()).is_err() {
         return false;
     }
     current.insert(rel.to_string());
@@ -2228,16 +2222,19 @@ pub fn recover_replacement(
             lexical_parent_current = true;
         }
     }
-    if !any_presence(&transaction) {
-        if !replacement_generation_matches(
+    // Untouched, or installed: with nothing parked, both are settled.
+    let settled = || {
+        replacement_generation_matches(
             &physical,
             &fields.expected,
             fields.identity_kind.as_str(),
             fields.journaled,
-        ) {
-            return false;
-        }
-        return remove_optional(record);
+        ) || std::fs::symlink_metadata(&physical).is_ok_and(|meta| meta.file_type().is_symlink())
+            && readlink_stripped(&physical).is_some_and(|link| link == fields.target.as_bytes())
+    };
+    // Not created yet, or removed already with only the record left.
+    if !any_presence(&transaction) {
+        return settled() && remove_optional(record);
     }
     if !replacement_transaction_safe(&transaction, euid) {
         return false;
@@ -2307,17 +2304,18 @@ pub fn recover_replacement(
         }
         return false;
     }
-    if replacement_generation_matches(
-        &physical,
-        &fields.expected,
-        fields.identity_kind.as_str(),
-        fields.journaled,
-    ) || std::fs::symlink_metadata(&physical).is_ok_and(|meta| meta.file_type().is_symlink())
-        && readlink_stripped(&physical).is_some_and(|link| link == fields.target.as_bytes())
-    {
-        return replacement_cleanup(record, &transaction, &fields.target);
-    }
-    false
+    settled() && replacement_cleanup(record, &transaction, &fields.target)
+}
+
+/// Whether `suffix`, what follows `<manifest>.replace.`, names a record that a
+/// killed process had not yet renamed to its final name (see
+/// [`stage_sibling`]). The record comes before any change, so there is nothing
+/// to recover, and its text can be cut.
+fn is_unpublished_record(suffix: &[u8]) -> bool {
+    std::str::from_utf8(suffix)
+        .ok()
+        .and_then(|suffix| suffix.split_once(".tmp."))
+        .is_some_and(|(hash, random)| ObjectFormat::of(hash).is_some() && lower_hex(random, 16))
 }
 
 /// `_overlay_recover_replacements`: converge every
@@ -2348,8 +2346,10 @@ pub fn recover_replacements(
                 .map(|entry| entry.file_name())
                 .filter(|name| {
                     let bytes = name.as_bytes();
-                    bytes.starts_with(prefix.as_bytes())
-                        && (!bytes.starts_with(b".") || prefix.starts_with('.'))
+                    bytes.strip_prefix(prefix.as_bytes()).is_some_and(|suffix| {
+                        (!bytes.starts_with(b".") || prefix.starts_with('.'))
+                            && !is_unpublished_record(suffix)
+                    })
                 })
                 .map(|name| dir.join(name))
                 .collect()
@@ -2515,11 +2515,16 @@ fn publish_link_replace(
     // The directory becomes durable recovery authority as soon as
     // creation succeeds: no cleanup past this point except through
     // recovery itself.
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
     if crate::cancellation::check().is_err() {
         return false;
     }
-    if std::fs::create_dir(&transaction).is_err()
+    // Private from the start: recovery refuses it otherwise, for good if this
+    // process is killed here.
+    if std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&transaction)
+        .is_err()
         || std::fs::set_permissions(&transaction, std::fs::Permissions::from_mode(0o700)).is_err()
     {
         return false;

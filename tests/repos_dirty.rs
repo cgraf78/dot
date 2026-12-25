@@ -360,6 +360,71 @@ fn normalize_dirty_files_clears_stat_noise_but_preserves_content_edits() {
         b"changed\n"
     );
 }
+/// Normalize `d` and count how often Git looked for changed files.
+fn normalize_counting(d: &TempDir) -> usize {
+    let calls = d.path().join(".git/calls");
+    let monitor = d.path().join(".git/monitor");
+    // Git runs this program whenever it looks for changed files.
+    dot_test_support::install_fixture_executable(
+        &monitor,
+        format!("#!/bin/sh\necho call >>'{}'\nexit 1\n", calls.display()),
+        0o755,
+    )
+    .unwrap();
+    git(
+        d.path(),
+        &["config", "core.fsmonitor", monitor.to_str().unwrap()],
+    );
+    // Otherwise Git tries both versions of the protocol.
+    git(d.path(), &["config", "core.fsmonitorHookVersion", "1"]);
+    repos_dirty::normalize_dirty_files(&prefix(d.path()));
+    git(d.path(), &["config", "--unset", "core.fsmonitor"]);
+    std::fs::read_to_string(&calls).unwrap().lines().count()
+}
+/// A repository with `count` committed files besides `tracked`.
+fn repo_with_files(label: &str, count: usize) -> (TempDir, Vec<String>) {
+    let d = repo(label);
+    let files: Vec<String> = (0..count).map(|n| format!("file{n}")).collect();
+    for file in &files {
+        std::fs::write(d.path().join(file), b"v1\n").unwrap();
+    }
+    git(d.path(), &["add", "."]);
+    (d, files)
+}
+#[test]
+fn normalize_dirty_files_does_not_start_git_for_each_touched_file() {
+    let (d, files) = repo_with_files("dirty-normalize-many", 30);
+    for file in &files {
+        filetime_touch(&d.path().join(file));
+    }
+    std::fs::write(d.path().join("file7"), b"changed\n").unwrap();
+
+    let calls = normalize_counting(&d);
+
+    assert!((1..files.len() / 2).contains(&calls), "{calls} calls");
+    let changed = dot_test_support::git()
+        .arg("-C")
+        .arg(d.path())
+        .args(["diff-files", "--name-only"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(changed.stdout).unwrap(), "file7\n");
+    assert_eq!(std::fs::read(d.path().join("file7")).unwrap(), b"changed\n");
+}
+#[test]
+fn normalize_dirty_files_lists_edited_files_only_once() {
+    let (d, files) = repo_with_files("dirty-normalize-edits", 5);
+    for file in &files {
+        std::fs::write(d.path().join(file), b"changed\n").unwrap();
+    }
+
+    // One listing, and one check for each edit.
+    assert_eq!(normalize_counting(&d), 1 + files.len());
+
+    for file in &files {
+        assert_eq!(std::fs::read(d.path().join(file)).unwrap(), b"changed\n");
+    }
+}
 #[test]
 fn normalize_dirty_files_keeps_an_edit_that_an_external_diff_tool_accepts() {
     let d = repo("dirty-normalize-external");

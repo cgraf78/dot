@@ -79,6 +79,10 @@ impl Fixture {
                 record
             })
             .collect();
+        let draft = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.draft)
+            .unwrap();
         let inputs = repos_link_exec::Inputs {
             name: "ov",
             path: &overlay,
@@ -93,7 +97,7 @@ impl Fixture {
             base_tracked: &HashSet::new(),
             manifest: &manifest,
             legacy_manifest: &legacy,
-            manifest_new: &self.draft,
+            manifest_new: &draft,
             source_root: None,
             source_identity: None,
             euid: dot::temp::current_uid().unwrap(),

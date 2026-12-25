@@ -16,6 +16,7 @@
 //! failure is ignored, so the fan-out is unobservable (no output,
 //! always success).
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -320,16 +321,30 @@ pub fn dirty_files_match_remote(home: &str, base: Option<&[OsString]>) -> bool {
 /// `_normalize_dirty_files`: re-checkout the stat-dirty-but-content-
 /// clean (mtime-only) files. Files with real content differences are
 /// left alone; listing failures and empty listings do nothing.
+///
+/// The first check of such a file refreshes the whole index of Git, so one
+/// more listing then drops all others. Otherwise a home that was copied or
+/// restored, where that is every file, starts two programs for each of them.
 pub fn normalize_dirty_files(prefix: &[OsString]) {
-    for file in git_lines(prefix, &["diff-files", "--name-only"]) {
-        if file.is_empty() {
+    let list = || git_lines(prefix, &["diff-files", "--name-only"]);
+    let files = list();
+    let mut still_listed: Option<HashSet<String>> = None;
+    for file in &files {
+        if file.is_empty()
+            || still_listed
+                .as_ref()
+                .is_some_and(|listed| !listed.contains(file))
+        {
             continue;
         }
         if git_quiet_ok(
             prefix,
-            &[&DIFF_CONTENT[..], &["--", &literal_path(&file)]].concat(),
+            &[&DIFF_CONTENT[..], &["--", &literal_path(file)]].concat(),
         ) {
-            let _ = run_git(prefix, &["checkout", "--", &literal_path(&file)]);
+            let _ = run_git(prefix, &["checkout", "--", &literal_path(file)]);
+            if still_listed.is_none() && files.len() > 1 {
+                still_listed = Some(list().into_iter().collect());
+            }
         }
     }
 }

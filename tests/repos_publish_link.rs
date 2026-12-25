@@ -131,22 +131,38 @@ fn ensure_destination_parent_clamps_default_acl_group_write() {
 fn record_final_appends_exact_bytes_and_updates_current_only_after_success() {
     let scope = TempDir::new("publish-final").unwrap();
     let manifest = stage(scope.path(), "new.tsv", b"old\tbase\tt\n");
+    let open = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&manifest)
+        .unwrap();
     let mut current = HashSet::new();
-    assert!(repos_overlays::record_final(
-        "app.conf",
-        "web",
-        ".config/app.conf",
-        &manifest,
-        &mut current
-    ));
+    for rel in ["app.conf", "sub/b.conf"] {
+        let target = format!(".config/{rel}");
+        assert!(repos_overlays::record_final(
+            rel,
+            "web",
+            &target,
+            &open,
+            &mut current
+        ));
+        // Each record is in the file at once, so an error belongs to its link.
+        assert!(
+            std::fs::read_to_string(&manifest)
+                .unwrap()
+                .ends_with(&format!("{rel}\tweb\t{target}\n"))
+        );
+    }
     assert_eq!(
         std::fs::read(&manifest).unwrap(),
-        b"old\tbase\tt\napp.conf\tweb\t.config/app.conf\n"
+        b"old\tbase\tt\napp.conf\tweb\t.config/app.conf\nsub/b.conf\tweb\t.config/sub/b.conf\n"
     );
-    assert_eq!(current, HashSet::from(["app.conf".to_string()]));
+    assert_eq!(
+        current,
+        HashSet::from(["app.conf".to_string(), "sub/b.conf".to_string()])
+    );
 
-    let blocked = scope.path().join("blocked");
-    std::fs::create_dir(&blocked).unwrap();
+    // A handle without write access fails like a full disk.
+    let blocked = std::fs::File::open(&manifest).unwrap();
     let mut failed = HashSet::new();
     assert!(!repos_overlays::record_final(
         "x",
@@ -218,6 +234,7 @@ fn recover_replacement_converges_settled_parked_and_linked_crash_states() {
     let tool = moves.tool().unwrap();
     for case in [
         "settled-no-transaction",
+        "link-no-transaction",
         "settled-mismatch",
         "restore-previous",
         "converged-link",
@@ -289,6 +306,11 @@ fn recover_replacement_converges_settled_parked_and_linked_crash_states() {
                 std::fs::remove_file(&fixture.physical).unwrap();
                 std::os::unix::fs::symlink("want-target", &fixture.physical).unwrap();
             }
+            // Killed between the last two steps: only the record is left.
+            "link-no-transaction" => {
+                std::fs::remove_file(&fixture.physical).unwrap();
+                std::os::unix::fs::symlink("want-target", &fixture.physical).unwrap();
+            }
             _ => {}
         }
         std::fs::write(
@@ -311,6 +333,7 @@ fn recover_replacement_converges_settled_parked_and_linked_crash_states() {
         let expected_ok = matches!(
             case,
             "settled-no-transaction"
+                | "link-no-transaction"
                 | "restore-previous"
                 | "converged-link"
                 | "diverted-link"
@@ -327,7 +350,7 @@ fn recover_replacement_converges_settled_parked_and_linked_crash_states() {
             | "restore-previous"
             | "diverted-link"
             | "stale-transaction-cleanup" => "file:old",
-            "converged-link" | "link-cleanup" => "link:want-target",
+            "converged-link" | "link-cleanup" | "link-no-transaction" => "link:want-target",
             "settled-mismatch" => "file:new",
             "previous-mismatch" => "absent",
             _ => "file:old",
@@ -443,6 +466,43 @@ fn recover_replacements_uses_byte_order_and_stops_at_the_first_bad_record() {
             let remains = bad_at.is_some_and(|bad| index >= bad);
             assert_eq!(fixture.record.exists(), remains, "{case} record {index}");
         }
+    }
+}
+
+#[test]
+fn recover_replacements_passes_over_a_record_that_was_never_put_in_place() {
+    let mut moves = dot::temp::MoveCache::default();
+    let tool = moves.tool().unwrap();
+    for (ending, passes) in [
+        (".tmp.0123456789abcdef", true),
+        // Dot gives its files no such names.
+        (".tmp.0123456789abcde", false),
+        (".tmp.0123456789ABCDEF", false),
+        (".bak", false),
+    ] {
+        let scope = TempDir::new("publish-recover-unpublished").unwrap();
+        let root = scope.path();
+        let manifest = root.join("manifest.tsv").to_string_lossy().into_owned();
+        let settled = crash(root, "aaa.conf", &manifest);
+        std::fs::write(&settled.record, record_body(&settled, "target")).unwrap();
+        // The process was killed before it wrote anything.
+        let mut left = settled.record.clone().into_os_string();
+        left.push(ending);
+        let left = PathBuf::from(left);
+        std::fs::write(&left, b"").unwrap();
+        for file in [&settled.record, &left] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let result = repos_overlays::recover_replacements(
+            &manifest,
+            dot::temp::current_uid().unwrap(),
+            &root.to_string_lossy(),
+            &tool,
+        );
+        let refused = Err(left.to_string_lossy().into_owned());
+        assert_eq!(result, if passes { Ok(()) } else { refused }, "{ending}");
+        assert!(!settled.record.exists(), "{ending}");
+        assert!(left.exists(), "{ending}");
     }
 }
 
