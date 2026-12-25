@@ -41,16 +41,6 @@ const REPLAY_CONFIG: [&str; 6] = [
     "worktree.useRelativePaths=false",
 ];
 
-/// Merge the upstream into the files and the index, whatever the user has set.
-const MERGE_ONLY: [&str; 6] = [
-    "merge",
-    "--quiet",
-    "--no-ff",
-    "--no-commit",
-    "--no-squash",
-    "--no-verify-signatures",
-];
-
 /// What the edits mean for the pull.
 enum Obstacle {
     /// Nothing: there are no edits.
@@ -131,7 +121,12 @@ impl LocalEdits {
     ) -> Vec<OsString> {
         match self.obstacle {
             Obstacle::Unedited => rebase_command(prefix, upstream, extra_args),
-            _ => fast_forward_command(prefix, self.target(upstream)),
+            _ => {
+                let branch = run_git(prefix, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                    .and_then(|output| String::from_utf8(output.stdout).ok())
+                    .unwrap_or_default();
+                fast_forward_command(prefix, branch.trim_end(), self.target(upstream))
+            }
         }
     }
 
@@ -312,8 +307,7 @@ fn holds_other_version(prefix: &[OsString], target: &str, path: &str) -> bool {
 
 /// Rebase the commits of the checkout on `upstream` in a work tree of its own,
 /// so that neither the checkout nor its edits are touched. `None` if that fails,
-/// or if merges are among them and the result is not what a merge with the
-/// upstream gives: a rebase drops them, with whatever they decided.
+/// or if merges are among them that decided something: a rebase drops them.
 fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Option<Replayed> {
     let git = |prefix: &[OsString], args: &[&str]| {
         let output = run_git_apart(prefix, args).filter(|output| output.status.success())?;
@@ -325,6 +319,7 @@ fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Optio
     let head = id(prefix, &["rev-parse", "--verify", "HEAD"])?;
     // `@{upstream}` means nothing in the other work tree.
     let onto = id(prefix, &["rev-parse", "--verify", upstream])?;
+    let tree = |commit: &str| format!("{commit}^{{tree}}");
     let merges = format!("{onto}..{head}");
     let has_merges = !git(prefix, &["rev-list", "--merges", "-n1", &merges])?.is_empty();
     let git_dir = absolute_git_dir(prefix)?;
@@ -349,16 +344,26 @@ fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Optio
     let rebase = ["rebase", "--quiet", "--no-autostash", &onto];
     let replayed = extra.and_then(|extra| {
         git(&main, &add)?;
-        git(&other, &[&rebase[..], &extra].concat())?;
-        let tip = id(&other, &["rev-parse", "--verify", "HEAD"])?;
-        let files = id(&other, &["rev-parse", &format!("{tip}^{{tree}}")])?;
         if has_merges {
-            git(&other, &["checkout", "--quiet", "--detach", &head])?;
-            git(&other, &[&MERGE_ONLY[..], &[&onto]].concat())?;
-            if id(&other, &["write-tree"])? != files {
+            // Where they started, the commits have to give the same without them.
+            let base = id(prefix, &["merge-base", &head, &onto])?;
+            let alone = [
+                "rebase",
+                "--quiet",
+                "--no-autostash",
+                "--force-rebase",
+                &base,
+            ];
+            git(&other, &alone)?;
+            let files = |commit: &str| id(&other, &["rev-parse", "--verify", &tree(commit)]);
+            if files("HEAD")? != files(&head)? {
                 return None;
             }
+            git(&other, &["checkout", "--quiet", "--detach", &head])?;
         }
+        git(&other, &[&rebase[..], &extra].concat())?;
+        let tip = id(&other, &["rev-parse", "--verify", "HEAD"])?;
+        let files = tree(&tip);
         let commit = ["commit-tree", "-p", &head, "-p", &tip, "-m", BRIDGE, &files];
         let bridge = id(&other, &commit)?;
         Some(Replayed { tip, bridge })

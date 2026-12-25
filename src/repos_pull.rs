@@ -263,14 +263,24 @@ pub(crate) fn rebase_command(
     command
 }
 
-/// Full argv to move a checkout with local edits forward to `upstream`, like
-/// [`rebase_command`]. Git refuses to touch an edited file. The options
-/// overrule the user's settings for merges of their own. The one against
-/// stashing is a setting, because an older Git does not know its option.
-pub(crate) fn fast_forward_command(prefix: &[OsString], upstream: &str) -> Vec<OsString> {
+/// Full argv to move a checkout of `branch` with local edits forward to
+/// `upstream`, like [`rebase_command`]. Git refuses to touch an edited file. The
+/// options overrule the user's settings for merges of their own. With the
+/// strategy `ours` there, Git would even record the update without its files.
+/// The one against stashing is a setting, because an older Git does not know its
+/// option.
+pub(crate) fn fast_forward_command(
+    prefix: &[OsString],
+    branch: &str,
+    upstream: &str,
+) -> Vec<OsString> {
     let mut command = vec![crate::init_client_identity::host_git_program()];
     command.extend(NO_HOOKS.iter().map(OsString::from));
-    command.extend(["-c", "merge.autoStash=false"].iter().map(OsString::from));
+    let own = format!("branch.{branch}.mergeOptions=");
+    let settings = ["merge.autoStash=false", "pull.twohead=recursive", &own];
+    for setting in settings {
+        command.extend(["-c", setting].iter().map(OsString::from));
+    }
     command.extend(prefix.iter().cloned());
     let merge = [
         "merge",

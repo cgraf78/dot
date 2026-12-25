@@ -1026,7 +1026,7 @@ fn a_pull_goes_on_beside_edits_that_it_does_not_change() {
     let write: Change = |root| put(root, "home/overlay.txt", "news\n");
     let other: Change = |root| put(root, "home/other.txt", "news\n");
     let delete: Change = |root| std::fs::remove_file(root.join("home/overlay.txt")).unwrap();
-    let cases: [(&str, Change, Change); 10] = [
+    let cases: [(&str, Change, Change); 11] = [
         ("edited", other, |root| {
             put(root, "home/overlay.txt", "mine\n")
         }),
@@ -1042,6 +1042,18 @@ fn a_pull_goes_on_beside_edits_that_it_does_not_change() {
             put_staged(root, "home/new", "mine\n");
             std::fs::remove_file(root.join("home/new")).unwrap();
         }),
+        (
+            "edited, with a strategy for the user's own merges",
+            other,
+            |root| {
+                put(root, "home/overlay.txt", "mine\n");
+                git(root, &["config", "pull.twohead", "ours"]);
+                for branch in ["main", "master"] {
+                    let name = format!("branch.{branch}.mergeOptions");
+                    git(root, &["config", &name, "-s ours"]);
+                }
+            },
+        ),
         (
             "edited, with settings for the user's own merges",
             other,
@@ -1195,6 +1207,40 @@ fn commits_are_replayed_beside_edits() {
             format!(" M {edited}\nA  home/staged.txt\n"),
             "{label}"
         );
+    }
+}
+
+/// The first commit is upstream too, and the second one is on the same line, so
+/// a merge with the upstream would be in conflict.
+#[cfg(unix)]
+#[test]
+fn a_merge_and_a_commit_that_the_upstream_has_do_not_hold_up_an_update() {
+    let fixture = Fixture::new("overlay-replay-picked");
+    let repo = &fixture.overlay;
+    git(repo, &["checkout", "-q", "-b", "side"]);
+    put_staged(repo, "home/side.txt", "side\n");
+    commit(repo, "side");
+    git(repo, &["checkout", "-q", "-"]);
+    for text in ["1\n", "2\n"] {
+        put_staged(repo, "home/overlay.txt", text);
+        commit(repo, "mine");
+    }
+    git(repo, &["merge", "-q", "--no-edit", "side"]);
+    put_staged(repo, "home/edited.txt", "edit\n");
+    put_staged(&fixture.origin, "home/overlay.txt", "1\n");
+    commit(&fixture.origin, "mine");
+    put_staged(&fixture.origin, "home/other.txt", "news\n");
+    commit(&fixture.origin, "news");
+
+    assert_replayed(&fixture, "picked", None);
+    let after = files(repo);
+    for (file, text) in [
+        ("home/overlay.txt", "2\n"),
+        ("home/side.txt", "side\n"),
+        ("home/other.txt", "news\n"),
+        ("home/edited.txt", "edit\n"),
+    ] {
+        assert_eq!(after[file].1, text, "{file}");
     }
 }
 
