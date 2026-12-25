@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# cargo-part - run one of the two parts that CI splits `cargo test --locked` into.
+#
+#   cargo-part git-heavy          the test files named below
+#   cargo-part rest               everything else that `cargo test` runs
+#
+# On macOS the Cargo tests take three times as long as the acceptance suites
+# beside them, and the slower of the two jobs decides how long a pull request
+# waits. The acceptance job runs `git-heavy` too, so both end at about the same
+# time. The files named here start thousands of Git processes, which costs much
+# more on macOS than on Linux: moving them helps macOS and hardly changes Linux.
+#
+# `rest` is worked out from what Cargo reports, never from a list, so a new test
+# file runs without being named anywhere. tests/cargo_part.rs proves that the
+# two parts together are every target of the package, each exactly once.
+#
+# Locally, use plain `cargo test --locked`.
+
+set -euo pipefail
+
+git_heavy=(cli repos_pull_overlay update_run)
+
+die() {
+  printf 'cargo-part: %s\n' "$1" >&2
+  exit 2
+}
+
+[[ $# -eq 1 ]] || die 'usage: cargo-part git-heavy|rest'
+part=$1
+[[ $part == git-heavy || $part == rest ]] || die "unknown part: $part"
+
+root=$(CDPATH='' cd -P -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+cd "$root"
+cargo=${CARGO:-cargo}
+
+# One `KIND NAME` line per target. Left out are the build script, which every
+# build runs, and a target whose manifest switches its tests off.
+metadata=$("$cargo" metadata --locked --no-deps --format-version 1) || die 'cargo metadata failed'
+targets=$(jq -r '
+  .packages[] | select(.name == "dot") | .targets[]
+  | (.kind | join(",")) as $kind
+  | select($kind != "custom-build")
+  | select(.test or .doctest or ($kind | IN("lib", "bin", "test") | not))
+  | "\($kind) \(.name)"
+' <<<"$metadata") || die 'the targets are not readable'
+[[ -n $targets ]] || die 'cargo reports no targets'
+
+in_git_heavy() {
+  local name
+  for name in "${git_heavy[@]}"; do
+    [[ $name != "$1" ]] || return 0
+  done
+  return 1
+}
+
+selected=()
+found=0
+doctests=0
+while read -r kind name; do
+  case $kind in
+    test)
+      if in_git_heavy "$name"; then
+        found=$((found + 1))
+        [[ $part == git-heavy ]] || continue
+      else
+        [[ $part == rest ]] || continue
+      fi
+      selected+=(--test "$name")
+      ;;
+    lib)
+      [[ $part == rest ]] || continue
+      selected+=(--lib)
+      doctests=1
+      ;;
+    bin)
+      [[ $part == rest ]] || continue
+      selected+=(--bin "$name")
+      ;;
+    # Fail rather than leave out what this script does not know how to start.
+    *) die "no part runs targets of kind $kind: $name" ;;
+  esac
+done <<<"$targets"
+[[ $found -eq ${#git_heavy[@]} ]] || die 'a file named in git_heavy is not a test of this package'
+
+"$cargo" test --locked "${selected[@]}"
+# Cargo accepts `--doc` only on its own, and runs it last as well.
+if [[ $doctests -eq 1 ]]; then
+  "$cargo" test --locked --doc
+fi

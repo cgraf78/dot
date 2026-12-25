@@ -36,6 +36,7 @@ program	scripts/termux-ci.sh
 program	scripts/verify-shdeps-lock
 program	support/client-launcher.sh
 program	tests/batch-verification-test
+program	tests/cargo-part
 program	tests/clean-env-test
 program	tests/client-launcher-test
 program	tests/completion-test

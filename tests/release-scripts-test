@@ -213,10 +213,10 @@ assert_contains 'attestations: write' "$release_workflow" \
 test_workflow=$(cat "$DOT_TEST_ROOT/.github/workflows/test.yml")
 rust_job=$(sed -n '/^  rust:/,/^  shell:/p' "$DOT_TEST_ROOT/.github/workflows/test.yml")
 shell_job=$(sed -n '/^  shell:/,/^  shdeps-lock:/p' "$DOT_TEST_ROOT/.github/workflows/test.yml")
-assert_contains '{"name": "cargo", "command": "cargo test --locked"}' \
-  "$rust_job" 'Rust CI runs the Cargo suites as their own platform shard'
-assert_contains '{"name": "acceptance", "command": "cargo build --locked\nbash tests/run\nbash tests/release-scripts-test"}' \
-  "$rust_job" 'Rust CI runs build-dependent release coverage without wall-clock tests'
+assert_contains '{"name": "cargo", "command": "bash tests/cargo-part rest"}' \
+  "$rust_job" 'Rust CI runs most Cargo suites as their own platform shard'
+assert_contains '{"name": "acceptance", "command": "cargo build --locked\nbash tests/run\nbash tests/release-scripts-test\nbash tests/cargo-part git-heavy"}' \
+  "$rust_job" 'Rust CI runs build-dependent release coverage and the other Cargo suites without wall-clock tests'
 if [[ $rust_job == *'test-command:'* ]]; then
   fail 'Rust CI must define its platform coverage only through test-shards'
 fi
