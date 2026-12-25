@@ -18283,17 +18283,23 @@ time.sleep(60)
             let exists = |orphan: &Child| Path::new(&format!("/proc/{}", orphan.id())).exists();
             orphans.iter().any(exists)
         };
-        let ready = std::sync::Barrier::new(2);
+        let arrived = std::sync::atomic::AtomicUsize::new(0);
+        // Not a barrier, which would wait for ever for a thread that has failed.
+        let meet = |count: usize| {
+            arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let all = || arrived.load(std::sync::atomic::Ordering::SeqCst) >= count;
+            poll_until(limit, || Ok(all().then_some(()))).unwrap();
+        };
         let turn = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|threads| {
             for own_turn in 0..2 {
-                let (left, ready, turn) = (&left, &ready, &turn);
+                let (left, meet, turn) = (&left, &meet, &turn);
                 threads.spawn(move || {
                     // The kernel shows each thread its own children first.
                     let mut owned = Command::new("true").spawn().unwrap();
                     let registration = StatusChildRegistration::new(owned.id());
                     poll_until(limit, || Ok(exited(&owned)?.then_some(()))).unwrap();
-                    ready.wait();
+                    meet(2);
                     while left() && Instant::now() < limit {
                         if turn.load(std::sync::atomic::Ordering::SeqCst) % 2 == own_turn {
                             std::thread::sleep(ORPHAN_REAP_INTERVAL + Duration::from_millis(5));
@@ -18302,7 +18308,7 @@ time.sleep(60)
                         }
                         std::thread::sleep(Duration::from_millis(1));
                     }
-                    ready.wait();
+                    meet(4);
                     assert!(owned.wait().unwrap().success());
                     drop(registration);
                 });
