@@ -322,10 +322,10 @@ update changes one of the edited files, or if it also has commits that cannot be
 replayed on its upstream. The files stay as they are, and the run is degraded in
 the same way; the warning names the files, under cron once a day. The other
 repositories still update. Otherwise edits in files that the update does not
-change are no obstacle, and neither is a file that has the new content
-already. Commits that the upstream does not have are then replayed beside the
-checkout, in a temporary work tree in its Git directory. (For edits in the base repository, a cron run is skipped as a whole,
-see above.)
+change are no obstacle, and neither is a file that has the new content already.
+Commits that the upstream does not have are then replayed beside the checkout,
+in a temporary work tree in its Git directory. (For edits in the base
+repository, a cron run is skipped as a whole, see above.)
 
 A degraded run still exits 1, like any other failed update. Cron mails
 whatever a job prints (and a cron run prints only warnings and failures), not

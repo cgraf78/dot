@@ -17,7 +17,7 @@ use crate::repos_base::Base;
 use crate::repos_config::has_upstream;
 use crate::repos_overlays::{DestinationInputs, QuarantineInputs};
 use crate::repos_pull_backup::{BackupConflictsInputs, backup_pull_conflicts};
-use crate::repos_pull_edits::LocalEdits;
+use crate::repos_pull_edits::{LocalEdits, settle_interrupted};
 use crate::repos_pull_links::SuspendedLinks;
 use crate::repos_pull_normalize::{normalize_updated_paths, snapshot_updated_path_parents};
 use crate::repos_pull_queries::{
@@ -1235,6 +1235,7 @@ pub fn pull_base(
         1 => {}
         _ => return failed(),
     }
+    let head_before = settle_interrupted(&prefix, head_before);
     if !validate_candidate_tree(
         &prefix,
         "base",

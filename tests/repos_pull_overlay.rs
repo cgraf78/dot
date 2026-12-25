@@ -801,6 +801,7 @@ fn git_text(repo: &Path, args: &[&str]) -> String {
 fn assert_only_work_tree(repo: &Path) {
     assert_eq!(git_text(repo, &["worktree", "list"]).lines().count(), 1);
     assert!(!repo.join(".git/dot-replay").exists());
+    assert!(!repo.join(".git/dot-replay-bridge").exists());
 }
 
 #[cfg(unix)]
@@ -1180,6 +1181,54 @@ fn a_replay_that_was_killed_does_not_hold_up_the_next_one() {
         assert_only_work_tree(repo);
         assert_eq!(files(repo)["home/edited.txt"].1, "edit\n");
     }
+}
+
+/// The update was killed after the checkout had moved to the merge of the old and
+/// the replayed commits. A rebase of both would be in conflict.
+#[cfg(unix)]
+#[test]
+fn an_update_that_was_killed_before_its_last_step_is_completed() {
+    let fixture = Fixture::new("overlay-replay-bridge");
+    let repo = &fixture.overlay;
+    for text in ["1\n", "2\n", "3\n"] {
+        put_staged(repo, "home/mine.txt", text);
+        commit(repo, "mine");
+    }
+    put_staged(&fixture.origin, "home/other.txt", "news\n");
+    commit(&fixture.origin, "news");
+    put(repo, "home/overlay.txt", "edit\n");
+    let old = git_text(repo, &["rev-parse", "HEAD"]);
+    let (outcome, _, _) = fixture.pull(&fixture.origin_text, false, None, false);
+    assert_eq!(outcome.status, PullOverlayStatus::Changed);
+    let record = repo.join(".git/dot-replay-bridge");
+    assert!(!record.exists());
+
+    let tip = git_text(repo, &["rev-parse", "HEAD"]);
+    let (old, tip) = (old.trim_end(), tip.trim_end());
+    let commit_tree = [
+        "commit-tree",
+        "-p",
+        old,
+        "-p",
+        tip,
+        "-m",
+        "dot update",
+        "HEAD^{tree}",
+    ];
+    let bridge = git_text(repo, &commit_tree);
+    let bridge = bridge.trim_end();
+    git(repo, &["update-ref", "HEAD", bridge]);
+    std::fs::write(&record, format!("{tip} {bridge}\n")).unwrap();
+    put_staged(&fixture.origin, "home/other.txt", "more\n");
+    commit(&fixture.origin, "more");
+
+    let (outcome, _, warnings) = fixture.pull(&fixture.origin_text, false, None, false);
+    let warnings = String::from_utf8_lossy(&warnings);
+    assert_eq!(outcome.status, PullOverlayStatus::Changed, "{warnings}");
+    let log = git_text(repo, &["log", "--format=%s", "-5"]);
+    assert_eq!(log, "mine\nmine\nmine\nmore\nnews\n");
+    assert_eq!(files(repo)["home/overlay.txt"].1, "edit\n");
+    assert!(!record.exists());
 }
 
 #[cfg(unix)]

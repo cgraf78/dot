@@ -23,7 +23,7 @@ use crate::repos_pull::{
     repeated_failure, stranded_head, unaborted,
 };
 use crate::repos_pull_clone::{CloneOverlayInputs, clone_overlay_staged};
-use crate::repos_pull_edits::LocalEdits;
+use crate::repos_pull_edits::{LocalEdits, settle_interrupted};
 use crate::repos_pull_normalize::{normalize_updated_paths, snapshot_updated_path_parents};
 use crate::repos_pull_queries::{
     CandidateEnv, accept_current_generation, repo_head, repo_head_is, validate_candidate_tree,
@@ -539,6 +539,7 @@ pub fn pull_overlay(
             return done(PullOverlayStatus::Failed, live);
         }
     }
+    let head_before = settle_interrupted(&prefix, head_before);
     if !validate_candidate_tree(
         &prefix,
         "overlay",

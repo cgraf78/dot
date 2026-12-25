@@ -25,6 +25,10 @@ pub(crate) const LOCAL_EDITS: &str = "local edits block the pull";
 /// fixed, so the next update removes one that a kill has left.
 const REPLAY: &str = "dot-replay";
 
+/// The file in the Git directory that names a [`Replayed`] while the checkout
+/// moves to it: `<tip> <bridge>`.
+const BRIDGE: &str = "dot-replay-bridge";
+
 /// Settings that must not count for that work tree and what is done in it. The
 /// user's branches stay where they are, no process stays behind, and Git writes
 /// no extension into the repository that an older one does not know.
@@ -123,7 +127,15 @@ impl LocalEdits {
 
     /// Just before the pull: Git moves a checkout past a file that has the new
     /// version already only if the index has it too.
+    ///
+    /// And record the replayed commits, in case this update is interrupted
+    /// before it can [settle](Self::settle).
     pub(crate) fn prepare(&self, prefix: &[OsString], upstream: &str) {
+        if let Some(Replayed { tip, bridge }) = &self.replayed {
+            if let Some(git_dir) = absolute_git_dir(prefix) {
+                let _ = std::fs::write(git_dir.join(BRIDGE), format!("{tip} {bridge}\n"));
+            }
+        }
         if let Obstacle::Beside(arrived) = &self.obstacle {
             for path in arrived {
                 let path = literal_path(path);
@@ -134,18 +146,10 @@ impl LocalEdits {
     }
 
     /// After the pull: leave the bridge for the replayed commits, which have the
-    /// same files. If this does not happen, the next rebase drops the bridge.
+    /// same files.
     pub(crate) fn settle(&self, prefix: &[OsString]) {
-        if let Some(Replayed { tip, bridge }) = &self.replayed {
-            let args = [
-                "update-ref",
-                "-m",
-                "dot update: replayed",
-                "HEAD",
-                tip,
-                bridge,
-            ];
-            let _ = run_git(prefix, &args);
+        if self.replayed.is_some() {
+            settle_interrupted(prefix, String::new());
         }
     }
 
@@ -175,6 +179,38 @@ impl LocalEdits {
         let key = format!("LocalEdits {day} {}\n", self.blocking().join("\0"));
         throttled(self.git_dir.as_deref(), &key, quiet)
     }
+}
+
+/// If the checkout is at the bridge of a replay, which can be that of an update
+/// that was interrupted, let its branch point to the replayed commits. Returns
+/// the commit that is checked out, which was `head`.
+///
+/// Otherwise the next rebase would find the commits twice, as they were and as
+/// they are now, and they could be in conflict with each other.
+pub(crate) fn settle_interrupted(prefix: &[OsString], head: String) -> String {
+    let Some(record) = absolute_git_dir(prefix).map(|git_dir| git_dir.join(BRIDGE)) else {
+        return head;
+    };
+    let Ok(text) = std::fs::read_to_string(&record) else {
+        return head;
+    };
+    let settled = text.trim_end().split_once(' ').filter(|(tip, bridge)| {
+        // Refused if the checkout is not at the bridge (any more).
+        let args = [
+            "update-ref",
+            "-m",
+            "dot update: replayed",
+            "HEAD",
+            tip,
+            bridge,
+        ];
+        run_git(prefix, &args).is_some_and(|output| output.status.success())
+    });
+    // A signal keeps Git from running, and the next update tries again.
+    if settled.is_some() || crate::cleanup::received_signal().is_none() {
+        let _ = std::fs::remove_file(&record);
+    }
+    settled.map_or(head, |(tip, _)| tip.to_string())
 }
 
 fn obstacle(
