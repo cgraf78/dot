@@ -573,7 +573,7 @@ pub fn pull_overlay(
 
     // The prefix carries `-C <path>`; the pull command supplies the
     // `git` binary itself.
-    let edits = LocalEdits::find(&prefix, &upstream);
+    let edits = LocalEdits::find(&prefix, &upstream, inputs.extra_args);
     let command = edits.pull_command(&prefix, &upstream, inputs.extra_args);
 
     if inputs.optional {
@@ -644,6 +644,7 @@ pub fn pull_overlay(
             return done(PullOverlayStatus::Empty, live);
         }
         rebase.succeeded();
+        edits.settle(&prefix);
         let head_after = repo_head(&prefix);
         let mut status = PullOverlayStatus::Current;
         if !head_before.is_empty() && !head_after.is_empty() && head_before != head_after {
@@ -759,6 +760,7 @@ pub fn pull_overlay(
         return done(PullOverlayStatus::Failed, live);
     }
     rebase.succeeded();
+    edits.settle(&prefix);
     let head_after = repo_head(&prefix);
     let mut status = PullOverlayStatus::Current;
     if !head_before.is_empty() && !head_after.is_empty() && head_before != head_after {

@@ -241,7 +241,7 @@ pub fn pull_repo(
 /// upstream (LFS content arrives through filters, which still run).
 /// The override also skips repo-local hooks, such as a user's
 /// `pre-rebase` guard, for dot's own rebase only.
-const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+pub(crate) const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
 
 /// Full argv for the unattended rebase onto the resolved `upstream`
 /// tip, with hooks disabled. It never stashes, whatever the user has
@@ -881,6 +881,7 @@ impl RebaseGuard {
         if armed {
             if let Some(dir) = git_dir.as_deref() {
                 let _ = std::fs::remove_file(dir.join(INFLIGHT_MARKER));
+                crate::repos_pull_edits::discard_leftovers(prefix, dir);
             }
         }
         Self {
@@ -1270,7 +1271,7 @@ pub fn pull_base(
     }
     // The prefix carries only the topology flags; `_base_git`
     // supplies the `git` binary itself.
-    let edits = LocalEdits::find(&prefix, &upstream);
+    let edits = LocalEdits::find(&prefix, &upstream, inputs.extra_args);
     let command = edits.pull_command(&prefix, &upstream, inputs.extra_args);
     let repo_inputs = PullRepoInputs {
         home: &inputs.base.home,
@@ -1317,7 +1318,7 @@ pub fn pull_base(
         return skipped(SkipReason::LocalEdits);
     }
     edits.prepare(&prefix, &upstream);
-    let _links = SuspendedLinks::suspend(inputs, &prefix, &upstream);
+    let _links = SuspendedLinks::suspend(inputs, &prefix, edits.target(&upstream));
     rebase.begin();
     if pull_repo(&repo_inputs, moves, out, warnings) != 0 {
         if !rebase.abort_failed(&prefix) {
@@ -1329,6 +1330,7 @@ pub fn pull_base(
         return failed();
     }
     rebase.succeeded();
+    edits.settle(&prefix);
     let head_after = repo_head(&prefix);
     let mut status = PullStatus::Current;
     if !head_before.is_empty() && !head_after.is_empty() && head_before != head_after {

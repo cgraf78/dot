@@ -113,8 +113,24 @@ pub fn run_git(prefix: &[OsString], args: &[&str]) -> Option<Output> {
     run_git_typed(prefix, args).ok()
 }
 
-pub(crate) fn run_git_typed(prefix: &[OsString], args: &[&str]) -> Result<Output, GitOutputError> {
+/// [`run_git`] for a repository or a work tree of Dot's own, which `prefix`
+/// names completely: variables that lead Git to the user's do not count.
+pub(crate) fn run_git_apart(prefix: &[OsString], args: &[&str]) -> Option<Output> {
     let mut cmd = crate::init_client_identity::host_git_command();
+    crate::temp::scrub_repository_selectors(&mut cmd);
+    run_git_command(cmd, prefix, args).ok()
+}
+
+pub(crate) fn run_git_typed(prefix: &[OsString], args: &[&str]) -> Result<Output, GitOutputError> {
+    let cmd = crate::init_client_identity::host_git_command();
+    run_git_command(cmd, prefix, args)
+}
+
+fn run_git_command(
+    mut cmd: std::process::Command,
+    prefix: &[OsString],
+    args: &[&str],
+) -> Result<Output, GitOutputError> {
     cmd.args(prefix)
         .args(args)
         .stdin(Stdio::null())

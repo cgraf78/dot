@@ -4,51 +4,95 @@
 //! Dot never stashes: applying a stash again can leave conflict markers in the
 //! live file, bring back a file that was deleted, and drop what replaced a
 //! tracked file or directory. A checkout without edits is rebased. One with
-//! edits is only moved forward, which Git does without touching edited files,
-//! and not at all if the update changes them or commits have to be replayed.
+//! edits is only moved to another commit, which Git does without touching edited
+//! files, and not at all if the update changes them. Commits that the upstream
+//! does not have are replayed beforehand, in a work tree of their own.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::repos_base::{literal_path, run_git};
+use crate::repos_base::{literal_path, run_git, run_git_apart};
 use crate::repos_pull::{
-    absolute_git_dir, fast_forward_command, git_hint, rebase_command, throttled,
+    NO_HOOKS, absolute_git_dir, fast_forward_command, git_hint, rebase_command, throttled,
 };
 
 /// How a skipped pull and its record name edits that block it.
 pub(crate) const LOCAL_EDITS: &str = "local edits block the pull";
 
+/// The work tree in the Git directory where commits are replayed. The name is
+/// fixed, so the next update removes one that a kill has left.
+const REPLAY: &str = "dot-replay";
+
+/// Settings that must not count for that work tree and what is done in it. The
+/// user's branches stay where they are, no process stays behind, and Git writes
+/// no extension into the repository that an older one does not know.
+const REPLAY_CONFIG: [&str; 6] = [
+    "-c",
+    "rebase.updateRefs=false",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "worktree.useRelativePaths=false",
+];
+
 /// What the edits mean for the pull.
 enum Obstacle {
     /// Nothing: there are no edits.
     Unedited,
-    /// Nothing, if the checkout is only moved forward. These files have the new
-    /// version already.
+    /// Nothing, if the checkout is only moved. These files have the new version
+    /// already.
     Beside(Vec<String>),
     /// The update changes these edited files.
     Changed(Vec<String>),
     /// These files are edited, and there are commits that the upstream does not
-    /// have: the user's own, or some that it has dropped.
+    /// have, the user's own or some that it has dropped, which cannot be
+    /// replayed on it.
     Commits(Vec<String>),
+}
+
+/// The commits that the upstream does not have, replayed on it.
+struct Replayed {
+    /// The last of the new commits.
+    tip: String,
+    /// A merge of the old commits with the new ones that has the files of `tip`.
+    /// The checkout can be moved forward to it: Git refuses if it has got another
+    /// commit since, and there is no moment with files that do not belong to the
+    /// branch.
+    bridge: String,
 }
 
 /// The edits in one checkout, seen from the update it is about to get.
 pub(crate) struct LocalEdits {
     obstacle: Obstacle,
+    /// Where the pull leads, if that is not the upstream itself.
+    replayed: Option<Replayed>,
     /// Per-worktree git dir for the cron throttle.
     git_dir: Option<PathBuf>,
 }
 
 impl LocalEdits {
     /// Compare the edits under `prefix` with what a pull of `upstream` brings.
-    pub(crate) fn find(prefix: &[OsString], upstream: &str) -> Self {
-        let obstacle = obstacle(prefix, upstream);
+    /// `extra_args` are for a rebase.
+    pub(crate) fn find(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Self {
+        let (obstacle, replayed) = obstacle(prefix, upstream, extra_args);
         let git_dir = match obstacle {
             Obstacle::Changed(_) | Obstacle::Commits(_) => absolute_git_dir(prefix),
             Obstacle::Unedited | Obstacle::Beside(_) => None,
         };
-        Self { obstacle, git_dir }
+        Self {
+            obstacle,
+            replayed,
+            git_dir,
+        }
+    }
+
+    /// The commit whose files the pull of `upstream` brings.
+    pub(crate) fn target<'a>(&'a self, upstream: &'a str) -> &'a str {
+        self.replayed
+            .as_ref()
+            .map_or(upstream, |replayed| &replayed.bridge)
     }
 
     /// The files that keep the checkout from being pulled.
@@ -64,8 +108,7 @@ impl LocalEdits {
         !self.blocking().is_empty()
     }
 
-    /// The command that pulls `upstream`. `extra_args` are for a rebase, and
-    /// there is none beside edits.
+    /// The command that pulls `upstream`. `extra_args` are for a rebase.
     pub(crate) fn pull_command(
         &self,
         prefix: &[OsString],
@@ -74,7 +117,7 @@ impl LocalEdits {
     ) -> Vec<OsString> {
         match self.obstacle {
             Obstacle::Unedited => rebase_command(prefix, upstream, extra_args),
-            _ => fast_forward_command(prefix, upstream),
+            _ => fast_forward_command(prefix, self.target(upstream)),
         }
     }
 
@@ -84,8 +127,25 @@ impl LocalEdits {
         if let Obstacle::Beside(arrived) = &self.obstacle {
             for path in arrived {
                 let path = literal_path(path);
-                let _ = run_git(prefix, &["reset", "--quiet", upstream, "--", &path]);
+                let target = self.target(upstream);
+                let _ = run_git(prefix, &["reset", "--quiet", target, "--", &path]);
             }
+        }
+    }
+
+    /// After the pull: leave the bridge for the replayed commits, which have the
+    /// same files. If this does not happen, the next rebase drops the bridge.
+    pub(crate) fn settle(&self, prefix: &[OsString]) {
+        if let Some(Replayed { tip, bridge }) = &self.replayed {
+            let args = [
+                "update-ref",
+                "-m",
+                "dot update: replayed",
+                "HEAD",
+                tip,
+                bridge,
+            ];
+            let _ = run_git(prefix, &args);
         }
     }
 
@@ -95,7 +155,7 @@ impl LocalEdits {
         let hint = git_hint(prefix, "diff HEAD");
         if matches!(self.obstacle, Obstacle::Commits(_)) {
             return format!(
-                "is not updated, because it has commits that its upstream does not have, and also uncommitted edits: {files}; commit or undo the edits (see {hint})"
+                "is not updated, because it has commits that cannot be replayed on its upstream, and also uncommitted edits: {files}; commit or undo the edits (see {hint})"
             );
         }
         format!(
@@ -117,7 +177,11 @@ impl LocalEdits {
     }
 }
 
-fn obstacle(prefix: &[OsString], upstream: &str) -> Obstacle {
+fn obstacle(
+    prefix: &[OsString],
+    upstream: &str,
+    extra_args: &[OsString],
+) -> (Obstacle, Option<Replayed>) {
     let edited = || {
         // Dot does not update submodules, so one that is behind is no edit.
         let args = ["--name-only", "-z", "--ignore-submodules=all", "HEAD"];
@@ -133,28 +197,36 @@ fn obstacle(prefix: &[OsString], upstream: &str) -> Obstacle {
         found
     };
     if edited().is_empty() {
-        return Obstacle::Unedited;
+        return (Obstacle::Unedited, None);
     }
     // Without a refresh, a file that only has a new time counts too.
     let _ = run_git(prefix, &["update-index", "-q", "--refresh"]);
     let edited = edited();
     if edited.is_empty() {
-        return Obstacle::Unedited;
+        return (Obstacle::Unedited, None);
     }
     let text = |paths: Vec<Vec<u8>>| -> Vec<String> {
         let lossy = |path: Vec<u8>| String::from_utf8_lossy(&path).into_owned();
         paths.into_iter().map(lossy).collect()
     };
     let behind = ["merge-base", "--is-ancestor", "HEAD", upstream];
-    if !run_git(prefix, &behind).is_some_and(|output| output.status.success()) {
-        return Obstacle::Commits(text(edited));
-    }
+    let replayed = if run_git(prefix, &behind).is_some_and(|output| output.status.success()) {
+        None
+    } else {
+        let Some(replayed) = replay(prefix, upstream, extra_args) else {
+            return (Obstacle::Commits(text(edited)), None);
+        };
+        Some(replayed)
+    };
+    let target = replayed
+        .as_ref()
+        .map_or(upstream, |replayed| &replayed.bridge);
     let args = ["diff-tree", "-r", "-z", "--name-only", "--no-renames"];
-    let Some(changed) = names(prefix, &[&args[..], &["HEAD", upstream]].concat()) else {
-        return Obstacle::Changed(text(edited));
+    let Some(changed) = names(prefix, &[&args[..], &["HEAD", target]].concat()) else {
+        return (Obstacle::Changed(text(edited)), None);
     };
     let Some(root) = work_tree(prefix) else {
-        return Obstacle::Changed(text(edited));
+        return (Obstacle::Changed(text(edited)), None);
     };
     let mut arrived = Vec::new();
     let mut blocking = Vec::new();
@@ -165,7 +237,7 @@ fn obstacle(prefix: &[OsString], upstream: &str) -> Obstacle {
         } else if changed.iter().any(|other| overlap(&path, other)) {
             // A name that is not UTF-8 cannot be passed on: assume the worst.
             let has_it = std::str::from_utf8(&path)
-                .is_ok_and(|path| crate::repos_dirty::has_version(prefix, upstream, path));
+                .is_ok_and(|path| crate::repos_dirty::has_version(prefix, target, path));
             if has_it {
                 arrived.push(path);
             } else {
@@ -174,10 +246,87 @@ fn obstacle(prefix: &[OsString], upstream: &str) -> Obstacle {
         }
     }
     if blocking.is_empty() {
-        Obstacle::Beside(text(arrived))
+        (Obstacle::Beside(text(arrived)), replayed)
     } else {
-        Obstacle::Changed(text(blocking))
+        (Obstacle::Changed(text(blocking)), None)
     }
+}
+
+/// Rebase the commits of the checkout on `upstream` in a work tree of its own,
+/// so that neither the checkout nor its edits are touched. `None` if that fails.
+fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Option<Replayed> {
+    let git = |prefix: &[OsString], args: &[&str]| {
+        let output = run_git_apart(prefix, args).filter(|output| output.status.success())?;
+        String::from_utf8(output.stdout).ok()
+    };
+    let id = |prefix: &[OsString], args: &[&str]| {
+        git(prefix, args).map(|found| found.trim_end().to_string())
+    };
+    let head = id(prefix, &["rev-parse", "--verify", "HEAD"])?;
+    // `@{upstream}` means nothing in the other work tree.
+    let onto = id(prefix, &["rev-parse", "--verify", upstream])?;
+    let git_dir = absolute_git_dir(prefix)?;
+    discard_leftovers(prefix, &git_dir);
+    let dir = git_dir.join(REPLAY);
+    let path = dir.to_str()?;
+    let extra: Option<Vec<&str>> = extra_args.iter().map(|arg| arg.to_str()).collect();
+    // The copy of a private file is private too.
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+    let main = replay_prefix(prefix);
+    // Both are named, because a setting can lead Git from one to the other: a
+    // rebase in the live files is what this has to avoid.
+    let other = replay_prefix(&[
+        format!("--git-dir={path}/.git").into(),
+        format!("--work-tree={path}").into(),
+    ]);
+    // Forced twice, because Git may still know, and have locked, a directory
+    // that is gone.
+    let add = [
+        "worktree", "add", "--force", "--force", "--detach", path, &head,
+    ];
+    let rebase = ["rebase", "--quiet", "--no-autostash", &onto];
+    let replayed = extra.and_then(|extra| {
+        git(&main, &add)?;
+        git(&other, &[&rebase[..], &extra].concat())?;
+        let tip = id(&other, &["rev-parse", "--verify", "HEAD"])?;
+        let files = format!("{tip}^{{tree}}");
+        let commit = [
+            "commit-tree",
+            "-p",
+            &head,
+            "-p",
+            &tip,
+            "-m",
+            "dot update",
+            &files,
+        ];
+        let bridge = id(&other, &commit)?;
+        Some(Replayed { tip, bridge })
+    });
+    discard_leftovers(prefix, &git_dir);
+    replayed
+}
+
+/// `prefix` for Git commands around a replay.
+fn replay_prefix(prefix: &[OsString]) -> Vec<OsString> {
+    let config = NO_HOOKS.iter().chain(&REPLAY_CONFIG).map(OsString::from);
+    config.chain(prefix.iter().cloned()).collect()
+}
+
+/// Remove the work tree of a replay, which may be one that a kill has left, from
+/// the Git directory `git_dir`.
+pub(crate) fn discard_leftovers(prefix: &[OsString], git_dir: &Path) {
+    let dir = git_dir.join(REPLAY);
+    if dir.symlink_metadata().is_err() {
+        return;
+    }
+    if let Some(path) = dir.to_str() {
+        // Twice, because Git locks it while it is filled.
+        let remove = ["worktree", "remove", "--force", "--force", path];
+        let _ = run_git_apart(&replay_prefix(prefix), &remove);
+    }
+    // One that Git does not know, or that a signal keeps it from removing.
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The directory above the tracked `path` that the user has replaced by a file

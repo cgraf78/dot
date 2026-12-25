@@ -775,19 +775,32 @@ fn pull_edited(
     edit(&fixture.overlay);
     let before = files(&fixture.overlay);
     let (outcome, _, warnings) = fixture.pull(&fixture.origin_text, optional, None, false);
-    let stash = dot_test_support::git()
-        .arg("-C")
-        .arg(&fixture.overlay)
-        .args(["stash", "list"])
-        .output()
-        .unwrap();
-    assert!(stash.stdout.is_empty(), "nothing is left in the stash");
+    assert_eq!(git_text(&fixture.overlay, &["stash", "list"]), "");
+    assert_only_work_tree(&fixture.overlay);
     (
         outcome.status,
         String::from_utf8(warnings).unwrap(),
         before,
         files(&fixture.overlay),
     )
+}
+
+fn git_text(repo: &Path, args: &[&str]) -> String {
+    let output = dot_test_support::git()
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// Nothing is left of the work tree in which commits are replayed.
+#[cfg(unix)]
+fn assert_only_work_tree(repo: &Path) {
+    assert_eq!(git_text(repo, &["worktree", "list"]).lines().count(), 1);
+    assert!(!repo.join(".git/dot-replay").exists());
 }
 
 #[cfg(unix)]
@@ -817,7 +830,7 @@ fn a_pull_leaves_everything_alone_if_it_would_change_an_edited_file() {
     let other: Change = |root| put(root, "home/other.txt", "news\n");
     let mine: Change = |root| put(root, "home/overlay.txt", "mine\n");
     // The last column is a file that the warning has to name.
-    let cases: [(&str, Change, Change, &str); 16] = [
+    let cases: [(&str, Change, Change, &str); 17] = [
         ("edited", write, mine, "home/overlay.txt"),
         (
             "edited and staged",
@@ -910,10 +923,21 @@ fn a_pull_leaves_everything_alone_if_it_would_change_an_edited_file() {
             "home/overlay.txt",
         ),
         (
-            "edited, with a commit to replay",
-            other,
+            "edited, with a commit that does not apply",
+            write,
             |root| {
                 put_staged(root, "home/overlay.txt", "committed\n");
+                put_staged(root, "home/mine.txt", "v1\n");
+                commit(root, "mine");
+                put(root, "home/mine.txt", "mine\n");
+            },
+            "home/mine.txt",
+        ),
+        (
+            "edited, with a commit beside it",
+            write,
+            |root| {
+                put_staged(root, "home/mine.txt", "mine\n");
                 commit(root, "mine");
                 put(root, "home/overlay.txt", "mine\n");
             },
@@ -1032,6 +1056,223 @@ fn a_pull_goes_on_beside_edits_that_it_does_not_change() {
         );
         assert_eq!(after, before, "{label}: {warnings}");
     }
+}
+
+/// What an overlay looks like after a pull that replayed commits.
+#[cfg(unix)]
+fn assert_replayed(fixture: &Fixture, label: &str, subjects: &str) {
+    let repo = &fixture.overlay;
+    let (outcome, _, warnings) = fixture.pull(&fixture.origin_text, false, None, false);
+    let warnings = String::from_utf8_lossy(&warnings);
+    assert_eq!(
+        outcome.status,
+        PullOverlayStatus::Changed,
+        "{label}: {warnings}"
+    );
+    assert_eq!(git_text(repo, &["log", "--format=%s"]), subjects, "{label}");
+    // Still on its branch, which still follows the same upstream.
+    let ahead = git_text(repo, &["rev-list", "--count", "HEAD..@{upstream}"]);
+    assert_eq!(ahead, "0\n", "{label}");
+    assert_only_work_tree(repo);
+}
+
+#[cfg(unix)]
+#[test]
+fn commits_are_replayed_beside_edits() {
+    // Each commit is the user's own, or one that the upstream has dropped.
+    let cases: [(&str, &str, &str); 2] = [
+        ("an edit in another file", "home/other.txt", "v1\n"),
+        (
+            "an edit in the file of the commit",
+            "home/mine.txt",
+            "committed\n",
+        ),
+    ];
+    for (label, edited, committed) in cases {
+        let fixture = Fixture::new("overlay-replay");
+        put_staged(&fixture.origin, "home/other.txt", "v1\n");
+        commit(&fixture.origin, "other");
+        git(&fixture.overlay, &["pull", "-q", "--ff-only"]);
+        put_staged(&fixture.origin, "home/overlay.txt", "news\n");
+        commit(&fixture.origin, "news");
+        let repo = &fixture.overlay;
+        put_staged(repo, "home/mine.txt", "committed\n");
+        commit(repo, "mine");
+        put(repo, edited, "edit\n");
+        put_staged(repo, "home/staged.txt", "staged\n");
+        // A commit gate must not run.
+        let hooks = repo.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        for hook in ["pre-rebase", "post-checkout", "prepare-commit-msg"] {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(hooks.join(hook), "#!/bin/sh\ntouch ../ran; exit 1\n").unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(hooks.join(hook), mode).unwrap();
+        }
+        // What a killed update leaves.
+        put(&repo.join(".git"), "dot-replay/home/left.txt", "left\n");
+
+        let first = git_text(repo, &["log", "--reverse", "--format=%s"]);
+        let first = first.lines().next().unwrap().to_string();
+        assert_replayed(&fixture, label, &format!("mine\nnews\nother\n{first}\n"));
+        let after = files(repo);
+        assert_eq!(after["home/overlay.txt"].1, "news\n", "{label}");
+        assert_eq!(after[edited].1, "edit\n", "{label}");
+        let blob = git_text(repo, &["show", &format!("HEAD:{edited}")]);
+        assert_eq!(blob, committed, "{label}");
+        assert_eq!(
+            git_text(repo, &["status", "--porcelain"]),
+            format!(" M {edited}\nA  home/staged.txt\n"),
+            "{label}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rewritten_upstream_is_pulled_beside_an_edit() {
+    let fixture = Fixture::new("overlay-rewritten");
+    put_staged(&fixture.origin, "home/other.txt", "v1\n");
+    commit(&fixture.origin, "other");
+    git(&fixture.overlay, &["pull", "-q", "--ff-only"]);
+    put_staged(&fixture.origin, "home/new.txt", "new\n");
+    git(
+        &fixture.origin,
+        &["commit", "-q", "--amend", "-m", "rewritten"],
+    );
+    put(&fixture.overlay, "home/overlay.txt", "edit\n");
+    let first = git_text(&fixture.overlay, &["log", "-1", "--format=%s", "HEAD~1"]);
+    // Git drops the old commit, because it adds nothing any more.
+    assert_replayed(&fixture, "rewritten", &format!("rewritten\n{first}"));
+    let after = files(&fixture.overlay);
+    assert_eq!(after["home/new.txt"].1, "new\n");
+    assert_eq!(after["home/overlay.txt"].1, "edit\n");
+}
+
+/// Git knows the work tree of a killed update, but its directory is gone, or it
+/// is still there and half filled. Git locks it until it is filled.
+#[cfg(unix)]
+#[test]
+fn a_replay_that_was_killed_does_not_hold_up_the_next_one() {
+    for (gone, locked) in [(true, false), (true, true), (false, false), (false, true)] {
+        let fixture = Fixture::new("overlay-replay-killed");
+        diverge_cleanly(&fixture);
+        let repo = &fixture.overlay;
+        put_staged(repo, "home/edited.txt", "edit\n");
+        let dir = repo.join(".git/dot-replay");
+        let path = dir.to_str().unwrap();
+        git(repo, &["worktree", "add", "-q", "--detach", path, "HEAD"]);
+        if locked {
+            git(repo, &["worktree", "lock", path]);
+        }
+        if gone {
+            std::fs::remove_dir_all(&dir).unwrap();
+        } else {
+            put(&dir, "home/overlay.txt", "half\n");
+        }
+        let (outcome, _, warnings) = fixture.pull(&fixture.origin_text, false, None, false);
+        let warnings = String::from_utf8_lossy(&warnings);
+        assert_eq!(
+            outcome.status,
+            PullOverlayStatus::Changed,
+            "gone={gone} locked={locked}: {warnings}"
+        );
+        assert_only_work_tree(repo);
+        assert_eq!(files(repo)["home/edited.txt"].1, "edit\n");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_leftover_replay_goes_with_the_next_update_that_needs_none() {
+    let fixture = Fixture::new("overlay-replay-leftover");
+    let repo = &fixture.overlay;
+    let dir = repo.join(".git/dot-replay");
+    let path = dir.to_str().unwrap();
+    git(repo, &["worktree", "add", "-q", "--detach", path, "HEAD"]);
+    put_staged(&fixture.origin, "home/other.txt", "news\n");
+    commit(&fixture.origin, "news");
+    let (outcome, _, _) = fixture.pull(&fixture.origin_text, false, None, false);
+    assert_eq!(outcome.status, PullOverlayStatus::Changed);
+    assert_only_work_tree(repo);
+}
+
+/// With these settings the work tree of the replay would be the live one, or the
+/// rebase would move the user's branches.
+#[cfg(unix)]
+#[test]
+fn a_replay_stays_in_its_work_tree_whatever_the_user_has_set() {
+    for applies in [true, false] {
+        let fixture = Fixture::new("overlay-replay-settings");
+        let repo = &fixture.overlay;
+        diverge_cleanly(&fixture);
+        if !applies {
+            put_staged(repo, "home/new.txt", "mine\n");
+            commit(repo, "conflict");
+        }
+        // Only the index has this edit, so a rebase in the live files could run.
+        git(repo, &["rm", "-q", "--cached", "home/overlay.txt"]);
+        git(repo, &["branch", "other"]);
+        git(repo, &["config", "core.repositoryFormatVersion", "1"]);
+        git(repo, &["config", "extensions.worktreeConfig", "true"]);
+        git(repo, &["config", "core.worktree", &repo.to_string_lossy()]);
+        git(repo, &["config", "rebase.updateRefs", "true"]);
+        git(repo, &["config", "worktree.useRelativePaths", "true"]);
+        let other = git_text(repo, &["rev-parse", "other"]);
+        let config = std::fs::read_to_string(repo.join(".git/config")).unwrap();
+        let mut expected = files(repo);
+
+        let (outcome, _, warnings) = fixture.pull(&fixture.origin_text, false, None, false);
+        let warnings = String::from_utf8_lossy(&warnings);
+        let status = if applies {
+            expected.insert("home/new.txt".into(), (0o644, "new\n".into()));
+            PullOverlayStatus::Changed
+        } else {
+            PullOverlayStatus::LocalEdits
+        };
+        assert_eq!(outcome.status, status, "applies={applies}: {warnings}");
+        assert_eq!(files(repo), expected, "applies={applies}");
+        assert_eq!(git_text(repo, &["rev-parse", "other"]), other);
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".git/config")).unwrap(),
+            config
+        );
+        assert_only_work_tree(repo);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_commit_during_the_replay_is_kept() {
+    let fixture = Fixture::new("overlay-replay-late");
+    let repo = &fixture.overlay;
+    put_staged(&fixture.origin, ".gitattributes", "late.txt filter=late\n");
+    put_staged(&fixture.origin, "home/late.txt", "v1\n");
+    commit(&fixture.origin, "late.txt");
+    git(repo, &["pull", "-q", "--ff-only"]);
+    diverge_cleanly(&fixture);
+    put_staged(repo, "home/edited.txt", "edit\n");
+    // The filter runs when Git fills the other work tree.
+    let ran = repo.join(".git/ran");
+    let smudge = format!(
+        "sh -c 'cat; [ -e {ran} ] || {{ : >{ran}; env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C {repo} commit --allow-empty -qm LATE -- home/overlay.txt; }}'",
+        ran = ran.display(),
+        repo = repo.display(),
+    );
+    git(repo, &["config", "filter.late.smudge", &smudge]);
+
+    let (outcome, _, _) = fixture.pull(&fixture.origin_text, false, None, false);
+    assert!(ran.exists());
+    assert_eq!(outcome.status, PullOverlayStatus::Failed);
+    let last = || git_text(repo, &["log", "-1", "--format=%s"]);
+    assert_eq!(last(), "LATE\n");
+    assert_eq!(files(repo)["home/edited.txt"].1, "edit\n");
+
+    let (outcome, _, warnings) = fixture.pull(&fixture.origin_text, false, None, false);
+    let warnings = String::from_utf8_lossy(&warnings);
+    assert_eq!(outcome.status, PullOverlayStatus::Changed, "{warnings}");
+    assert_eq!(last(), "LATE\n");
+    assert_eq!(files(repo)["home/new.txt"].1, "new\n");
 }
 
 #[cfg(unix)]

@@ -1250,7 +1250,7 @@ fn sync_tail(
 /// Record a pull that local edits blocked, with the names of the files: under
 /// cron the warning comes once a day, and doctor reads the record.
 fn fail_for_edits(inputs: &EngineInputs<'_>, name: &str, prefix: &[OsString]) {
-    let edits = crate::repos_pull_edits::LocalEdits::find(prefix, "@{upstream}");
+    let edits = crate::repos_pull_edits::LocalEdits::find(prefix, "@{upstream}", inputs.extra_args);
     inputs.fail(crate::update_status::STAGE_REPOS, name, &edits.detail());
 }
 
