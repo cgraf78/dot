@@ -210,6 +210,12 @@ descendant before releasing the retained leader. The standalone public timeout
 helper has the stronger Linux subreaper contract and cleans an attributable
 detached descendant even after an otherwise successful leader exit.
 
+Because orphans come to the `dot` process there, it also reaps those that end
+while a command still runs, about four times a second. It never takes the status
+of a child that it waits for: each one is registered until its owner has the
+status, and nothing is reaped while a launch is in progress. A program that
+embeds the crate is left alone, since its own children are not known.
+
 Coordinator-created result/output file handles remain authoritative throughout
 execution. Replacing their directory entries cannot redirect readers to FIFOs
 or foreign files. Suites write the supplied result file in place, as the public

@@ -140,6 +140,7 @@ fn supervise(
                 };
             }
         }
+        crate::cleanup::reap_orphans();
         std::thread::sleep(Duration::from_millis(1));
     }
 }
