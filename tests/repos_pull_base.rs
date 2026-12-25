@@ -6,7 +6,7 @@ use std::process::Stdio;
 
 use dot::log::Log;
 use dot::repos_base::{Base, Topology};
-use dot::repos_overlays::DestinationInputs;
+use dot::repos_overlays::{DestinationInputs, QuarantineInputs, RollbackSnapshot};
 use dot::repos_pull::{PullBaseInputs, PullBaseOutcome, PullStatus, SkipReason, pull_base};
 use dot::repos_pull_queries::CandidateEnv;
 use dot_test_support::TempDir;
@@ -140,6 +140,11 @@ fn run_in(
     run_with(side, topology, quiet, verbose, &[])
 }
 
+/// [`run`] for a client where Dot has set `links` (path and target).
+fn run_linked(side: &Side, links: &[(&str, &str)]) -> (PullBaseOutcome, Vec<u8>, Vec<u8>) {
+    run_all(side, Topology::Ordinary, false, false, &[], links)
+}
+
 /// [`run_in`] with extra rebase arguments (for example `--exec` to
 /// stop the rebase without a conflict).
 fn run_with(
@@ -148,6 +153,18 @@ fn run_with(
     quiet: bool,
     verbose: bool,
     extra: &[&str],
+) -> (PullBaseOutcome, Vec<u8>, Vec<u8>) {
+    run_all(side, topology, quiet, verbose, extra, &[])
+}
+
+/// [`run_with`] and [`run_linked`] together.
+fn run_all(
+    side: &Side,
+    topology: Topology,
+    quiet: bool,
+    verbose: bool,
+    extra: &[&str],
+    links: &[(&str, &str)],
 ) -> (PullBaseOutcome, Vec<u8>, Vec<u8>) {
     let extra: Vec<OsString> = extra.iter().map(OsString::from).collect();
     let home = side.home.to_string_lossy().into_owned();
@@ -184,10 +201,18 @@ fn run_with(
     let mut moves = dot::temp::MoveCache::default();
     let tool = moves.tool().unwrap();
     let log = Log::new(false, false);
+    let quarantine = (!links.is_empty()).then(|| QuarantineInputs {
+        snapshot: RollbackSnapshot {
+            paths: links.iter().map(|link| link.0.to_string()).collect(),
+            targets: links.iter().map(|link| link.1.to_string()).collect(),
+        },
+        context: dest.clone(),
+        tool: tool.clone(),
+    });
     let inputs = PullBaseInputs {
         base: &base,
         candidate: &candidate,
-        quarantine: None,
+        quarantine,
         overlays: &[],
         dest: &dest,
         manifest: &side.manifest,
@@ -806,4 +831,83 @@ fn pull_base_skips_a_merge_the_user_has_not_committed() {
     assert!(stderr.contains("merge"), "{stderr}");
     assert!(side.home.join(".git/MERGE_HEAD").exists());
     assert!(!side.home.join("newfile.txt").exists());
+}
+
+/// A client where `file` is a link to `target`, which Git skips, while the
+/// origin has a new version of the file.
+fn linked(file: &str, target: &str) -> Side {
+    let side = Side::new("current");
+    stage(&side.origin, file, b"old\n");
+    commit(&side.origin, "seed the file");
+    git(&side.home, &["pull", "-q"]);
+    let live = side.home.join(file);
+    std::fs::create_dir_all(side.home.join("overlay")).unwrap();
+    std::fs::write(side.home.join("overlay/file"), "overlay\n").unwrap();
+    std::fs::remove_file(&live).unwrap();
+    std::os::unix::fs::symlink(target, &live).unwrap();
+    git(&side.home, &["update-index", "--skip-worktree", file]);
+    stage(&side.origin, file, b"news\n");
+    commit(&side.origin, "news");
+    side
+}
+
+#[test]
+fn pull_base_updates_a_file_under_its_link_and_sets_the_link_again() {
+    let ours = "overlay/file";
+    let side = linked("base.txt", ours);
+    let (outcome, _stdout, stderr) = run_linked(&side, &[("base.txt", ours)]);
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert_eq!(outcome.status, PullStatus::Changed, "{stderr}");
+    // At once, not only when the overlays are linked: their pulls can take long.
+    let live = side.home.join("base.txt");
+    assert_eq!(std::fs::read_link(&live).unwrap(), Path::new(ours));
+    assert_eq!(git_stdout(&side.home, &["show", "HEAD:base.txt"]), "news\n");
+    assert!(git_stdout(&side.home, &["ls-files", "-v", "base.txt"]).starts_with("S "));
+}
+
+#[test]
+fn pull_base_leaves_a_link_that_is_not_the_recorded_one() {
+    // The user can put it there after the links were recorded.
+    let side = linked("base.txt", "elsewhere");
+    let (outcome, _stdout, _stderr) = run_linked(&side, &[("base.txt", "overlay/file")]);
+    assert_eq!(outcome.status, PullStatus::Failed);
+    let live = side.home.join("base.txt");
+    assert_eq!(std::fs::read_link(&live).unwrap(), Path::new("elsewhere"));
+}
+
+#[test]
+fn pull_base_takes_the_name_of_a_linked_file_for_no_pattern() {
+    // `git checkout -- '[b]ase.txt'` restores `base.txt`, too.
+    let (file, ours) = ("[b]ase.txt", "overlay/file");
+    let side = linked(file, ours);
+    std::fs::write(side.home.join("base.txt"), "mine\n").unwrap();
+    let (outcome, _stdout, stderr) = run_linked(&side, &[(file, ours)]);
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert_eq!(outcome.status, PullStatus::Changed, "{stderr}");
+    let edited = std::fs::read_to_string(side.home.join("base.txt")).unwrap();
+    assert_eq!(edited, "mine\n");
+}
+
+#[test]
+fn pull_base_keeps_the_directory_of_a_linked_file_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (file, ours) = ("private/deep/file", "../../overlay/file");
+    let side = linked(file, ours);
+    let dirs = ["private", "private/deep"].map(|dir| side.home.join(dir));
+    for dir in &dirs {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // Git removes the directories together with their only file.
+    git(&side.origin, &["rm", "-q", file]);
+    commit(&side.origin, "remove");
+    let (outcome, _stdout, stderr) = run_linked(&side, &[(file, ours)]);
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert_eq!(outcome.status, PullStatus::Changed, "{stderr}");
+    let live = std::fs::read_link(side.home.join(file)).unwrap();
+    assert_eq!(live, Path::new(ours));
+    for dir in &dirs {
+        let mode = dir.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{}", dir.display());
+    }
 }

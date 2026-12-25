@@ -20,7 +20,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use crate::overlays::is_worktree;
-use crate::repos_base::{RepoKind, overlay_path_sync, run_git};
+use crate::repos_base::{RepoKind, literal_path, overlay_path_sync, run_git};
 use crate::repos_pull_support::{FETCH_LIMIT, FetchEnd, fetch_quietly, fetch_timeout_notice};
 
 /// Arguments of a diff that fails if a file differs, whatever the user has
@@ -143,7 +143,7 @@ pub fn checkout_dirty_files(prefix: &[OsString]) {
         if crate::cancellation::check().is_err() {
             break;
         }
-        let _ = run_git(prefix, &["checkout", "--", file.as_str()]);
+        let _ = run_git(prefix, &["checkout", "--", &literal_path(&file)]);
     }
 }
 
@@ -273,7 +273,7 @@ pub fn dirty_files_match_ref(worktree: &str, remote_ref: &str, prefix: &[OsStrin
 /// Git compares only files that are in the index, so one that was taken out of it
 /// but is still there counts as different.
 pub(crate) fn has_version(prefix: &[OsString], version: &str, file: &str) -> bool {
-    let path = format!(":(top,literal){file}");
+    let path = literal_path(file);
     run_git(prefix, &["ls-files", "--others", "--", &path])
         .is_some_and(|output| output.status.success() && output.stdout.is_empty())
         && git_quiet_ok(
@@ -291,7 +291,7 @@ pub(crate) fn has_version(prefix: &[OsString], version: &str, file: &str) -> boo
 /// one, or one from a commit that was not pushed, would overwrite the file,
 /// although the user has put it back since.
 fn is_restorable(prefix: &[OsString], remote_ref: &str, file: &str) -> bool {
-    let path = format!(":(top,literal){file}");
+    let path = literal_path(file);
     let indexed = |version: &str| {
         let args = ["diff-index", "--cached", "--quiet", version, "--", &path];
         git_quiet_ok(prefix, &args)
@@ -327,9 +327,9 @@ pub fn normalize_dirty_files(prefix: &[OsString]) {
         }
         if git_quiet_ok(
             prefix,
-            &[&DIFF_CONTENT[..], &["--", file.as_str()]].concat(),
+            &[&DIFF_CONTENT[..], &["--", &literal_path(&file)]].concat(),
         ) {
-            let _ = run_git(prefix, &["checkout", "--", file.as_str()]);
+            let _ = run_git(prefix, &["checkout", "--", &literal_path(&file)]);
         }
     }
 }

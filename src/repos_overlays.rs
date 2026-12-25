@@ -455,8 +455,16 @@ pub struct RestoreInstalledInputs<'a> {
 /// topology reads untracked, like the shell's rc 128).
 fn restore_tracked(base: &repos_base::Base, rel: &str) -> bool {
     match base.git_prefix() {
-        Some(prefix) => repos_base::run_git(&prefix, &["ls-files", "--error-unmatch", "--", rel])
-            .is_some_and(|output| output.status.success()),
+        Some(prefix) => repos_base::run_git(
+            &prefix,
+            &[
+                "ls-files",
+                "--error-unmatch",
+                "--",
+                &repos_base::literal_path(rel),
+            ],
+        )
+        .is_some_and(|output| output.status.success()),
         None => false,
     }
 }
@@ -467,6 +475,22 @@ fn restore_mark_skip(base: &repos_base::Base, rel: &str) -> bool {
         Some(prefix) => repos_base::run_git(&prefix, &["update-index", "--skip-worktree", rel])
             .is_some_and(|output| output.status.success()),
         None => false,
+    }
+}
+
+/// Tell Git again to skip those of `rels` that are its files, but Dot's `links`
+/// now (path and target). A Dot that was killed between the two steps leaves
+/// such a link unmarked, and it looks like an edit then.
+pub(crate) fn mark_links<'a>(
+    base: &repos_base::Base,
+    home: &str,
+    links: impl Iterator<Item = (&'a String, &'a String)>,
+    rels: &[String],
+) {
+    for (rel, target) in links {
+        if rels.contains(rel) && restore_link_points(home, rel, target) {
+            restore_mark_skip(base, rel);
+        }
     }
 }
 
@@ -1077,8 +1101,11 @@ pub fn skip_worktree(base: &repos_base::Base, rel: &str) -> bool {
         Some(prefix) => prefix,
         None => return false,
     };
-    repos_base::run_git(&prefix, &["ls-files", "-v", "--", rel])
-        .is_some_and(|output| output.stdout.get(..2) == Some(b"S ".as_slice()))
+    repos_base::run_git(
+        &prefix,
+        &["ls-files", "-v", "--", &repos_base::literal_path(rel)],
+    )
+    .is_some_and(|output| output.stdout.get(..2) == Some(b"S ".as_slice()))
 }
 
 /// `_overlay_tracked_path_clean`: `rel` is visible to Git and
@@ -1092,8 +1119,11 @@ pub fn tracked_path_clean(base: &repos_base::Base, rel: &str) -> bool {
         Some(prefix) => prefix,
         None => return false,
     };
-    repos_base::run_git(&prefix, &["diff", "--quiet", "--", rel])
-        .is_some_and(|output| output.status.success())
+    repos_base::run_git(
+        &prefix,
+        &["diff", "--quiet", "--", &repos_base::literal_path(rel)],
+    )
+    .is_some_and(|output| output.status.success())
 }
 
 /// `_overlay_write_private_line`: atomically create `destination`
@@ -2594,7 +2624,7 @@ pub fn restore_tracked_path(
             crate::progress_ui::warn_line(palette, warning.as_bytes()),
         );
     }
-    if !base_git_ok(base, &["checkout", "--", rel]) {
+    if !base_git_ok(base, &["checkout", "--", &repos_base::literal_path(rel)]) {
         let warning = format!("  warning: could not restore overlay base path: {rel}");
         return (
             false,
