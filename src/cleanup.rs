@@ -5666,7 +5666,15 @@ fn forward_terminal() -> Option<(ForwardReader, Stdio)> {
             }
             && (!sized || libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ as _, &size) == 0)
     };
-    prepared.then(|| (ForwardReader::Terminal(master), Stdio::from(slave)))
+    if !prepared {
+        return None;
+    }
+    let child_end = slave.try_clone().ok()?;
+    let reader = ForwardReader::Terminal {
+        master,
+        _slave: slave,
+    };
+    Some((reader, Stdio::from(child_end)))
 }
 
 /// Allocate through the API-21-compatible primitives on Linux and Android.
@@ -5729,7 +5737,18 @@ enum ForwardReader {
     /// A private socket ([`SessionCapture`]).
     Socket(SessionCapture),
     /// A pseudo-terminal master ([`forward_terminal`]).
-    Terminal(std::fs::File),
+    Terminal {
+        master: std::fs::File,
+        /// Our own copy of the child's end, open for as long as we read. When
+        /// the last copy closes, macOS waits about half a second for the
+        /// output to be read and then discards it, so a finished child's last
+        /// lines vanished whenever Dot was late: a busy host, or a slow
+        /// terminal that Dot was writing to. The end of the output is the end
+        /// of the child, never an end of file here, so holding this cannot
+        /// keep Dot waiting. Declared after `master`: closing that first
+        /// spares the same wait when unread output is given up.
+        _slave: std::os::fd::OwnedFd,
+    },
 }
 
 /// Keep the forwarding terminal aligned with the user's terminal. The pager
@@ -5794,7 +5813,7 @@ impl ForwardReader {
                     .drain(output, &mut remaining, budget, false)
                     .map(|_| ())
             }
-            ForwardReader::Terminal(master) => {
+            ForwardReader::Terminal { master, .. } => {
                 use std::io::Read as _;
                 sync_terminal_size(master, group);
                 let mut drained = 0;
@@ -5809,7 +5828,7 @@ impl ForwardReader {
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                        // Every slave descriptor closed: nothing more can come.
+                        // The terminal was hung up: nothing more can come.
                         Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
                         Err(error) => return Err(error),
                     }
@@ -5888,7 +5907,7 @@ fn forward_drained(
     mut reader: ForwardReader,
     sink: &mut dyn std::io::Write,
 ) -> impl FnMut(bool) -> std::io::Result<()> {
-    let prompting = matches!(reader, ForwardReader::Terminal(_));
+    let prompting = matches!(reader, ForwardReader::Terminal { .. });
     let mut scratch = Vec::new();
     let mut sink_failed = false;
     move |final_pass| {
@@ -15920,6 +15939,96 @@ os._exit(0)
             sink.bytes, b"xxxxxxx",
             "partially delivered bytes were replayed"
         );
+    }
+
+    /// Longer than macOS keeps the output of a terminal that nobody holds open.
+    const LATE_READ: Duration = Duration::from_millis(1500);
+
+    #[test]
+    fn forward_terminal_keeps_the_output_of_a_finished_child_for_a_late_reader() {
+        let (mut reader, child_end) = forward_terminal().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "printf 'last line'"])
+            .stdin(Stdio::null())
+            .stdout(child_end);
+        let mut child = command.spawn().unwrap();
+        // The command holds a copy of the child's end until it is dropped.
+        drop(command);
+        assert!(child.wait().unwrap().success());
+        std::thread::sleep(LATE_READ);
+        let mut output = Vec::new();
+        reader
+            .drain(&mut output, COMMAND_CAPTURE_FINAL_BYTES)
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output), "last line");
+        // Only macOS loses output, but every platform shows whether our copy is
+        // still open: without one, the empty terminal reports its end.
+        let ForwardReader::Terminal { master, .. } = &mut reader else {
+            panic!("not a terminal");
+        };
+        let empty = std::io::Read::read(master, &mut [0; 1]).unwrap_err();
+        assert_eq!(empty.kind(), std::io::ErrorKind::WouldBlock, "{empty}");
+    }
+
+    #[test]
+    fn forward_terminal_delivers_the_last_line_past_a_stalled_sink() {
+        /// Holds up the supervisor once, like a terminal that is slow to scroll.
+        struct Stalled(Vec<u8>);
+        impl std::io::Write for Stalled {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    std::thread::sleep(LATE_READ);
+                }
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "printf 'first,' >&2; sleep 0.2; printf 'last' >&2"])
+            .stdin(Stdio::null());
+        let mut sink = Stalled(Vec::new());
+        let status = run_foreground_forward_stderr_terminal(command, &mut sink, None);
+        assert_eq!(status, 0);
+        assert_eq!(String::from_utf8_lossy(&sink.0), "first,last");
+    }
+
+    #[test]
+    fn forward_terminal_does_not_wait_for_a_process_that_keeps_it_open() {
+        let scope = dot_test_support::TempDir::new("forward-terminal-holder").unwrap();
+        let holder = scope.path().join("holder.pid");
+        let mut command = Command::new("/bin/sh");
+        // Like a connection that OpenSSH leaves in the background: stderr stays
+        // open in a process that outlives the command.
+        command
+            .args([
+                "-c",
+                "sleep 60 </dev/null >/dev/null & echo $! >\"$1\"; printf 'done' >&2",
+                "sh",
+            ])
+            .arg(&holder)
+            .stdin(Stdio::null());
+        let mut sink = Vec::new();
+        let started = Instant::now();
+        let status = run_foreground_forward_stderr_terminal(command, &mut sink, None);
+        let elapsed = started.elapsed();
+        let pid = read_pidfile(&holder);
+        // An adopted zombie would still answer a signal.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let alive = linux_process_info(pid as u32).is_some_and(|process| process.live);
+        // SAFETY: signal 0 only asks whether the process exists.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        // End the fixture before anything can fail.
+        reap_fixture_daemon(&holder);
+        assert!(alive, "the process that keeps the terminal open is gone");
+        assert_eq!(status, 0);
+        assert_eq!(String::from_utf8_lossy(&sink), "done");
+        assert!(elapsed < Duration::from_secs(30), "waited for {elapsed:?}");
     }
 
     #[test]
