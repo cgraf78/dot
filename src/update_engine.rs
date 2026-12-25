@@ -1057,6 +1057,10 @@ pub fn sync_repos(
             crate::repos_pull::LOST_UPSTREAM,
         );
     }
+    if outcome.base_skip == Some(crate::repos_pull::SkipReason::LocalEdits) {
+        let prefix = base.git_prefix().unwrap_or_default();
+        fail_for_edits(inputs, "dotfiles", &prefix);
+    }
     if outcome.rc != 0 || outcome.failed > 0 {
         // This pull covers only the base (no overlays yet), and apart from a
         // refused config the pull lanes report no reason beyond their stderr
@@ -1227,6 +1231,13 @@ fn sync_tail(
     }
 }
 
+/// Record a pull that local edits blocked, with the names of the files: under
+/// cron the warning comes once a day, and doctor reads the record.
+fn fail_for_edits(inputs: &EngineInputs<'_>, name: &str, prefix: &[OsString]) {
+    let edits = crate::repos_pull_edits::LocalEdits::find(prefix, "@{upstream}");
+    inputs.fail(crate::update_status::STAGE_REPOS, name, &edits.detail());
+}
+
 /// Overlay-only pull for a converge phase (the shell
 /// `_pull_overlays` with the ambient `OVERLAYS`).
 #[allow(clippy::too_many_arguments)]
@@ -1308,6 +1319,15 @@ fn pull_overlays_only(
             name,
             crate::repos_pull::LOST_UPSTREAM,
         );
+    }
+    for name in outcome.local_edits_names() {
+        let entry = crate::repos_pull_fleet::active_overlays(entries)
+            .into_iter()
+            .find(|overlay| overlay.name == name);
+        let prefix = entry.map_or_else(Vec::new, |overlay| {
+            vec![OsString::from("-C"), OsString::from(overlay.path)]
+        });
+        fail_for_edits(inputs, name, &prefix);
     }
     if outcome.rc != 0 {
         inputs.fail(

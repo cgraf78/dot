@@ -74,6 +74,7 @@ pub mod repos_prefetch;
 pub mod repos_pull;
 pub mod repos_pull_backup;
 pub mod repos_pull_clone;
+mod repos_pull_edits;
 pub mod repos_pull_fleet;
 pub mod repos_pull_normalize;
 pub mod repos_pull_overlay;

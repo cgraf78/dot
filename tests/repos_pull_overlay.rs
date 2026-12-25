@@ -86,7 +86,7 @@ impl Fixture {
             .unwrap();
         assert!(status.success());
         // `pull_overlay` runs git with the host's config; a repo-local
-        // identity keeps its autostash and rebase commits working on
+        // identity keeps its rebase commits working on
         // hosts (CI) with none configured.
         git(&overlay, &["config", "user.name", "t"]);
         git(&overlay, &["config", "user.email", "t@t"]);
@@ -309,22 +309,15 @@ fn invalid_candidates_and_diverged_updates_fail_without_installing_them() {
     let diverged = Fixture::new("overlay-diverged");
     stage(&diverged.overlay, "home/overlay.txt", b"local\n");
     commit(&diverged.overlay, "local");
-    stage(&diverged.overlay, "home/other.txt", b"seed\n");
-    commit(&diverged.overlay, "other");
-    stage(&diverged.overlay, "home/other.txt", b"user edit\n");
     stage(&diverged.origin, "home/overlay.txt", b"remote\n");
     commit(&diverged.origin, "remote");
     let outcome = diverged.pull(&diverged.origin_text, false, None, false).0;
     assert_eq!(outcome.status, PullOverlayStatus::Failed);
     // The failed rebase is aborted: no conflict markers in the live
-    // file, HEAD back on its branch, and the autostashed edit back.
+    // file, and HEAD back on its branch.
     assert_eq!(
         std::fs::read(diverged.overlay.join("home/overlay.txt")).unwrap(),
         b"local\n"
-    );
-    assert_eq!(
-        std::fs::read(diverged.overlay.join("home/other.txt")).unwrap(),
-        b"user edit\n"
     );
     assert!(!rebase_in_progress(&diverged.overlay));
     assert_eq!(
@@ -349,9 +342,8 @@ fn git_status(repo: &Path, args: &[&str]) -> Option<i32> {
         .code()
 }
 
-/// Proof that a rebase really started and was aborted, with the
-/// autostash consumed (identical bytes alone could also mean the
-/// rebase never started).
+/// Proof that a rebase really started and was aborted (identical bytes
+/// alone could also mean the rebase never started).
 fn assert_rebase_aborted(repo: &Path) {
     let output = |args: &[&str]| {
         let output = dot_test_support::git()
@@ -735,23 +727,329 @@ fn a_failed_abort_is_surfaced_even_for_optional_overlays() {
     }
 }
 
-#[test]
-fn a_conflicting_autostash_is_reported_as_failed() {
-    for optional in [false, true] {
-        let fixture = Fixture::new("overlay-autostash");
-        stage(&fixture.origin, "home/overlay.txt", b"remote\n");
-        commit(&fixture.origin, "remote");
-        stage(&fixture.overlay, "home/overlay.txt", b"user edit\n");
-        let (outcome, _, warnings) = fixture.pull(&fixture.origin_text, optional, None, false);
-        let warnings = String::from_utf8_lossy(&warnings);
-        assert_eq!(
-            outcome.status,
-            PullOverlayStatus::Failed,
-            "optional={optional}: {warnings}"
-        );
-        assert!(warnings.contains("stash"), "{warnings}");
-        assert!(warnings.contains("home/overlay.txt"), "{warnings}");
+/// Every file of a work tree, with its permissions and content.
+#[cfg(unix)]
+type Files = std::collections::BTreeMap<String, (u32, String)>;
+
+#[cfg(unix)]
+fn files(root: &Path) -> Files {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut found = Files::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.file_name().is_some_and(|name| name == ".git") {
+                continue;
+            }
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let mode = path.metadata().unwrap().permissions().mode() & 0o777;
+            let name = path.strip_prefix(root).unwrap().to_string_lossy();
+            let text = std::fs::read_to_string(&path).unwrap();
+            found.insert(name.into_owned(), (mode, text));
+        }
     }
+    found
+}
+
+/// What someone does to a work tree that has `home/overlay.txt`.
+#[cfg(unix)]
+type Change = fn(&Path);
+
+/// Pull an overlay whose user made `edit` while its origin got `news`: the
+/// status, the warnings, and the files before and after.
+#[cfg(unix)]
+fn pull_edited(
+    optional: bool,
+    news: Change,
+    edit: Change,
+) -> (PullOverlayStatus, String, Files, Files) {
+    let fixture = Fixture::new("overlay-edited");
+    news(&fixture.origin);
+    git(&fixture.origin, &["add", "-A"]);
+    commit(&fixture.origin, "news");
+    edit(&fixture.overlay);
+    let before = files(&fixture.overlay);
+    let (outcome, _, warnings) = fixture.pull(&fixture.origin_text, optional, None, false);
+    let stash = dot_test_support::git()
+        .arg("-C")
+        .arg(&fixture.overlay)
+        .args(["stash", "list"])
+        .output()
+        .unwrap();
+    assert!(stash.stdout.is_empty(), "nothing is left in the stash");
+    (
+        outcome.status,
+        String::from_utf8(warnings).unwrap(),
+        before,
+        files(&fixture.overlay),
+    )
+}
+
+#[cfg(unix)]
+fn put(root: &Path, file: &str, text: &str) {
+    let path = root.join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+#[cfg(unix)]
+fn put_staged(root: &Path, file: &str, text: &str) {
+    put(root, file, text);
+    git(root, &["add", file]);
+}
+
+#[cfg(unix)]
+fn set_mode(root: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = root.join("home/overlay.txt");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pull_leaves_everything_alone_if_it_would_change_an_edited_file() {
+    let write: Change = |root| put(root, "home/overlay.txt", "news\n");
+    let other: Change = |root| put(root, "home/other.txt", "news\n");
+    let mine: Change = |root| put(root, "home/overlay.txt", "mine\n");
+    // The last column is a file that the warning has to name.
+    let cases: [(&str, Change, Change, &str); 16] = [
+        ("edited", write, mine, "home/overlay.txt"),
+        (
+            "edited and staged",
+            write,
+            |root| put_staged(root, "home/overlay.txt", "mine\n"),
+            "home/overlay.txt",
+        ),
+        (
+            "staged, then put back",
+            write,
+            |root| {
+                put_staged(root, "home/overlay.txt", "mine\n");
+                put(root, "home/overlay.txt", "v1\n");
+            },
+            "home/overlay.txt",
+        ),
+        (
+            "edited at another place",
+            |root| put(root, "home/overlay.txt", "news\nv1\n"),
+            |root| put(root, "home/overlay.txt", "v1\n\n\n\nmine\n"),
+            "home/overlay.txt",
+        ),
+        (
+            "made executable",
+            write,
+            |root| set_mode(root, 0o755),
+            "home/overlay.txt",
+        ),
+        (
+            "deleted",
+            write,
+            |root| std::fs::remove_file(root.join("home/overlay.txt")).unwrap(),
+            "home/overlay.txt",
+        ),
+        (
+            "edited, deleted upstream",
+            |root| std::fs::remove_file(root.join("home/overlay.txt")).unwrap(),
+            mine,
+            "home/overlay.txt",
+        ),
+        (
+            "taken out of the index",
+            write,
+            |root| git(root, &["rm", "-q", "--cached", "home/overlay.txt"]),
+            "home/overlay.txt",
+        ),
+        (
+            "taken out of the index, deleted upstream",
+            |root| std::fs::remove_file(root.join("home/overlay.txt")).unwrap(),
+            |root| git(root, &["rm", "-q", "--cached", "home/overlay.txt"]),
+            "home/overlay.txt",
+        ),
+        (
+            "a new file where the upstream has a directory",
+            |root| put(root, "home/new/file", "news\n"),
+            |root| put_staged(root, "home/new", "mine\n"),
+            "home/new",
+        ),
+        (
+            "a new directory where the upstream has a file",
+            |root| put(root, "home/new", "news\n"),
+            |root| put_staged(root, "home/new/file", "mine\n"),
+            "home/new/file",
+        ),
+        (
+            "a new file, staged and deleted, that the upstream adds",
+            |root| put(root, "home/new", "news\n"),
+            |root| {
+                put_staged(root, "home/new", "mine\n");
+                std::fs::remove_file(root.join("home/new")).unwrap();
+            },
+            "home/new",
+        ),
+        (
+            "a file for a directory that gets a new file",
+            other,
+            |root| {
+                std::fs::remove_dir_all(root.join("home")).unwrap();
+                put(root, "home", "mine\n");
+            },
+            "home/overlay.txt",
+        ),
+        (
+            "a link for a directory that gets a new file",
+            other,
+            |root| {
+                std::fs::rename(root.join("home"), root.join("elsewhere")).unwrap();
+                std::os::unix::fs::symlink("elsewhere", root.join("home")).unwrap();
+            },
+            "home/overlay.txt",
+        ),
+        (
+            "edited, with a commit to replay",
+            other,
+            |root| {
+                put_staged(root, "home/overlay.txt", "committed\n");
+                commit(root, "mine");
+                put(root, "home/overlay.txt", "mine\n");
+            },
+            "home/overlay.txt",
+        ),
+        (
+            "edited after a commit renamed it",
+            write,
+            |root| {
+                git(root, &["mv", "home/overlay.txt", "home/renamed.txt"]);
+                commit(root, "rename");
+                put(root, "home/renamed.txt", "mine\n");
+            },
+            "home/renamed.txt",
+        ),
+    ];
+    for (label, news, edit, named) in cases {
+        // An optional overlay has its own way through the same steps.
+        let kinds: &[bool] = if label == "edited" {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &optional in kinds {
+            let (status, warnings, before, after) = pull_edited(optional, news, edit);
+            assert_eq!(after, before, "{label}: {warnings}");
+            assert_eq!(status, PullOverlayStatus::LocalEdits, "{label}: {warnings}");
+            assert!(
+                warnings.contains("work overlay is not updated, because ")
+                    && warnings.contains(&format!(" edits: {named}; ")),
+                "{label}: {warnings}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pull_goes_on_beside_edits_that_it_does_not_change() {
+    let write: Change = |root| put(root, "home/overlay.txt", "news\n");
+    let other: Change = |root| put(root, "home/other.txt", "news\n");
+    let delete: Change = |root| std::fs::remove_file(root.join("home/overlay.txt")).unwrap();
+    let cases: [(&str, Change, Change); 10] = [
+        ("edited", other, |root| {
+            put(root, "home/overlay.txt", "mine\n")
+        }),
+        ("edited and private", other, |root| {
+            put(root, "home/overlay.txt", "mine\n");
+            set_mode(root, 0o600);
+        }),
+        ("staged", other, |root| {
+            put_staged(root, "home/overlay.txt", "mine\n")
+        }),
+        ("deleted", other, delete),
+        ("new, staged and deleted", other, |root| {
+            put_staged(root, "home/new", "mine\n");
+            std::fs::remove_file(root.join("home/new")).unwrap();
+        }),
+        (
+            "edited, with settings for the user's own merges",
+            other,
+            |root| {
+                put(root, "home/overlay.txt", "mine\n");
+                git(root, &["config", "merge.verifySignatures", "true"]);
+                git(root, &["config", "merge.autoStash", "true"]);
+                for branch in ["main", "master"] {
+                    git(
+                        root,
+                        &[
+                            "config",
+                            &format!("branch.{branch}.mergeOptions"),
+                            "--squash",
+                        ],
+                    );
+                }
+            },
+        ),
+        (
+            "deleted on both sides",
+            |root| {
+                std::fs::remove_file(root.join("home/overlay.txt")).unwrap();
+                put(root, "home/other.txt", "news\n");
+            },
+            delete,
+        ),
+        ("taken out of the index", other, |root| {
+            git(root, &["rm", "-q", "--cached", "home/overlay.txt"]);
+        }),
+        (
+            "its directory replaced by a file",
+            |root| put(root, "other.txt", "news\n"),
+            |root| {
+                std::fs::remove_dir_all(root.join("home")).unwrap();
+                put(root, "home", "mine\n");
+            },
+        ),
+        (
+            "the news is there already",
+            |root| {
+                put(root, "home/overlay.txt", "news\n");
+                put(root, "home/other.txt", "news\n");
+            },
+            write,
+        ),
+    ];
+    for (label, news, edit) in cases {
+        let (status, warnings, before, mut after) = pull_edited(false, news, edit);
+        assert_eq!(status, PullOverlayStatus::Changed, "{label}: {warnings}");
+        let arrived = after
+            .remove("home/other.txt")
+            .or_else(|| after.remove("other.txt"));
+        assert_eq!(
+            arrived.map(|file| file.1).as_deref(),
+            Some("news\n"),
+            "{label}"
+        );
+        assert_eq!(after, before, "{label}: {warnings}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_with_only_a_new_time_is_pulled() {
+    let (status, warnings, _, after) = pull_edited(
+        false,
+        |root| put(root, "home/overlay.txt", "news\n"),
+        |root| {
+            std::fs::File::options()
+                .write(true)
+                .open(root.join("home/overlay.txt"))
+                .and_then(|file| file.set_modified(std::time::UNIX_EPOCH))
+                .unwrap();
+        },
+    );
+    assert_eq!(status, PullOverlayStatus::Changed, "{warnings}");
+    assert_eq!(after["home/overlay.txt"].1, "news\n");
 }
 
 #[test]
@@ -763,13 +1061,8 @@ fn an_unmerged_index_fails_every_pull_without_rebasing_over_it() {
         stage(&fixture.origin, "home/overlay.txt", b"remote\n");
         commit(&fixture.origin, "remote");
         stage(&fixture.overlay, "home/overlay.txt", b"user edit\n");
-        assert_eq!(
-            fixture
-                .pull(&fixture.origin_text, optional, None, false)
-                .0
-                .status,
-            PullOverlayStatus::Failed
-        );
+        // The user's own pull, or that of a Dot that did not look first.
+        git(&fixture.overlay, &["pull", "-q", "--rebase", "--autostash"]);
         stage(&fixture.origin, "home/later.txt", b"later\n");
         commit(&fixture.origin, "later");
         let (outcome, _, warnings) = fixture.pull(&fixture.origin_text, optional, None, false);

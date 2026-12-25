@@ -17,6 +17,7 @@ use crate::repos_base::Base;
 use crate::repos_config::has_upstream;
 use crate::repos_overlays::{DestinationInputs, QuarantineInputs};
 use crate::repos_pull_backup::{BackupConflictsInputs, backup_pull_conflicts};
+use crate::repos_pull_edits::LocalEdits;
 use crate::repos_pull_normalize::{normalize_updated_paths, snapshot_updated_path_parents};
 use crate::repos_pull_queries::{
     CandidateEnv, accept_current_generation, candidate_config_problem, repo_head, repo_head_is,
@@ -241,8 +242,10 @@ pub fn pull_repo(
 /// `pre-rebase` guard, for dot's own rebase only.
 const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
 
-/// Full argv for the unattended `rebase --autostash` onto the
-/// resolved `upstream` tip, with hooks disabled. `prefix` carries
+/// Full argv for the unattended rebase onto the resolved `upstream`
+/// tip, with hooks disabled. It never stashes, whatever the user has
+/// configured: Git refuses if an edit turns up at the last moment (see
+/// [`crate::repos_pull_edits`]). `prefix` carries
 /// the topology flags (`--git-dir=`/`--work-tree=` or `-C <path>`).
 pub(crate) fn rebase_command(
     prefix: &[OsString],
@@ -253,9 +256,31 @@ pub(crate) fn rebase_command(
     command.extend(NO_HOOKS.iter().map(OsString::from));
     command.extend(prefix.iter().cloned());
     command.push(OsString::from("rebase"));
-    command.push(OsString::from("--autostash"));
+    command.push(OsString::from("--no-autostash"));
     command.push(OsString::from(upstream));
     command.extend(extra_args.iter().cloned());
+    command
+}
+
+/// Full argv to move a checkout with local edits forward to `upstream`, like
+/// [`rebase_command`]. Git refuses to touch an edited file. The options
+/// overrule the user's settings for merges of their own. The one against
+/// stashing is a setting, because an older Git does not know its option.
+pub(crate) fn fast_forward_command(prefix: &[OsString], upstream: &str) -> Vec<OsString> {
+    let mut command = vec![crate::init_client_identity::host_git_program()];
+    command.extend(NO_HOOKS.iter().map(OsString::from));
+    command.extend(["-c", "merge.autoStash=false"].iter().map(OsString::from));
+    command.extend(prefix.iter().cloned());
+    let merge = [
+        "merge",
+        "--ff-only",
+        "--commit",
+        "--no-squash",
+        "--no-verify-signatures",
+        "--no-stat",
+    ];
+    command.extend(merge.iter().map(OsString::from));
+    command.push(OsString::from(upstream));
     command
 }
 
@@ -402,7 +427,7 @@ impl Stranded {
 /// prints only when `key` differs from the last warned state in
 /// [`WARNED_MARKER`]; interactive runs always print. Any printed
 /// warning records the key, so an interactive one also covers cron.
-fn throttled(git_dir: Option<&Path>, key: &str, quiet: bool) -> bool {
+pub(crate) fn throttled(git_dir: Option<&Path>, key: &str, quiet: bool) -> bool {
     let Some(dir) = git_dir else {
         return true;
     };
@@ -429,7 +454,7 @@ pub(crate) fn unaborted(prefix: &[OsString]) -> String {
 
 /// Absolute per-worktree git dir under `prefix` (where rebase state
 /// lives, including for linked worktrees), or `None` when git fails.
-fn absolute_git_dir(prefix: &[OsString]) -> Option<PathBuf> {
+pub(crate) fn absolute_git_dir(prefix: &[OsString]) -> Option<PathBuf> {
     let output = crate::repos_base::run_git(prefix, &["rev-parse", "--absolute-git-dir"])?;
     if !output.status.success() {
         return None;
@@ -451,7 +476,7 @@ fn rebase_state_exists(git_dir: &Path) -> bool {
 /// Whether `git_dir` holds any operation the user is in the middle
 /// of: a rebase, `git am`, merge, cherry-pick, or revert. dot must not
 /// rebase over one: a resolved but uncommitted merge has nothing
-/// unmerged, yet `rebase --autostash` would drop `MERGE_HEAD` and with
+/// unmerged, yet a rebase would drop `MERGE_HEAD` and with
 /// it the merge's second parent.
 fn session_exists(git_dir: &Path) -> bool {
     [
@@ -481,8 +506,8 @@ fn state_replaying(dir: &Path, head: &str, upstream: &str) -> Option<PathBuf> {
 }
 
 /// Longest plausible gap between writing [`INFLIGHT_MARKER`] and git
-/// writing the rebase's `orig-head` (the autostash comes first and
-/// can take a while over a large `$HOME` work tree). The small
+/// writing the rebase's `orig-head` (it looks at the whole work tree
+/// first, which can take a while for a large `$HOME`). The small
 /// allowance before the record covers coarse filesystem timestamps.
 const INFLIGHT_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
 const INFLIGHT_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
@@ -702,12 +727,10 @@ pub(crate) fn repeated_failure(prefix: &[OsString]) -> String {
     )
 }
 
-/// Unmerged index entries: conflict markers in live files. Either the
-/// autostash of the rebase that just succeeded did not reapply
-/// cleanly (the edit stays in the stash; git still exits 0), or they
-/// were already there before this run (that same leftover, or a merge
-/// the user is resolving). A pull on top of them would fail at best
-/// and read the markers as `current` at worst, so it fails instead.
+/// Unmerged index entries: conflict markers in live files, from a pull
+/// of the user or of an older Dot, which stashed edits. A pull on top of
+/// them would fail at best and read the markers as `current` at worst,
+/// so it fails instead.
 pub(crate) struct Unmerged {
     /// Unmerged paths, relative to the work tree.
     paths: Vec<String>,
@@ -715,12 +738,10 @@ pub(crate) struct Unmerged {
     git_dir: Option<PathBuf>,
     /// State identity for the once-per-state cron warning.
     key: String,
-    /// The autostash of this run's rebase produced them.
-    after_autostash: bool,
 }
 
 impl Unmerged {
-    fn new(paths: Vec<String>, prefix: &[OsString], after_autostash: bool) -> Self {
+    fn new(paths: Vec<String>, prefix: &[OsString]) -> Self {
         let key = format!(
             "Unmerged {} {}\n",
             crate::repos_pull_queries::repo_head(prefix),
@@ -730,7 +751,6 @@ impl Unmerged {
             paths,
             git_dir: absolute_git_dir(prefix),
             key,
-            after_autostash,
         }
     }
 
@@ -738,15 +758,9 @@ impl Unmerged {
     pub(crate) fn describe(&self, prefix: &[OsString]) -> String {
         let stash = git_hint(prefix, "stash list");
         let files = self.paths.join(", ");
-        if self.after_autostash {
-            format!(
-                "was updated, but uncommitted changes conflicted with the update and are kept in the stash (see {stash}); conflict markers are in: {files}"
-            )
-        } else {
-            format!(
-                "has unmerged paths with conflict markers in live files: {files}; pulls stay stopped until they are resolved (after an autostash conflict the uncommitted changes are kept in the stash, see {stash})"
-            )
-        }
+        format!(
+            "has unmerged paths with conflict markers in live files: {files}; pulls stay stopped until they are resolved (after an autostash conflict the uncommitted changes are kept in the stash, see {stash})"
+        )
     }
 
     /// Whether to print the warning now (once per state under cron;
@@ -780,15 +794,7 @@ pub(crate) fn check_index(prefix: &[OsString]) -> IndexCheck {
     if git_dir.as_deref().is_some_and(session_exists) {
         return IndexCheck::Session(Stranded::new(StrandedHead::UserSession, git_dir, prefix));
     }
-    IndexCheck::Unmerged(Unmerged::new(paths, prefix, false))
-}
-
-/// Unmerged entries left by a rebase git reported as successful:
-/// `rebase --autostash` exits 0 when reapplying the autostash
-/// conflicts, which must not read as a clean update.
-pub(crate) fn unmerged_after_pull(prefix: &[OsString]) -> Option<Unmerged> {
-    let paths = unmerged_paths(prefix);
-    (!paths.is_empty()).then(|| Unmerged::new(paths, prefix, true))
+    IndexCheck::Unmerged(Unmerged::new(paths, prefix))
 }
 
 /// Unmerged index paths (each once, in index order). Index-only, so
@@ -847,7 +853,7 @@ const INFLIGHT_MARKER: &str = "dot-rebase-inflight";
 /// warns once per state (see [`Stranded::warn_now`]).
 const WARNED_MARKER: &str = "dot-stranded-warned";
 
-/// Rebase bookkeeping around the `rebase --autostash` that
+/// Rebase bookkeeping around the rebase that
 /// [`pull_repo`] runs: the state observed before it (so a failure
 /// only aborts a rebase this run started) and the pair it replays.
 pub(crate) struct RebaseGuard {
@@ -867,14 +873,13 @@ pub(crate) struct RebaseGuard {
 impl RebaseGuard {
     /// Record the pre-pull state for replaying `head` onto the
     /// resolved `upstream` tip. With no session in progress, a stale
-    /// in-flight or warned record is meaningless and is dropped.
+    /// in-flight record is meaningless and is dropped.
     pub(crate) fn arm(prefix: &[OsString], head: &str, upstream: &str) -> Self {
         let git_dir = absolute_git_dir(prefix);
         let armed = git_dir.as_deref().is_some_and(|dir| !session_exists(dir));
         if armed {
             if let Some(dir) = git_dir.as_deref() {
                 let _ = std::fs::remove_file(dir.join(INFLIGHT_MARKER));
-                let _ = std::fs::remove_file(dir.join(WARNED_MARKER));
             }
         }
         Self {
@@ -922,9 +927,11 @@ impl RebaseGuard {
     /// Record this attempt as in flight just before the rebase runs,
     /// so a later run can recognize and heal it if dot dies mid-way.
     /// Best effort: without the record, an interrupted rebase reads
-    /// as the user's and is only warned about, never aborted.
+    /// as the user's and is only warned about, never aborted. Whatever was
+    /// warned about before is over, so the next warning is news again.
     pub(crate) fn begin(&self) {
         if let Some(dir) = self.git_dir.as_deref().filter(|_| self.armed) {
+            let _ = std::fs::remove_file(dir.join(WARNED_MARKER));
             let _ = std::fs::write(dir.join(INFLIGHT_MARKER), self.pair());
         }
     }
@@ -936,11 +943,10 @@ impl RebaseGuard {
     }
 
     /// After a failed pull, abort the rebase it left behind. A
-    /// failed `rebase --autostash` otherwise strands the checkout
+    /// failed rebase otherwise strands the checkout
     /// with conflict markers or mid-rebase files live and a detached
-    /// HEAD. `--abort` restores the pre-rebase HEAD and reapplies the
-    /// autostash; if that reapply conflicts, git keeps the changes in
-    /// the stash list, so no user edit is lost. Every abort records
+    /// HEAD. `--abort` restores the pre-rebase HEAD. There was no edit
+    /// when the rebase started, so none is lost. Every abort records
     /// the pair for [`Self::repeats_failure`], whatever stopped the
     /// rebase. Returns false only when dot's own rebase remains in
     /// progress (its in-flight record stays, so the next run retries
@@ -1053,6 +1059,8 @@ pub enum SkipReason {
     Detached,
     /// The configured upstream cannot be read, so nothing arrives any more.
     LostUpstream,
+    /// The update would have to touch or carry over local edits.
+    LocalEdits,
 }
 
 impl SkipReason {
@@ -1063,6 +1071,7 @@ impl SkipReason {
             SkipReason::Session => "merge, cherry-pick, revert, rebase, or git am in progress",
             SkipReason::Detached => "detached HEAD",
             SkipReason::LostUpstream => LOST_UPSTREAM,
+            SkipReason::LocalEdits => crate::repos_pull_edits::LOCAL_EDITS,
         }
     }
 }
@@ -1260,7 +1269,8 @@ pub fn pull_base(
     }
     // The prefix carries only the topology flags; `_base_git`
     // supplies the `git` binary itself.
-    let command = rebase_command(&prefix, &upstream, inputs.extra_args);
+    let edits = LocalEdits::find(&prefix, &upstream);
+    let command = edits.pull_command(&prefix, &upstream, inputs.extra_args);
     let repo_inputs = PullRepoInputs {
         home: &inputs.base.home,
         root: &inputs.base.home,
@@ -1296,6 +1306,16 @@ pub fn pull_base(
         );
         return failed();
     }
+    if edits.block() {
+        if edits.warn_now(inputs.quiet) {
+            inputs.log.warn(
+                warnings,
+                &format!("  warning: dotfiles checkout {}", edits.describe(&prefix)),
+            );
+        }
+        return skipped(SkipReason::LocalEdits);
+    }
+    edits.prepare(&prefix, &upstream);
     rebase.begin();
     if pull_repo(&repo_inputs, moves, out, warnings) != 0 {
         if !rebase.abort_failed(&prefix) {
@@ -1307,9 +1327,6 @@ pub fn pull_base(
         return failed();
     }
     rebase.succeeded();
-    // Probed first: normalization itself can fail over the conflict
-    // markers, and the stash warning is the one the user must see.
-    let unmerged = unmerged_after_pull(&prefix);
     let head_after = repo_head(&prefix);
     let mut status = PullStatus::Current;
     if !head_before.is_empty() && !head_after.is_empty() && head_before != head_after {
@@ -1328,24 +1345,10 @@ pub fn pull_base(
                     mask,
                 )
             });
-        if !normalized && unmerged.is_none() {
+        if !normalized {
             return failed();
         }
         status = PullStatus::Changed;
-    }
-    if let Some(unmerged) = unmerged {
-        // A new event: always shown, and recorded so cron does not
-        // repeat it while the markers stay.
-        if unmerged.warn_now(inputs.quiet) {
-            inputs.log.warn(
-                warnings,
-                &format!(
-                    "  warning: dotfiles checkout {}",
-                    unmerged.describe(&prefix)
-                ),
-            );
-        }
-        return failed();
     }
     done(status)
 }

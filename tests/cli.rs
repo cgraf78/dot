@@ -2016,6 +2016,64 @@ fn an_overlay_without_a_readable_upstream_does_not_keep_init_from_finishing() {
 
 #[cfg(unix)]
 #[test]
+fn an_edit_that_blocks_an_overlay_is_kept_and_named_until_it_is_gone() {
+    // Cron looks only at the base for edits. The overlay's pull left conflict
+    // markers in the live file, and every later run failed.
+    let scope = TempDir::new("cli-overlay-edit-origin").expect("origin scope");
+    let (overlay, overlay_seed, _) = seed_bare_origin(scope.path(), "work");
+    std::fs::create_dir_all(overlay_seed.join("home")).expect("overlay home");
+    seed_advance(&overlay_seed, "home/f", b"head\n");
+    let conf = format!("url=file://{}\n", overlay.display());
+    let (base, home, state) = client_pulling(
+        "cli-overlay-edit",
+        &[(".config/dot/overlays.d/10-work.conf", conf.as_bytes())],
+    );
+    let (code, stderr, outcome) = cron_update(&home, &state);
+    assert_eq!((code, outcome.as_str()), (Some(0), "ok update"), "{stderr}");
+    let live = home.path().join("f");
+    let read = || std::fs::read_to_string(&live).expect("live file");
+    assert_eq!(read(), "head\n");
+
+    write(&live, "mine\n");
+    seed_advance(&overlay_seed, "home/f", b"news\n");
+    // The rest of the client still arrives.
+    seed_advance(&base.path().join("dotfiles-seed"), "later", b"later\n");
+    let blocked = || {
+        let run = init_bin(&home, &state)
+            .args(["update", "--cron"])
+            .output()
+            .expect("cron update");
+        assert_eq!(run.status.code(), Some(1));
+        assert_eq!(read(), "mine\n");
+        let log = std::fs::read_to_string(state.path().join("dot/update.log")).expect("log");
+        assert!(log.ends_with(" degraded update repos:work\n"), "{log}");
+        [run.stdout, run.stderr]
+            .map(|said| String::from_utf8(said).expect("UTF-8"))
+            .concat()
+    };
+    let said = blocked();
+    assert!(
+        said.contains("warning: work overlay is not updated, because the update changes files with local edits: home/f; "),
+        "{said}"
+    );
+    assert!(home.path().join("later").exists());
+    let record =
+        std::fs::read_to_string(state.path().join("dot/update.last-failure")).expect("record");
+    assert!(
+        record.contains("\trepos\twork\tlocal edits block the pull: home/f\n"),
+        "{record}"
+    );
+    // Cron mails what is printed, so it says that once a day.
+    assert_eq!(blocked(), "");
+
+    write(&live, "head\n");
+    let (code, stderr, outcome) = cron_update(&home, &state);
+    assert_eq!((code, outcome.as_str()), (Some(0), "ok update"), "{stderr}");
+    assert_eq!(read(), "news\n");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_bare_client_that_fetches_no_copies_learns_how_to() {
     let (_scope, home, state) = client_pulling("cli-bare-upstream", &[("new", b"new\n")]);
     let git_dir = home.path().join(".dotfiles");
@@ -5963,7 +6021,7 @@ fn direct_signal_during_git_sync_stops_the_owned_command_and_later_stages() {
         &git_shim,
         br#"#!/bin/sh
 case " $* " in
-  *" rebase --autostash "*)
+  *" rebase --no-autostash "*)
     trap '' TERM
     printf '%s\n' "$$" >"$DOT_TEST_GIT_SYNC_READY"
     i=0; while [ "$i" -lt 6000 ]; do sleep 0.05; i=$((i + 1)); done; exit 1

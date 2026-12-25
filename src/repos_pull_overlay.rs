@@ -19,10 +19,11 @@ use crate::repos_base::Base;
 use crate::repos_config::{has_upstream, origin_matches};
 use crate::repos_overlays::{DestinationInputs, QuarantineInputs};
 use crate::repos_pull::{
-    IndexCheck, PullRepoInputs, RebaseGuard, StrandedHead, check_index, pull_repo, rebase_command,
-    repeated_failure, stranded_head, unaborted, unmerged_after_pull,
+    IndexCheck, PullRepoInputs, RebaseGuard, StrandedHead, check_index, pull_repo,
+    repeated_failure, stranded_head, unaborted,
 };
 use crate::repos_pull_clone::{CloneOverlayInputs, clone_overlay_staged};
+use crate::repos_pull_edits::LocalEdits;
 use crate::repos_pull_normalize::{normalize_updated_paths, snapshot_updated_path_parents};
 use crate::repos_pull_queries::{
     CandidateEnv, accept_current_generation, repo_head, repo_head_is, validate_candidate_tree,
@@ -44,6 +45,9 @@ pub enum PullOverlayStatus {
     Skipped,
     /// Skipped, because its upstream cannot be read.
     LostUpstream,
+    /// Skipped, because the update would have to touch or carry over local
+    /// edits.
+    LocalEdits,
     /// The checkout already matches upstream.
     Current,
     /// The pull moved the checkout.
@@ -60,6 +64,7 @@ impl PullOverlayStatus {
             PullOverlayStatus::Cloned => "cloned",
             PullOverlayStatus::Skipped => "skipped",
             PullOverlayStatus::LostUpstream => "lost-upstream",
+            PullOverlayStatus::LocalEdits => "local-edits",
             PullOverlayStatus::Current => "current",
             PullOverlayStatus::Changed => "changed",
             PullOverlayStatus::Failed => "failed",
@@ -185,6 +190,34 @@ fn warn_row(
     }
     inputs.log.warn(warnings, &format!("  warning: {detail}"));
     live_active
+}
+
+/// Say which edits keep the overlay from being pulled. Returns the next live
+/// flag. Cron hides every row, and nothing else tells it, so it gets the plain
+/// line. An optional overlay does too: this is local state, not access.
+#[allow(clippy::too_many_arguments)]
+fn warn_edits(
+    inputs: &PullOverlayInputs<'_>,
+    quiet: bool,
+    counted: bool,
+    live_active: bool,
+    edits: &LocalEdits,
+    prefix: &[OsString],
+    out: &mut dyn Write,
+    warnings: &mut dyn Write,
+) -> bool {
+    if !edits.warn_now(quiet) {
+        return live_active;
+    }
+    warn_row(
+        inputs,
+        quiet,
+        counted && !quiet,
+        live_active,
+        &format!("{} overlay {}", inputs.name, edits.describe(prefix)),
+        out,
+        warnings,
+    )
 }
 
 /// Write an overlay fetch's indented diagnostics, after a header naming
@@ -540,7 +573,8 @@ pub fn pull_overlay(
 
     // The prefix carries `-C <path>`; the pull command supplies the
     // `git` binary itself.
-    let command = rebase_command(&prefix, &upstream, inputs.extra_args);
+    let edits = LocalEdits::find(&prefix, &upstream);
+    let command = edits.pull_command(&prefix, &upstream, inputs.extra_args);
 
     if inputs.optional {
         // The optional pull runs under `DOT_QUIET=1`, restored by
@@ -583,6 +617,13 @@ pub fn pull_overlay(
         if rebase.repeats_failure() {
             return done(PullOverlayStatus::Empty, live);
         }
+        if edits.block() {
+            return done(
+                PullOverlayStatus::LocalEdits,
+                warn_edits(inputs, quiet, counted, live, &edits, &prefix, out, warnings),
+            );
+        }
+        edits.prepare(&prefix, &upstream);
         rebase.begin();
         if pull_repo(&repo_inputs, moves, out, warnings) != 0 {
             // A rebase of its own left in progress is not an access
@@ -603,9 +644,6 @@ pub fn pull_overlay(
             return done(PullOverlayStatus::Empty, live);
         }
         rebase.succeeded();
-        // Probed first: normalization can fail over the conflict
-        // markers, and the stash warning is the one to surface.
-        let unmerged = unmerged_after_pull(&prefix);
         let head_after = repo_head(&prefix);
         let mut status = PullOverlayStatus::Current;
         if !head_before.is_empty() && !head_after.is_empty() && head_before != head_after {
@@ -624,26 +662,10 @@ pub fn pull_overlay(
                         mask,
                     )
                 });
-            if !normalized && unmerged.is_none() {
+            if !normalized {
                 return done(PullOverlayStatus::Failed, live);
             }
             status = PullOverlayStatus::Changed;
-        }
-        // The user's edit sits in the stash with conflict markers in
-        // live files: surfaced even for optional overlays.
-        if let Some(unmerged) = unmerged {
-            if unmerged.warn_now(quiet) {
-                live = warn_row(
-                    inputs,
-                    quiet,
-                    counted,
-                    live,
-                    &format!("{name} overlay {}", unmerged.describe(&prefix)),
-                    out,
-                    warnings,
-                );
-            }
-            return done(PullOverlayStatus::Failed, live);
         }
         return done(status, live);
     }
@@ -710,6 +732,13 @@ pub fn pull_overlay(
         );
         return done(PullOverlayStatus::Failed, live);
     }
+    if edits.block() {
+        return done(
+            PullOverlayStatus::LocalEdits,
+            warn_edits(inputs, quiet, counted, live, &edits, &prefix, out, warnings),
+        );
+    }
+    edits.prepare(&prefix, &upstream);
     rebase.begin();
     if pull_repo(&repo_inputs, moves, out, warnings) != 0 {
         if !rebase.abort_failed(&prefix) {
@@ -730,9 +759,6 @@ pub fn pull_overlay(
         return done(PullOverlayStatus::Failed, live);
     }
     rebase.succeeded();
-    // Probed first: normalization can fail over the conflict markers,
-    // and the stash warning is the one the user must see.
-    let unmerged = unmerged_after_pull(&prefix);
     let head_after = repo_head(&prefix);
     let mut status = PullOverlayStatus::Current;
     if !head_before.is_empty() && !head_after.is_empty() && head_before != head_after {
@@ -751,7 +777,7 @@ pub fn pull_overlay(
                     mask,
                 )
             });
-        if !normalized && unmerged.is_none() {
+        if !normalized {
             inputs.log.warn(
                 warnings,
                 &format!("  warning: {name} overlay mode normalization failed"),
@@ -780,20 +806,6 @@ pub fn pull_overlay(
             &format!("{name} dotfiles current"),
             out,
         );
-    }
-    if let Some(unmerged) = unmerged {
-        if unmerged.warn_now(quiet) {
-            live = warn_row(
-                inputs,
-                quiet,
-                counted,
-                live,
-                &format!("{name} overlay {}", unmerged.describe(&prefix)),
-                out,
-                warnings,
-            );
-        }
-        return done(PullOverlayStatus::Failed, live);
     }
     done(status, live)
 }

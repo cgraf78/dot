@@ -7,7 +7,7 @@ use std::process::Stdio;
 use dot::log::Log;
 use dot::repos_base::{Base, Topology};
 use dot::repos_overlays::DestinationInputs;
-use dot::repos_pull::{PullBaseInputs, PullBaseOutcome, PullStatus, pull_base};
+use dot::repos_pull::{PullBaseInputs, PullBaseOutcome, PullStatus, SkipReason, pull_base};
 use dot::repos_pull_queries::CandidateEnv;
 use dot_test_support::TempDir;
 
@@ -82,7 +82,7 @@ impl Side {
             String::from_utf8_lossy(&output.stderr)
         );
         // `pull_base` runs git with the host's config; a repo-local
-        // identity keeps its autostash and rebase commits working on
+        // identity keeps its rebase commits working on
         // hosts (CI) with none configured.
         git(&home, &["config", "user.name", "t"]);
         git(&home, &["config", "user.email", "t@t"]);
@@ -235,10 +235,8 @@ fn git_stdout(root: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// Proof that a rebase really started and was aborted, with the
-/// autostash consumed: without it, a rebase that never started
-/// (for example `git stash create` failing for want of an
-/// identity) would leave the same bytes behind.
+/// Proof that a rebase really started and was aborted: one that never
+/// started would leave the same bytes behind.
 fn assert_rebase_aborted(root: &Path) {
     let reflog = git_stdout(root, &["reflog", "-n", "5", "--format=%gs"]);
     assert!(reflog.contains("rebase (abort)"), "{reflog}");
@@ -337,14 +335,24 @@ fn pull_base_changed_with_many_sibling_updates_succeeds() {
 }
 
 #[test]
-fn pull_base_failed_rebase_restores_autostashed_changes() {
-    // A conflicting rebase must not strand HEAD mid-rebase, and the
-    // user's uncommitted edit to another tracked file (autostashed
-    // before the rebase started) must come back on abort.
+fn pull_base_failed_rebase_is_aborted_and_not_repeated() {
+    // A conflicting rebase must not strand HEAD mid-rebase. With an
+    // uncommitted edit, even to another file, it does not start.
     let side = Side::new("diverged");
     stage(&side.home, "other.txt", b"seed\n");
     commit(&side.home, "home other");
     stage(&side.home, "other.txt", b"user edit\n");
+    let (outcome, _stdout, stderr) = run(&side, false, false);
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert_eq!(outcome.skip, Some(SkipReason::LocalEdits), "{stderr}");
+    assert!(
+        stderr.contains(
+            "has commits that its upstream does not have, and also uncommitted edits: other.txt; "
+        ),
+        "{stderr}"
+    );
+    assert_eq!(abort_count(&side.home), 0);
+    commit(&side.home, "home edit");
     let (outcome, _stdout, _stderr) = run(&side, false, false);
     assert_eq!(outcome.status, PullStatus::Failed);
     assert_eq!(outcome.rc, 1);
@@ -680,21 +688,31 @@ fn pull_base_does_not_heal_its_own_rebase_over_uncommitted_changes() {
 }
 
 #[test]
-fn pull_base_reports_a_conflicting_autostash_as_failed() {
-    // `rebase --autostash` exits 0 when reapplying the stash
-    // conflicts: the edit stays in the stash and the live file holds
-    // conflict markers. That must not read as a clean `changed`.
+fn pull_base_never_touches_an_edited_file_that_it_would_change() {
+    // `rebase --autostash` would leave conflict markers in the live file and
+    // the edit in the stash.
     let side = Side::new("current");
     stage(&side.origin, "base.txt", b"origin change\n");
     commit(&side.origin, "origin change");
-    stage(&side.home, "base.txt", b"user edit\n");
+    std::fs::write(side.home.join("base.txt"), "user edit\n").unwrap();
+    let head = git_stdout(&side.home, &["rev-parse", "HEAD"]);
     let (outcome, _stdout, stderr) = run(&side, false, false);
     let stderr = String::from_utf8_lossy(&stderr);
-    assert_eq!(outcome.status, PullStatus::Failed, "{stderr}");
-    assert_eq!(outcome.rc, 1);
-    assert!(stderr.contains("stash"), "{stderr}");
-    assert!(stderr.contains("base.txt"), "{stderr}");
-    assert!(git_stdout(&side.home, &["stash", "list"]).contains("autostash"));
+    assert_eq!(outcome.status, PullStatus::Skipped, "{stderr}");
+    assert_eq!(outcome.skip, Some(SkipReason::LocalEdits));
+    assert!(
+        stderr.contains("changes files with local edits: base.txt; "),
+        "{stderr}"
+    );
+    let live = || std::fs::read_to_string(side.home.join("base.txt")).unwrap();
+    assert_eq!(live(), "user edit\n");
+    assert_eq!(git_stdout(&side.home, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git_stdout(&side.home, &["stash", "list"]), "");
+
+    // Without the edit, the next update goes on.
+    std::fs::write(side.home.join("base.txt"), "v1\n").unwrap();
+    assert_eq!(run(&side, false, false).0.status, PullStatus::Changed);
+    assert_eq!(live(), "origin change\n");
 }
 
 #[test]
@@ -731,7 +749,8 @@ fn pull_base_fails_without_pulling_while_the_index_has_unmerged_paths() {
     stage(&side.origin, "base.txt", b"origin change\n");
     commit(&side.origin, "origin change");
     stage(&side.home, "base.txt", b"user edit\n");
-    assert_eq!(run(&side, false, false).0.status, PullStatus::Failed);
+    // The user's own pull, or that of a Dot that did not look first.
+    git(&side.home, &["pull", "-q", "--rebase", "--autostash"]);
     stage(&side.origin, "later.txt", b"later\n");
     commit(&side.origin, "later");
     let head = git_stdout(&side.home, &["rev-parse", "HEAD"]);

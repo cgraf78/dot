@@ -316,6 +316,16 @@ repos:dotfiles`. The branch may be gone on the remote, or its local copy here;
 the warning names the step that helps. Cron prints it once a day. A
 branch without a configured upstream is skipped by choice and degrades nothing.
 
+Dot never merges an update into a tracked file that you are editing, and never
+stashes your edits. A repository with uncommitted edits is not pulled if the
+update changes one of the edited files, or if it also has commits that its
+upstream does not have. The files stay as they are, and the run is degraded in
+the same way; the warning names the files, under cron once a day. The other
+repositories still update. Otherwise edits in files that the update does not
+change are no obstacle, and neither is a file that has the new content
+already. (For edits in the base repository, a cron run is skipped as a whole,
+see above.)
+
 A degraded run still exits 1, like any other failed update. Cron mails
 whatever a job prints (and a cron run prints only warnings and failures), not
 its exit status, so the distinction lives in the recorded state instead of a
