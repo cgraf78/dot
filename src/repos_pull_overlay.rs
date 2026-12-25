@@ -23,7 +23,7 @@ use crate::repos_pull::{
     repeated_failure, stranded_head, unaborted,
 };
 use crate::repos_pull_clone::{CloneOverlayInputs, clone_overlay_staged};
-use crate::repos_pull_edits::LocalEdits;
+use crate::repos_pull_edits::{LocalEdits, settle_interrupted};
 use crate::repos_pull_normalize::{normalize_updated_paths, snapshot_updated_path_parents};
 use crate::repos_pull_queries::{
     CandidateEnv, accept_current_generation, repo_head, repo_head_is, validate_candidate_tree,
@@ -516,6 +516,7 @@ pub fn pull_overlay(
             return done(PullOverlayStatus::Failed, live);
         }
     };
+    settle_interrupted(&prefix, &upstream);
     // Match the base fast path, including local-delta policy and a
     // final HEAD generation check before accepting the checkout.
     let (accept_status, head_before) = accept_current_generation(
@@ -573,7 +574,7 @@ pub fn pull_overlay(
 
     // The prefix carries `-C <path>`; the pull command supplies the
     // `git` binary itself.
-    let edits = LocalEdits::find(&prefix, &upstream);
+    let edits = LocalEdits::find(&prefix, &upstream, inputs.extra_args);
     let command = edits.pull_command(&prefix, &upstream, inputs.extra_args);
 
     if inputs.optional {
@@ -644,6 +645,7 @@ pub fn pull_overlay(
             return done(PullOverlayStatus::Empty, live);
         }
         rebase.succeeded();
+        edits.settle(&prefix);
         let head_after = repo_head(&prefix);
         let mut status = PullOverlayStatus::Current;
         if !head_before.is_empty() && !head_after.is_empty() && head_before != head_after {
@@ -759,6 +761,7 @@ pub fn pull_overlay(
         return done(PullOverlayStatus::Failed, live);
     }
     rebase.succeeded();
+    edits.settle(&prefix);
     let head_after = repo_head(&prefix);
     let mut status = PullOverlayStatus::Current;
     if !head_before.is_empty() && !head_after.is_empty() && head_before != head_after {

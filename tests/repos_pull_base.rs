@@ -362,7 +362,7 @@ fn pull_base_changed_with_many_sibling_updates_succeeds() {
 #[test]
 fn pull_base_failed_rebase_is_aborted_and_not_repeated() {
     // A conflicting rebase must not strand HEAD mid-rebase. With an
-    // uncommitted edit, even to another file, it does not start.
+    // uncommitted edit, even to another file, it never runs here.
     let side = Side::new("diverged");
     stage(&side.home, "other.txt", b"seed\n");
     commit(&side.home, "home other");
@@ -372,7 +372,7 @@ fn pull_base_failed_rebase_is_aborted_and_not_repeated() {
     assert_eq!(outcome.skip, Some(SkipReason::LocalEdits), "{stderr}");
     assert!(
         stderr.contains(
-            "has commits that its upstream does not have, and also uncommitted edits: other.txt; "
+            "has commits that cannot be replayed on its upstream, and also uncommitted edits: other.txt; "
         ),
         "{stderr}"
     );
@@ -738,6 +738,30 @@ fn pull_base_never_touches_an_edited_file_that_it_would_change() {
     std::fs::write(side.home.join("base.txt"), "v1\n").unwrap();
     assert_eq!(run(&side, false, false).0.status, PullStatus::Changed);
     assert_eq!(live(), "origin change\n");
+}
+
+#[test]
+fn pull_base_replays_commits_beside_an_edit() {
+    // The work tree for it has to come from the client's Git directory, not
+    // from a repository above the current directory.
+    for topology in [Topology::Ordinary, Topology::Separate] {
+        let side = Side::new("current");
+        diverge_cleanly(&side);
+        std::fs::write(side.home.join("base.txt"), "user edit\n").unwrap();
+        let (outcome, _stdout, stderr) = run_in(&side, topology, false, false);
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert_eq!(outcome.status, PullStatus::Changed, "{stderr}");
+        assert_eq!(
+            git_stdout(&side.home, &["log", "--format=%s"]).trim_end(),
+            "local\nadd newfile\nseed"
+        );
+        let live = |file: &str| std::fs::read_to_string(side.home.join(file)).unwrap();
+        assert_eq!(live("newfile.txt"), "from origin\n");
+        assert_eq!(live("base.txt"), "user edit\n");
+        let trees = git_stdout(&side.home, &["worktree", "list"]);
+        assert_eq!(trees.trim_end().lines().count(), 1, "{trees}");
+        assert!(!side.home.join(".git/dot-replay").exists());
+    }
 }
 
 #[test]

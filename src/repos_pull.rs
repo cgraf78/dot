@@ -17,7 +17,7 @@ use crate::repos_base::Base;
 use crate::repos_config::has_upstream;
 use crate::repos_overlays::{DestinationInputs, QuarantineInputs};
 use crate::repos_pull_backup::{BackupConflictsInputs, backup_pull_conflicts};
-use crate::repos_pull_edits::LocalEdits;
+use crate::repos_pull_edits::{LocalEdits, settle_interrupted};
 use crate::repos_pull_links::SuspendedLinks;
 use crate::repos_pull_normalize::{normalize_updated_paths, snapshot_updated_path_parents};
 use crate::repos_pull_queries::{
@@ -241,7 +241,7 @@ pub fn pull_repo(
 /// upstream (LFS content arrives through filters, which still run).
 /// The override also skips repo-local hooks, such as a user's
 /// `pre-rebase` guard, for dot's own rebase only.
-const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+pub(crate) const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
 
 /// Full argv for the unattended rebase onto the resolved `upstream`
 /// tip, with hooks disabled. It never stashes, whatever the user has
@@ -263,14 +263,24 @@ pub(crate) fn rebase_command(
     command
 }
 
-/// Full argv to move a checkout with local edits forward to `upstream`, like
-/// [`rebase_command`]. Git refuses to touch an edited file. The options
-/// overrule the user's settings for merges of their own. The one against
-/// stashing is a setting, because an older Git does not know its option.
-pub(crate) fn fast_forward_command(prefix: &[OsString], upstream: &str) -> Vec<OsString> {
+/// Full argv to move a checkout of `branch` with local edits forward to
+/// `upstream`, like [`rebase_command`]. Git refuses to touch an edited file. The
+/// options overrule the user's settings for merges of their own. With the
+/// strategy `ours` there, Git would even record the update without its files.
+/// The one against stashing is a setting, because an older Git does not know its
+/// option.
+pub(crate) fn fast_forward_command(
+    prefix: &[OsString],
+    branch: &str,
+    upstream: &str,
+) -> Vec<OsString> {
     let mut command = vec![crate::init_client_identity::host_git_program()];
     command.extend(NO_HOOKS.iter().map(OsString::from));
-    command.extend(["-c", "merge.autoStash=false"].iter().map(OsString::from));
+    let own = format!("branch.{branch}.mergeOptions=");
+    let settings = ["merge.autoStash=false", "pull.twohead=recursive", &own];
+    for setting in settings {
+        command.extend(["-c", setting].iter().map(OsString::from));
+    }
     command.extend(prefix.iter().cloned());
     let merge = [
         "merge",
@@ -881,6 +891,7 @@ impl RebaseGuard {
         if armed {
             if let Some(dir) = git_dir.as_deref() {
                 let _ = std::fs::remove_file(dir.join(INFLIGHT_MARKER));
+                crate::repos_pull_edits::discard_leftovers(prefix, dir);
             }
         }
         Self {
@@ -1221,6 +1232,7 @@ pub fn pull_base(
         Ok(upstream) => upstream,
         Err(_) => return failed(),
     };
+    settle_interrupted(&prefix, &upstream);
     let (accept_status, head_before) = accept_current_generation(
         &prefix,
         "base",
@@ -1270,7 +1282,7 @@ pub fn pull_base(
     }
     // The prefix carries only the topology flags; `_base_git`
     // supplies the `git` binary itself.
-    let edits = LocalEdits::find(&prefix, &upstream);
+    let edits = LocalEdits::find(&prefix, &upstream, inputs.extra_args);
     let command = edits.pull_command(&prefix, &upstream, inputs.extra_args);
     let repo_inputs = PullRepoInputs {
         home: &inputs.base.home,
@@ -1317,7 +1329,7 @@ pub fn pull_base(
         return skipped(SkipReason::LocalEdits);
     }
     edits.prepare(&prefix, &upstream);
-    let _links = SuspendedLinks::suspend(inputs, &prefix, &upstream);
+    let _links = SuspendedLinks::suspend(inputs, &prefix, edits.target(&upstream));
     rebase.begin();
     if pull_repo(&repo_inputs, moves, out, warnings) != 0 {
         if !rebase.abort_failed(&prefix) {
@@ -1329,6 +1341,7 @@ pub fn pull_base(
         return failed();
     }
     rebase.succeeded();
+    edits.settle(&prefix);
     let head_after = repo_head(&prefix);
     let mut status = PullStatus::Current;
     if !head_before.is_empty() && !head_after.is_empty() && head_before != head_after {
