@@ -519,6 +519,7 @@ fn execute(
                 completed += 1;
             }
             if completed < suites.len() {
+                crate::cleanup::reap_orphans();
                 std::thread::sleep(Duration::from_millis(20));
             }
         }

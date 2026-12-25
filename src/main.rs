@@ -3,8 +3,9 @@
 //! All behavior lives in `dot::cli` so integration tests exercise the
 //! same code path as the installed binary — a bug fixed in the library
 //! is fixed for every caller, and a behavior tested in-process holds on
-//! the command line. The adapter owns only six things: applying the inherited
-//! permission ceiling, preserving `argv[0]` for executable-identity validation
+//! the command line. The adapter owns only seven things: saying that all
+//! children of this process are its own, applying the inherited permission
+//! ceiling, preserving `argv[0]` for executable-identity validation
 //! while excluding it from command dispatch, snapshotting the ambient runtime
 //! (including the resolved source root; the shell `main.sh` derives it from its
 //! own path — see
@@ -31,6 +32,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 fn main() {
+    dot::cleanup::own_every_child();
     let mut process_args = std::env::args_os();
     let argv0 = process_args.next();
     let args = process_args.collect::<Vec<_>>();
