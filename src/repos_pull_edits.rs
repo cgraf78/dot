@@ -365,12 +365,11 @@ fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Optio
             if !base.is_some_and(|base| is_same_alone(&base)) {
                 // An upstream that was rewritten can have merges of its own.
                 let _ = git(&other, &["rebase", "--abort"]);
-                // Only what the two do not share can be there under another name.
                 let theirs = format!("{head}..{onto}");
+                let ours = ["log", LOG, "--first-parent", "--reverse", &merges, "--"];
                 known = last_known(
                     &git(&other, &["log", LOG, &theirs, "--"])?,
-                    &git(&other, &["log", LOG, &merges, "--"])?,
-                    &git(&other, &["log", LOG, "--first-parent", &merges, "--"])?,
+                    &git(&other, &ours)?,
                 )?;
                 if known != head && !is_same_alone(&known) {
                     return None;
@@ -394,29 +393,27 @@ fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Optio
 /// What [`last_known`] reads: a commit, then its files, author date and title.
 const LOG: &str = "--format=%H %T %at %s";
 
-/// The newest commit of `first_parents`, which are some of `ours`, that is also in
-/// `theirs`, although under another name, because the upstream was rewritten.
+/// The last of the commits at the start of `ours`, oldest first, that are all in
+/// `theirs` too, although under other names, because the upstream was rewritten.
 ///
-/// The files alone do not tell: a commit of the user that takes one back has the
-/// files of an older one. And one that the user has picked again has the date and
-/// the title too, but then it is in `ours` more often.
-fn last_known(theirs: &str, ours: &str, first_parents: &str) -> Option<String> {
-    let what = |line: &str| line.split_once(' ').map(|(_, what)| what.to_string());
-    let count = |log: &str| {
-        let mut counts = std::collections::HashMap::new();
-        for what in log.lines().filter_map(what) {
-            *counts.entry(what).or_insert(0) += 1;
-        }
-        counts
-    };
-    let (theirs, ours) = (count(theirs), count(ours));
-    let known = first_parents.lines().find(|line| {
-        what(line).is_some_and(|what| {
-            let there = theirs.get(&what).copied().unwrap_or(0);
-            there > 0 && ours.get(&what).copied().unwrap_or(0) <= there
-        })
-    })?;
-    Some(known.split_once(' ')?.0.to_string())
+/// Its old commits come before the first one of the user, so this ends there. A
+/// later commit does not count: the user can have taken back or picked again one
+/// of the upstream, and it then has the same files, date and title.
+fn last_known(theirs: &str, ours: &str) -> Option<String> {
+    let mut theirs: Vec<&str> = theirs
+        .lines()
+        .filter_map(|line| Some(line.split_once(' ')?.1))
+        .collect();
+    let mut last = None;
+    for (commit, what) in ours.lines().filter_map(|line| line.split_once(' ')) {
+        // The other side is newest first, so its oldest one is likely the next.
+        let Some(found) = theirs.iter().rposition(|other| *other == what) else {
+            break;
+        };
+        theirs.remove(found);
+        last = Some(commit.to_string());
+    }
+    last
 }
 
 /// `prefix` for Git commands around a replay.
@@ -480,4 +477,23 @@ pub(crate) fn names(prefix: &[OsString], args: &[&str]) -> Option<Vec<Vec<u8>>> 
             .map(<[u8]>::to_vec)
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::last_known;
+
+    #[test]
+    fn only_the_first_commits_can_be_those_of_a_rewritten_upstream() {
+        let theirs = "n3 news\nn2 set\nn1 first\n";
+        let known = |ours| last_known(theirs, ours);
+        assert_eq!(known("o1 first\no2 set\n").as_deref(), Some("o2"));
+        assert_eq!(known("o1 first\no2 set\nm1 mine\n").as_deref(), Some("o2"));
+        // Picked again after the user took it back, or picked at all.
+        let again = "o1 first\no2 set\nm1 unset\nm2 set\n";
+        assert_eq!(known(again).as_deref(), Some("o2"));
+        assert_eq!(known("o1 first\no2 set\nm1 set\n").as_deref(), Some("o2"));
+        assert_eq!(known("m1 mine\nm2 set\n"), None);
+        assert_eq!(known(""), None);
+    }
 }
