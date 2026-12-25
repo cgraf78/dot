@@ -5,6 +5,7 @@
 # passes at runtime); `-x` follow-sources analysis misattributes subshell
 # scope across the sourced driver boundary.
 
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
 set -euo pipefail
 
 # shellcheck disable=SC1091 # Test helper path is resolved from this file.

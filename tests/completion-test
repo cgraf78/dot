@@ -3,6 +3,7 @@
 # subprocess. This test fails when they differ from what dot itself reports.
 
 # shellcheck source=tests/lib/test.sh
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test.sh"
 
 zsh_file=$DOT_TEST_ROOT/completions/dot.zsh
