@@ -68,9 +68,8 @@ impl Error {
 /// Fixed lifecycle stages `_run_pre_sync_extensions` accepts.
 const STAGES: [&str; 2] = ["prepare", "reconcile"];
 
-/// `_dot_extension_directory_validate`: the extensions-root
-/// component walk plus a real-directory, never-a-symlink gate
-/// with the directory stat check. There is no public
+/// The extensions-root component walk plus a real-directory,
+/// never-a-symlink gate with the directory stat check. There is no public
 /// `extension_trust` entry for this composition, so it lives
 /// here next to its only caller.
 fn directory_validate(path: &Path, extensions_dir: &str, euid: u32) -> bool {

@@ -1,18 +1,29 @@
 # shellcheck shell=bash
 # Shared helpers for safe sibling temp files.
 
+if ! declare -F _dot_stat >/dev/null 2>&1; then
+  # shellcheck source=stat.sh
+  . "${BASH_SOURCE[0]%/*}/stat.sh" || return 1
+fi
+
 _dot_sibling_tmp_for() {
   local dst="$1" dir base tmp
-  dir="$(dirname "$dst")"
-  base="$(basename "$dst")"
+  # An ordinary DIRECTORY/NAME needs no program to split it.
+  if [[ $dst == ?*/* && $dst != */ && $dst != *//* && $dst != *$'\n'* ]]; then
+    dir=${dst%/*}
+    base=${dst##*/}
+  else
+    dir="$(dirname "$dst")"
+    base="$(basename "$dst")"
+  fi
 
-  mkdir -p "$dir" || return 1
+  [[ -d $dir ]] || mkdir -p "$dir" || return 1
   tmp=$(mktemp "$dir/${base}.tmp.XXXXXX" 2>/dev/null) || return 1
   REPLY="$tmp"
 }
 
 _dot_path_identity() {
-  stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1" 2>/dev/null
+  _dot_stat '%d:%i' '%d:%i' "$1"
 }
 
 # Birth time in epoch seconds, when the platform and filesystem report one:
@@ -21,7 +32,7 @@ _dot_path_identity() {
 # device rule in `_dot_persisted_identity_matches`.
 _dot_path_birth_time() {
   local birth
-  birth=$(stat -c '%W' "$1" 2>/dev/null || stat -f '%B' "$1" 2>/dev/null) ||
+  birth=$(_dot_stat '%W' '%B' "$1") ||
     return 1
   [[ $birth =~ ^[1-9][0-9]*$ ]] || return 1
   printf '%s\n' "$birth"
@@ -29,7 +40,7 @@ _dot_path_birth_time() {
 
 _dot_path_mtime() {
   local written
-  written=$(stat -c '%Y' "$1" 2>/dev/null || stat -f '%m' "$1" 2>/dev/null) ||
+  written=$(_dot_stat '%Y' '%m' "$1") ||
     return 1
   [[ $written =~ ^(0|[1-9][0-9]*)$ ]] || return 1
   printf '%s\n' "$written"
@@ -90,8 +101,7 @@ _dot_apply_umask_ceiling() {
   local path=$1 ceiling=${2:-07777} identity mode mask normalized
 
   identity=$(_dot_path_identity "$path") || return 1
-  mode=$(stat -c '%a' "$path" 2>/dev/null || stat -f '%Lp' "$path" 2>/dev/null) ||
-    return 1
+  mode=$(_dot_file_stat_mode "$path") || return 1
   mask=$(umask) || return 1
   [[ $mode != *[!0-7]* && $mask != *[!0-7]* && $ceiling != *[!0-7]* ]] ||
     return 1
@@ -112,7 +122,8 @@ _dot_sanitized_git() (
   unset GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT
   unset GIT_CONFIG_PARAMETERS GIT_CONFIG_NOSYSTEM GIT_DEFAULT_HASH
   export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-  command git "$@"
+  # See repos/config.sh; everything here only hashes content.
+  command "${DOT_HOST_GIT:-git}" "$@"
 )
 
 # Read the selected Dot checkout without depending on whichever HOME or global
@@ -151,36 +162,19 @@ _dot_files_equal() {
 }
 
 _dot_file_stat_mode() {
-  stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null
-}
-
-_dot_file_stat_size() {
-  stat -c '%s' "$1" 2>/dev/null || stat -f '%z' "$1" 2>/dev/null
-}
-
-_dot_path_uid() {
-  stat -c '%u' "$1" 2>/dev/null || stat -f '%u' "$1" 2>/dev/null
-}
-
-_dot_path_nlink() {
-  stat -c '%h' "$1" 2>/dev/null || stat -f '%l' "$1" 2>/dev/null
+  _dot_stat '%a' '%Lp' "$1"
 }
 
 _dot_private_dir_validate() {
-  local path=$1 mode uid
-  [[ -d $path && ! -L $path ]] || return 1
-  mode=$(_dot_file_stat_mode "$path") || return 1
-  uid=$(_dot_path_uid "$path") || return 1
-  [[ $mode == 700 && $uid == "$(id -u)" ]]
+  local path=$1
+  [[ -d $path && ! -L $path && -O $path ]] || return 1
+  [[ $(_dot_stat '%a' '%Lp' "$path") == 700 ]]
 }
 
 _dot_private_control_file_validate() {
-  local path=$1 mode uid nlink
-  [[ -f $path && ! -L $path ]] || return 1
-  mode=$(_dot_file_stat_mode "$path") || return 1
-  uid=$(_dot_path_uid "$path") || return 1
-  nlink=$(_dot_path_nlink "$path") || return 1
-  [[ $mode == 600 && $uid == "$(id -u)" && $nlink == 1 ]]
+  local path=$1
+  [[ -f $path && ! -L $path && -O $path ]] || return 1
+  [[ $(_dot_stat '%a %h' '%Lp %l' "$path") == '600 1' ]]
 }
 
 _dot_file_digest() {
@@ -230,14 +224,12 @@ _dot_file_signature_matches() {
 }
 
 _dot_file_signature() {
-  local path=$1 identity mode size digest
+  local path=$1 metadata digest
 
   [[ -f $path && ! -L $path ]] || return 1
-  identity=$(_dot_path_identity "$path") || return 1
-  mode=$(_dot_file_stat_mode "$path") || return 1
-  size=$(_dot_file_stat_size "$path") || return 1
+  metadata=$(_dot_stat '%d|%i|%a|%s' '%d|%i|%Lp|%z' "$path") || return 1
   digest=$(_dot_file_digest "$path") || return 1
-  printf '%s|%s|%s|%s\n' "${identity/:/|}" "$mode" "$size" "$digest"
+  printf '%s|%s\n' "$metadata" "$digest"
 }
 
 _dot_file_generation_raw() {

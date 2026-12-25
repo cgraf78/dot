@@ -48,7 +48,7 @@ fn readable(path: &Path) -> bool {
     std::fs::File::open(path).is_ok()
 }
 
-/// `_dot_extension_stat_fields`: GNU `stat -c '%u %a %h'` else BSD
+/// The metadata rule of `_dot_extension_paths_private`: GNU `stat -c '%u %a %h'` else BSD
 /// `stat -f '%u %Lp %l`, owned by the caller with octal-only mode
 /// carrying no group/other write bit. Returns the link count; the
 /// mode digits are octal by construction on both implementations.
@@ -66,13 +66,13 @@ fn stat_fields(path: &Path, euid: u32) -> Option<u64> {
     Some(meta.nlink())
 }
 
-/// `_dot_extension_file_stat`: the field gate plus a single link.
+/// The field gate plus a single link.
 pub fn file_stat(path: &Path, euid: u32) -> bool {
     stat_fields(path, euid).is_some_and(|links| links == 1)
 }
 
-/// `_dot_extension_directory_stat`: the field gate; the link count
-/// is meaningless on directories and ignored, like the shell.
+/// The field gate; the link count is meaningless on directories and
+/// ignored, like the shell.
 pub fn directory_stat(path: &Path, euid: u32) -> bool {
     stat_fields(path, euid).is_some()
 }
@@ -86,8 +86,8 @@ fn dir_not_link(path: &Path) -> bool {
     }
 }
 
-/// `_dot_extension_root_validate`: an absolute, normalized,
-/// newline-free extensions root that is a stat-clean directory.
+/// An absolute, normalized, newline-free extensions root that is a
+/// stat-clean directory.
 pub fn root_validate(dir: &str, euid: u32) -> bool {
     if !root_shape_ok(dir) {
         return false;
@@ -164,7 +164,7 @@ fn relative_shape_ok(relative: &str) -> bool {
     true
 }
 
-/// `_dot_extension_parent_components_validate`: `path` under the
+/// `_dot_extension_collect_parents`, checked at once: `path` under the
 /// extensions root with clean shapes and a clean component walk.
 pub fn parent_components_validate(path: &Path, extensions_dir: &str, euid: u32) -> bool {
     if !root_validate(extensions_dir, euid) {
@@ -181,9 +181,8 @@ pub fn parent_components_validate(path: &Path, extensions_dir: &str, euid: u32) 
     walk_parent_components(extensions_dir, &text, euid)
 }
 
-/// `_dot_extension_directory_validate`: `path` under the extensions
-/// root with a clean component walk that is itself a stat-clean
-/// non-symlink directory.
+/// `path` under the extensions root with a clean component walk that is
+/// itself a stat-clean non-symlink directory.
 pub fn directory_validate(path: &Path, extensions_dir: &str, euid: u32) -> bool {
     if !parent_components_validate(path, extensions_dir, euid) {
         return false;
@@ -194,7 +193,7 @@ pub fn directory_validate(path: &Path, extensions_dir: &str, euid: u32) -> bool 
     directory_stat(path, euid)
 }
 
-/// `_dot_extension_owned_parent_components_validate`: the same walk
+/// `_dot_extension_collect_directories`, checked at once: the same walk
 /// under an explicit root (which carries its own dir/stat gate
 /// instead of the extensions-root shape rules).
 pub fn owned_parent_components_validate(root: &str, path: &str, euid: u32) -> bool {

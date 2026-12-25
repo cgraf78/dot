@@ -2,7 +2,7 @@
 
 use dot::extension_trust::{self as trust, Inputs};
 use dot_test_support::TempDir;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -440,4 +440,297 @@ fn shell_worker_verifies_each_overlay_checkout_once() {
     let probes = |needle: &str| calls.lines().filter(|line| line.contains(needle)).count();
     assert_eq!(probes("rev-parse --show-toplevel"), 1, "{calls}");
     assert_eq!(probes("remote.origin.url"), 1, "{calls}");
+}
+
+/// Run `script` in a worker-like shell for the overlay `web` below `home`, with
+/// `bin` first on PATH.
+fn overlay_shell(home: &Path, bin: &Path, script: &str) -> std::process::Output {
+    let h = home.to_string_lossy();
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/dot/public/hook-runtime-v1");
+    let body = format!(
+        "set -euo pipefail\n\
+         OVERLAYS=('web|{h}/.dotfiles-web|file:///repo/web.git|{h}/conf/10-web.conf|false|git')\n\
+         . '{runtime}/repos/config.sh'\n\
+         . '{runtime}/repos/overlays.sh'\n\
+         . '{runtime}/extension-trust.sh'\n\
+         {script}",
+        runtime = runtime.display(),
+    );
+    let mut command = Command::new(dot_test_support::bash());
+    dot_test_support::isolate_git(&mut command);
+    command
+        .args(["--noprofile", "--norc", "-c", &body])
+        .env("HOME", home)
+        .env("DOT_EXTENSIONS_DIR", home.join("ext"))
+        .env("DOT_OVERLAY_MANIFEST", home.join("manifest"))
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap()
+}
+
+/// A HOME with `ext/lib/plain`, and `ext/lib/linked` from the overlay `web`.
+fn overlay_home(fixture: &TempDir) -> std::path::PathBuf {
+    let home = dir(fixture.path(), "home", 0o755);
+    git_repo(&home.join(".dotfiles-web"), "file:///repo/web.git");
+    for below in ["ext", ".dotfiles-web/home/ext"] {
+        dir(&home, below, 0o755);
+        dir(&home, &format!("{below}/lib"), 0o755);
+    }
+    chmod(&home.join(".dotfiles-web/home"), 0o755);
+    file(&home, "ext/lib/plain", b"x\n", 0o644);
+    file(&home, ".dotfiles-web/home/ext/lib/linked", b"x\n", 0o644);
+    std::os::unix::fs::symlink(
+        "../../.dotfiles-web/home/ext/lib/linked",
+        home.join("ext/lib/linked"),
+    )
+    .unwrap();
+    file(&home, "manifest", b"ext/lib/linked\tweb\n", 0o644);
+    home
+}
+
+/// The shell checks one file and every directory above it with one `stat`, so
+/// each of them must still be able to refuse the file by itself.
+#[test]
+fn shell_refuses_a_file_below_any_directory_others_can_write() {
+    let fixture = TempDir::new_exec("trust-shell-levels").unwrap();
+    let home = overlay_home(&fixture);
+    let bin = dir(fixture.path(), "bin", 0o700);
+    let accepted = || {
+        let output = overlay_shell(
+            &home,
+            &bin,
+            "for name in plain linked; do\n\
+             if _dot_extension_file_validate \"$DOT_EXTENSIONS_DIR/lib/$name\"; then\n\
+             printf '%s ' \"$name\"; fi; done\n",
+        );
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(accepted(), "plain linked ");
+    for (path, still) in [
+        ("ext", ""),
+        ("ext/lib", ""),
+        ("ext/lib/plain", "linked "),
+        (".dotfiles-web", "plain "),
+        (".dotfiles-web/home", "plain "),
+        (".dotfiles-web/home/ext", "plain "),
+        (".dotfiles-web/home/ext/lib", "plain "),
+        (".dotfiles-web/home/ext/lib/linked", "plain "),
+    ] {
+        let path = home.join(path);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        for open in [0o020, 0o002] {
+            chmod(&path, mode | open);
+            assert_eq!(accepted(), still, "{} {open:o}", path.display());
+        }
+        chmod(&path, mode);
+    }
+    for (path, still) in [
+        ("ext/lib/plain", "linked "),
+        (".dotfiles-web/home/ext/lib/linked", "plain "),
+    ] {
+        let second = fixture.path().join("second-name");
+        if std::fs::hard_link(home.join(path), &second).is_ok() {
+            assert_eq!(accepted(), still, "hard link to {path}");
+            std::fs::remove_file(second).unwrap();
+        }
+    }
+    assert_eq!(accepted(), "plain linked ");
+}
+
+/// Every hook loads several support files on every update, so the number of
+/// programs per file is what an unchanged update costs. macOS reads metadata
+/// with its own `stat`, which the logging copy on PATH cannot see.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn shell_checks_a_file_and_its_directories_with_one_stat() {
+    let fixture = TempDir::new_exec("trust-shell-starts").unwrap();
+    let home = overlay_home(&fixture);
+    let bin = dir(fixture.path(), "bin", 0o700);
+    let log = fixture.path().join("stat.log");
+    file(
+        &bin,
+        "stat",
+        format!(
+            "#!/bin/sh\nprintf 'stat\\n' >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            dot_test_support::real_tool("stat").display()
+        )
+        .as_bytes(),
+        0o755,
+    );
+    let starts = |name: &str| {
+        std::fs::write(&log, "").unwrap();
+        let output = overlay_shell(
+            &home,
+            &bin,
+            &format!("_dot_extension_file_validate \"$DOT_EXTENSIONS_DIR/lib/{name}\"\n"),
+        );
+        assert!(output.status.success(), "{output:?}");
+        std::fs::read_to_string(&log).unwrap().lines().count()
+    };
+    assert_eq!(starts("plain"), 1);
+    // The second one reads the overlay manifest, which names the owner.
+    assert_eq!(starts("linked"), 2);
+}
+
+/// Whether the shell accepts `name` below `ext/lib` after `setup` ran in it.
+fn shell_accepts(home: &Path, bin: &Path, setup: &str, name: &str) -> bool {
+    let output = overlay_shell(
+        home,
+        bin,
+        &format!(
+            "{setup}\n\
+             if _dot_extension_file_validate \"$DOT_EXTENSIONS_DIR/lib/{name}\"; then\n\
+             printf accepted; else printf refused; fi\n"
+        ),
+    );
+    match output.stdout.as_slice() {
+        b"accepted" => true,
+        b"refused" => false,
+        _ => panic!("{output:?}"),
+    }
+}
+
+/// The checks run inside a hook. A readonly variable of the hook must neither
+/// point them at another file nor refuse a good one.
+#[test]
+fn shell_checks_do_not_use_a_readonly_variable_of_the_hook() {
+    let fixture = TempDir::new_exec("trust-shell-readonly").unwrap();
+    let home = overlay_home(&fixture);
+    let bin = dir(fixture.path(), "bin", 0o700);
+    file(&home, "ext/lib/open", b"x\n", 0o644);
+    chmod(&home.join("ext/lib/open"), 0o666);
+    for name in [
+        "file",
+        "directories",
+        "uid",
+        "mode",
+        "links",
+        "count",
+        "output",
+        "text",
+        "cell",
+        "unusual",
+        "records",
+        "link",
+    ] {
+        let setup = format!("readonly {name}=\"$DOT_EXTENSIONS_DIR/lib/plain\"");
+        assert!(!shell_accepts(&home, &bin, &setup, "open"), "{name}");
+        assert!(shell_accepts(&home, &bin, &setup, "plain"), "{name}");
+    }
+    for name in ["_dot_trust_file", "_dot_trust_directories"] {
+        let setup = format!("readonly {name}=\"$DOT_EXTENSIONS_DIR/lib/plain\"");
+        assert!(!shell_accepts(&home, &bin, &setup, "open"), "{name}");
+    }
+    // This one lists the directories to check, so it must not stay empty.
+    chmod(&home.join("ext/lib"), 0o775);
+    assert!(!shell_accepts(&home, &bin, "readonly components=", "plain"));
+}
+
+/// The types of all directories are read before one `stat` answers for their
+/// owners and modes. A directory that becomes a link in between must not pass,
+/// also where a link has a mode that looks private.
+#[test]
+fn shell_refuses_a_directory_swapped_for_a_link_during_the_check() {
+    let fixture = TempDir::new_exec("trust-shell-swap").unwrap();
+    let home = overlay_home(&fixture);
+    let bin = dir(fixture.path(), "bin", 0o700);
+    let swap = "_dot_stat() {\n\
+                [[ -L $DOT_EXTENSIONS_DIR/lib ]] || {\n\
+                mv \"$DOT_EXTENSIONS_DIR/lib\" \"$HOME/moved\"\n\
+                ln -s \"$HOME/moved\" \"$DOT_EXTENSIONS_DIR/lib\"; }\n\
+                shift 2\n\
+                for path; do printf '%s 755 1\\n' \"$EUID\"; done; }";
+    assert!(!shell_accepts(&home, &bin, swap, "plain"));
+    let steady = "_dot_stat() { shift 2; for path; do printf '%s 755 1\\n' \"$EUID\"; done; }";
+    std::fs::remove_file(home.join("ext/lib")).unwrap();
+    std::fs::rename(home.join("moved"), home.join("ext/lib")).unwrap();
+    assert!(shell_accepts(&home, &bin, steady, "plain"));
+}
+
+/// Bash keeps an EUID it inherits, so ownership also asks the kernel.
+#[test]
+fn shell_ownership_does_not_come_from_the_environment() {
+    let fixture = TempDir::new_exec("trust-shell-euid").unwrap();
+    let home = overlay_home(&fixture);
+    let bin = dir(fixture.path(), "bin", 0o700);
+    // The root directory stands for one that somebody else owns.
+    if std::fs::metadata("/").unwrap().uid() == euid() {
+        return;
+    }
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/dot/public/hook-runtime-v1");
+    let output = overlay_shell(
+        &home,
+        &bin,
+        &format!(
+            ". '{}/temp.sh'\n\
+             _dot_stat() {{ printf '700\\n'; }}\n\
+             if _dot_private_dir_validate /; then printf accepted; else printf refused; fi\n",
+            runtime.display()
+        ),
+    );
+    assert_eq!(output.stdout, b"refused", "{output:?}");
+}
+
+/// The lookup of a link's record must see every record that the parser sees. In
+/// a UTF-8 locale a pattern passes over a line with an invalid byte.
+#[test]
+fn shell_does_not_pass_over_a_record_with_an_invalid_byte() {
+    let fixture = TempDir::new_exec("trust-shell-bytes").unwrap();
+    let home = overlay_home(&fixture);
+    let bin = dir(fixture.path(), "bin", 0o700);
+    let target = "../../.dotfiles-web/home/ext/lib/linked";
+    let mut manifest = b"ext/lib/linked\t\xc3\t".to_vec();
+    manifest.extend_from_slice(format!("{target}\next/lib/linked\tweb\t{target}\n").as_bytes());
+    file(&home, "manifest", &manifest, 0o600);
+    for locale in ["C", "C.UTF-8", "en_US.UTF-8"] {
+        let setup = format!("LC_ALL={locale} 2>/dev/null");
+        assert!(!shell_accepts(&home, &bin, &setup, "linked"), "{locale}");
+    }
+    file(
+        &home,
+        "manifest",
+        format!("ext/lib/linked\tweb\t{target}\n").as_bytes(),
+        0o600,
+    );
+    assert!(shell_accepts(&home, &bin, "", "linked"));
+}
+
+/// An inherited OSTYPE must not choose the other `stat`.
+#[test]
+#[cfg(target_os = "linux")]
+fn shell_ignores_an_ostype_that_does_not_fit_the_machine() {
+    let fixture = TempDir::new_exec("trust-shell-ostype").unwrap();
+    let home = overlay_home(&fixture);
+    let bin = dir(fixture.path(), "bin", 0o700);
+    assert!(shell_accepts(&home, &bin, "OSTYPE=darwin23", "plain"));
+    assert!(shell_accepts(&home, &bin, "set -u; unset OSTYPE", "plain"));
+}
+
+/// Loading the checks without their helper fails instead of leaving checks that
+/// cannot run.
+#[test]
+fn shell_checks_do_not_load_without_the_metadata_helper() {
+    let fixture = TempDir::new_exec("trust-shell-alone").unwrap();
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/dot/public/hook-runtime-v1");
+    let copy = fixture.path().join("extension-trust.sh");
+    std::fs::copy(runtime.join("extension-trust.sh"), &copy).unwrap();
+    let output = Command::new(dot_test_support::bash())
+        .args(["--noprofile", "--norc", "-c"])
+        .arg(format!(
+            "if . '{}' 2>/dev/null; then echo loaded; else echo failed; fi",
+            copy.display()
+        ))
+        .output()
+        .unwrap();
+    assert_eq!(output.stdout, b"failed\n");
 }
