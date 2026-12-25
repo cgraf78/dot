@@ -39,6 +39,8 @@ cd "$HOME"
 
 # shellcheck source=../xdg.sh
 . "$DOT_SOURCE_ROOT/lib/dot/public/xdg.sh"
+# shellcheck source=stat.sh
+. "$DOT_SOURCE_ROOT/lib/dot/public/hook-runtime-v1/stat.sh"
 # Snapshot the pre-existing functions so only the overlay allowlist below
 # survives the library sources. Membership against the newline-joined
 # snapshot needs one process listing and no per-item forks, and stays
@@ -56,8 +58,10 @@ while IFS= read -r function_name; do
     *$'\n'"$function_name"$'\n'*) continue ;;
   esac
   case $function_name in
-    _overlay_link_target | _overlay_private_regular_file | \
+    _overlay_link_target | _overlay_own_regular_file | \
+      _overlay_private_mode | _overlay_private_regular_file | \
       _overlay_parse_manifest_record | _overlay_manifest_safe | \
+      _overlay_manifest_text_valid | \
       _overlay_is_worktree | _overlay_effective_url | \
       _overlay_origin_matches | _overlay_checkout_matches) ;;
     *) unset -f "$function_name" ;;
@@ -261,6 +265,8 @@ case $mode in
     . "$DOT_SOURCE_ROOT/lib/dot/public/hook-runtime-v1/merge-hooks.sh"
     # shellcheck source=hook-api.sh
     . "$DOT_SOURCE_ROOT/lib/dot/public/hook-runtime-v1/hook-api.sh"
+    # shellcheck disable=SC2034 # hook-api.sh reads it.
+    _dot_hook_keeps_identity=1
     # Deactivation's coordinator reads no failure note, so it keeps the
     # historical trap-free environment.
     [[ $mode == deactivate ]] || _dot_hook_notes_enable

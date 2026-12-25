@@ -664,8 +664,9 @@ case ${1:-} in
       exec "$DOT_TEST_PROVIDER_PYTHON" "$DOT_TEST_PROVIDER_POST_EXIT_HELPER"
     fi
     shift
-    printf 'args=%s quiet=%s nested=%s conf=%s prune_env=%s\n' "$*" "${SHDEPS_QUIET:-0}" \
+    printf 'args=%s quiet=%s nested=%s conf=%s prune_env=%s force=%s\n' "$*" "${SHDEPS_QUIET:-0}" \
       "${SHDEPS_NESTED:-0}" "${SHDEPS_CONF_DIR:-unset}" "${DOT_SHDEPS_PRUNE-unset}" \
+      "${SHDEPS_FORCE:-0}" \
       >>"$DOT_TEST_PROVIDER_PRUNE_RECORD"
     printf '%s\n' '  old-tool removed'
     if [[ ${DOT_TEST_PROVIDER_PRUNE_FLOOD:-0} == 1 ]]; then
@@ -6139,7 +6140,7 @@ fn prune_record(fixture: &Fixture) -> Option<String> {
 /// nested provider call against Dot's resolved Shdeps config directory.
 fn expected_prune_record(fixture: &Fixture, quiet: bool) -> String {
     format!(
-        "args=-y quiet={} nested=1 conf={} prune_env=unset\n",
+        "args=-y quiet={} nested=1 conf={} prune_env=unset force=0\n",
         if quiet { 1 } else { 0 },
         fixture.home.join(".config/shdeps").display()
     )
@@ -6175,6 +6176,29 @@ fn prune_runs_after_a_tools_failure_when_sync_and_links_succeeded() {
         prune_record(&fixture),
         Some(expected_prune_record(&fixture, false))
     );
+}
+
+/// The Tools stage of a forced update asks how every dependency is installed.
+/// Prune follows at once and must read those answers instead of asking again,
+/// unless the caller itself exports the provider's own force.
+#[test]
+fn forced_update_does_not_force_its_prune() {
+    let fixture = Fixture::new("shdeps-prune-forced-update");
+    let run = |ambient: Option<&str>| {
+        let _ = std::fs::remove_file(fixture.home.join("prune-record"));
+        let mut command = pruning(&fixture, Some("always"));
+        command.arg("--force");
+        if let Some(value) = ambient {
+            command.env("SHDEPS_FORCE", value);
+        }
+        let output = command.output().expect("forced update");
+        assert!(output.status.success(), "{output:?}");
+        prune_record(&fixture).expect("prune ran")
+    };
+    let expected = expected_prune_record(&fixture, false);
+    assert_eq!(run(None), expected);
+    assert_eq!(run(Some("0")), expected);
+    assert_eq!(run(Some("1")), expected.replace("force=0", "force=1"));
 }
 
 #[test]

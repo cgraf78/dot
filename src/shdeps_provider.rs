@@ -2138,7 +2138,17 @@ pub(crate) fn prune(inputs: &Inputs<'_>, prepared: &Prepared) -> PruneOutcome {
         cleanup_diagnostic: Vec::new(),
     };
     let ready = &prepared.0;
-    let env = provider_env(inputs, ready);
+    let mut env = provider_env(inputs, ready);
+    // The Tools stage of a forced update has just asked GitHub how each
+    // dependency is installed. Hand prune the caller's own SHDEPS_FORCE, or
+    // none, instead of the one that Dot added, so that it reads those answers,
+    // by the same freshness rule as after a plain update.
+    match inputs.runtime.value("SHDEPS_FORCE") {
+        Some(ambient) => set(&mut env, "SHDEPS_FORCE", ambient),
+        None => {
+            env.remove(OsStr::new("SHDEPS_FORCE"));
+        }
+    }
     let mut command = Command::new(&ready.binary);
     crate::bash::sanitized_env(&mut command, &env);
     let (Ok(mut stdout_capture), Ok(mut stderr_capture)) =

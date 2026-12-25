@@ -944,7 +944,7 @@ fn hook_platform_and_host_filters_have_literal_inclusion_precedence() {
     ] {
         let stdout = Runtime::new(
             scratch.path(),
-            "_dot_hook_platform() { printf 'linux\\n'; }\nrc dot_hook_platform_match \"$1\"\n",
+            "_dot_hook_platform() { REPLY=linux; }\nrc dot_hook_platform_match \"$1\"\n",
         )
         .arg(spec)
         .env("PREFIX", prefix)
@@ -958,7 +958,7 @@ fn hook_platform_and_host_filters_have_literal_inclusion_precedence() {
     let stdout = Runtime::new(
         scratch.path(),
         r#"
-_dot_hook_host() { printf 'fixture-host\n'; }
+_dot_hook_host() { REPLY=fixture-host; }
 rc dot_hook_host_match FIXTURE-HOST
 rc dot_hook_host_match 'fixture-host,!other'
 rc dot_hook_host_match '!fixture-host'
@@ -968,6 +968,63 @@ rc dot_hook_host_match
     )
     .stdout();
     assert_eq!(stdout, b"0\n0\n1\n2\n2\n");
+}
+
+/// A hook asks for the platform and host once per fragment line. The answers
+/// are kept, but only while nothing they depend on has changed.
+#[test]
+fn hook_platform_and_host_are_found_once_per_worker() {
+    let scratch = TempDir::new_exec("hook-identity").expect("fixture");
+    for (bin, host) in [("one", "first"), ("two", "Second")] {
+        let directory = scratch.path().join(bin);
+        std::fs::create_dir(&directory).expect("bin");
+        let uname = directory.join("uname");
+        std::fs::write(
+            &uname,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >>\"$HOME/uname.log\"\n\
+                 case $1 in -n) echo {host}.example ;; *) echo Plan9 ;; esac\n"
+            ),
+        )
+        .expect("uname");
+        std::fs::set_permissions(&uname, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    }
+    let stdout = Runtime::new(
+        scratch.path(),
+        r#"
+unset WSL_DISTRO_NAME WSL_INTEROP
+tools=$PATH
+PATH=$HOME/one:$tools
+# Only the worker, which ends with its hook, keeps the answers.
+dot_hook_host_match first
+dot_hook_host_match first
+grep -c -e -n "$HOME/uname.log"
+_dot_hook_keeps_identity=1
+: >"$HOME/uname.log"
+REPLY=mine
+for line in 1 2 3; do
+  dot_hook_host_match first
+  dot_hook_platform_match '!none'
+done
+printf '%s\n' "$REPLY"
+grep -c -e -n "$HOME/uname.log"
+PATH=$HOME/two:$tools
+rc dot_hook_host_match first
+rc dot_hook_host_match second
+rc dot_hook_platform_match wsl-not-a-platform
+WSL_DISTRO_NAME=fixture
+rc dot_hook_platform_match wsl
+uname() { printf 'third\n'; }
+rc dot_hook_host_match third
+uname() { printf 'fourth\n'; }
+rc dot_hook_host_match fourth
+"#,
+    )
+    .stdout();
+    assert_eq!(
+        String::from_utf8(stdout).expect("utf8"),
+        "2\nmine\n1\n1\n0\n1\n0\n0\n0\n"
+    );
 }
 
 #[test]
@@ -1016,8 +1073,8 @@ printf 'files=%s\n' "$(dot_hook_family_files fixture)"
 printf 'matching=%s\n' "$(dot_hook_family_files_matching fixture '*.txt')"
 printf 'relative=%s\n' "$(dot_hook_family_relpath fixture "$1")"
 printf 'marker=%s\n' "$(dot_hook_family_marker_name fixture "$1")"
-_dot_hook_platform() { printf 'linux\n'; }
-_dot_hook_host() { printf 'fixture-host\n'; }
+_dot_hook_platform() { REPLY=linux; }
+_dot_hook_host() { REPLY=fixture-host; }
 printf 'platform-linux=%s\n' "$(rc dot_hook_platform_match linux)"
 printf 'platform-macos=%s\n' "$(rc dot_hook_platform_match macos)"
 printf 'host-include=%s\n' "$(rc dot_hook_host_match FIXTURE-HOST)"

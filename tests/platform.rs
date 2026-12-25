@@ -145,7 +145,10 @@ fn hook_api_host_matches_the_engine_host() {
         .join("lib/dot/public/hook-runtime-v1/hook-api.sh");
     let output = std::process::Command::new(dot_test_support::bash())
         .args(["--noprofile", "--norc", "-c"])
-        .arg(format!(". '{}' && _dot_hook_host", runtime.display()))
+        .arg(format!(
+            ". '{}' && _dot_hook_host && printf '%s\\n' \"$REPLY\"",
+            runtime.display()
+        ))
         .env("LC_ALL", "C")
         .output()
         .expect("bash");

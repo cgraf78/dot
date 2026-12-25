@@ -375,6 +375,13 @@ FD 255. Invoke the native `dot run-bounded-v1` entry directly when arbitrary
 descriptor numbers must be preserved. This interface does not depend on Python
 or an external timeout command.
 
+`DOT_HOST_GIT` is the absolute path of the first Git on `PATH` outside `HOME`,
+which Dot also uses for its own commands. Hook and doctor workers get it when the
+machine has one. Hooks can use
+`"${DOT_HOST_GIT:-git}"` for local questions, such as `hash-object`, without
+starting a wrapper that the client keeps in its own `PATH`. Use plain `git` for
+anything that reaches a remote or runs a hook.
+
 Test extensions are executable `tests/*-test` programs. By default, `dot test`
 runs those client suites in parallel. The provider-owned `dot` suite remains
 available through `dot test dot`, or alongside client suites in an unfiltered

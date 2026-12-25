@@ -496,6 +496,13 @@ impl Worker {
             .env("DOT_OVERLAY_MANIFEST", manifest)
             .current_dir(self.runtime.cwd())
             .stdin(Stdio::null());
+        // The shell helpers ask Git local questions for every hook. Give them
+        // the Git this engine runs; without one they use `git` from `PATH`, and
+        // an inherited value never decides.
+        match self.runtime.host_git() {
+            Some(git) => command.env("DOT_HOST_GIT", git),
+            None => command.env_remove("DOT_HOST_GIT"),
+        };
         if let Some(extensions_dir) = &self.extensions_dir {
             command.env("DOT_EXTENSIONS_DIR", extensions_dir);
         }
@@ -1460,6 +1467,81 @@ mod tests {
             state.display(),
             home.join("scratch").display()
         )));
+    }
+
+    /// The shell helpers ask the Git that the engine runs, not a wrapper below
+    /// HOME. Where there is no other Git they use `PATH`, whatever was
+    /// inherited.
+    #[test]
+    fn worker_helpers_ask_the_git_outside_home() {
+        let scope = TempDir::new_exec("hook-worker-git").expect("fixture directory");
+        let home = scope.path().join("home");
+        let state = scope.path().join("state");
+        let own = home.join(".local/bin");
+        std::fs::create_dir_all(&own).expect("user programs");
+        std::fs::create_dir(&state).expect("state directory");
+        let poison = scope.path().join("bash-env");
+        std::fs::write(&poison, b":\n").expect("BASH_ENV");
+        let asked = scope.path().join("wrapper-asked");
+        let real = dot_test_support::real_tool("git");
+        dot_test_support::install_fixture_executable(
+            own.join("git"),
+            format!(
+                "#!/bin/sh\nprintf x >>'{}'\nexec '{}' \"$@\"\n",
+                asked.display(),
+                real.display()
+            ),
+            0o755,
+        )
+        .expect("install Git wrapper");
+        let record = checkout(
+            &home,
+            b"deactivate() { _dot_file_text_digest text; printf 'git=%s\\n' \"${DOT_HOST_GIT-unset}\"; }\n",
+        );
+        let base = runtime(&home, &state, &poison).env().clone();
+        // Not the PATH of the test: it can hold the wrapper of whoever runs it.
+        let mut tools = real.parent().expect("Git directory").as_os_str().to_owned();
+        tools.push(":/usr/bin:/bin");
+        // Only what the worker itself needs, to leave no Git outside HOME.
+        let few = scope.path().join("few-tools");
+        std::fs::create_dir(&few).expect("tools");
+        for tool in ["rm", "mktemp", "stat"] {
+            std::os::unix::fs::symlink(dot_test_support::real_tool(tool), few.join(tool))
+                .expect("tool");
+        }
+        for (rest, wrapper_calls) in [(tools, 0), (few.into_os_string(), 1)] {
+            let _ = std::fs::remove_file(&asked);
+            let _ = std::fs::remove_dir_all(home.join("scratch"));
+            let mut path = own.clone().into_os_string();
+            path.push(":");
+            path.push(rest);
+            let mut env = base.clone();
+            env.insert(OsString::from("PATH"), path);
+            env.insert(OsString::from("DOT_HOST_GIT"), OsString::from("/inherited"));
+            env.insert(
+                OsString::from("DOT_BASH"),
+                dot_test_support::bash().as_os_str().to_owned(),
+            );
+            let runtime = Runtime::from_env(&env, &home).expect("runtime");
+
+            let (rc, out, _) = run(&runtime, &home, &record);
+
+            assert_eq!(rc, 0);
+            let text = String::from_utf8(out).expect("worker output");
+            let (digest, git) = text.split_once('\n').expect("two lines");
+            assert_eq!(digest.len(), 40, "{text}");
+            let calls = std::fs::read(&asked).map_or(0, |log| log.len());
+            assert_eq!(calls, wrapper_calls, "{text}");
+            if wrapper_calls == 0 {
+                assert!(
+                    git.starts_with("git=/") && git != "git=/inherited\n",
+                    "{git}"
+                );
+                assert!(!git.contains(home.to_str().expect("path")), "{git}");
+            } else {
+                assert_eq!(git, "git=unset\n");
+            }
+        }
     }
 
     #[test]

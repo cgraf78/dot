@@ -15,6 +15,7 @@ program	lib/dot/public/hook-runtime-v1/merge-block.sh
 program	lib/dot/public/hook-runtime-v1/merge-hooks.sh
 program	lib/dot/public/hook-runtime-v1/repos/config.sh
 program	lib/dot/public/hook-runtime-v1/repos/overlays.sh
+program	lib/dot/public/hook-runtime-v1/stat.sh
 program	lib/dot/public/hook-runtime-v1/temp.sh
 program	lib/dot/public/hook-runtime-v1/worker.sh
 program	lib/dot/public/test-reporter-v1

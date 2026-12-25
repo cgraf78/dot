@@ -1,5 +1,6 @@
 # shellcheck shell=bash
 # Shared trust checks for executable extension entry points and support files.
+# Each file costs one `stat` for itself and all directories above it.
 # The overlay manifest, link-target, and checkout identity functions are the
 # canonical read-only implementations from repos/config.sh and
 # repos/overlays.sh. Workers retain only that small whitelist, so authorization
@@ -11,36 +12,84 @@
 # environment cannot seed it.
 _dot_extension_verified_checkouts=$'\n'
 
-_dot_extension_stat_fields() {
-  local path=$1 output
+if ! declare -F _dot_stat >/dev/null 2>&1; then
+  # shellcheck source=stat.sh
+  . "${BASH_SOURCE[0]%/*}/stat.sh" || return 1
+fi
 
-  if output=$(command stat -c '%u %a %h' "$path" 2>/dev/null); then
-    :
-  elif output=$(command stat -f '%u %Lp %l' "$path" 2>/dev/null); then
-    :
-  else
+# The checks below run inside a hook, which may have declared a variable
+# readonly. Bash then ignores a `local` of the same name and keeps the hook's
+# value, so every local that a decision depends on has a private name, and a
+# failed declaration refuses the file.
+
+# Whether the caller owns every PATH and nobody else can write to it. One
+# `stat` answers for all of them, so callers collect the directories on the way
+# to a file and ask once. Sets _dot_trust_links to the link count of the last
+# PATH.
+# shellcheck disable=SC2034 # _dot_extension_file_private reads _dot_trust_links.
+_dot_extension_paths_private() {
+  local _dot_trust_output _dot_trust_uid _dot_trust_mode _dot_trust_seen \
+    _dot_trust_count=0 || return 1
+
+  _dot_trust_output=$(_dot_stat '%u %a %h' '%u %Lp %l' "$@") || return 1
+  while read -r _dot_trust_uid _dot_trust_mode _dot_trust_seen; do
+    [[ $_dot_trust_uid == "$EUID" && -n $_dot_trust_mode &&
+      $_dot_trust_mode != *[!0-7]* ]] || return 1
+    (((8#$_dot_trust_mode & 022) == 0)) || return 1
+    _dot_trust_links=$_dot_trust_seen
+    _dot_trust_count=$((_dot_trust_count + 1))
+  done <<<"$_dot_trust_output"
+  # A path without its own line was not checked.
+  ((_dot_trust_count == $#))
+}
+
+# Whether FILE is a regular file with a single name and, like all the caller's
+# `_dot_trust_directories`, private to the caller.
+_dot_extension_file_private() {
+  local _dot_trust_file=$1 _dot_trust_links='' _dot_trust_directory || return 1
+
+  [[ -f $_dot_trust_file && ! -L $_dot_trust_file ]] || return 1
+  _dot_extension_paths_private "${_dot_trust_directories[@]}" "$_dot_trust_file" ||
     return 1
-  fi
-  read -r REPLY_UID REPLY_MODE REPLY_LINKS <<<"$output"
-  [[ $REPLY_UID == "$EUID" && $REPLY_MODE != *[!0-7]* ]] || return 1
-  (((8#$REPLY_MODE & 022) == 0))
+  [[ $_dot_trust_links == 1 ]] || return 1
+
+  # The types were read before the answer that nobody else can change them, so
+  # look again: a directory swapped for a link in between must not pass. `-O`
+  # asks the kernel who we are, where EUID may come from the environment.
+  for _dot_trust_directory in "${_dot_trust_directories[@]}"; do
+    [[ -d $_dot_trust_directory && ! -L $_dot_trust_directory &&
+      -O $_dot_trust_directory ]] || return 1
+  done
+  [[ -f $_dot_trust_file && ! -L $_dot_trust_file && -O $_dot_trust_file ]]
 }
 
-_dot_extension_file_stat() {
-  local REPLY_UID REPLY_MODE REPLY_LINKS
+# Append ROOT and every directory between it and PATH to the caller's
+# `_dot_trust_directories`, or fail when one of them is missing or a symbolic link. The
+# caller still has to check that they are private.
+_dot_extension_collect_directories() {
+  local root=$1 path=$2 relative component current
+  local -a components=() || return 1
 
-  _dot_extension_stat_fields "$1" || return 1
-  [[ $REPLY_LINKS == 1 ]]
+  [[ -d $root && ! -L $root ]] || return 1
+  _dot_trust_directories+=("$root")
+  case $path in
+    "$root"/*) relative=${path#"$root"/} ;;
+    *) return 1 ;;
+  esac
+  [[ $relative == */* ]] || return 0
+  IFS=/ read -r -a components <<<"${relative%/*}"
+  current=$root
+  for component in "${components[@]}"; do
+    current=$current/$component
+    [[ -d $current && ! -L $current ]] || return 1
+    _dot_trust_directories+=("$current")
+  done
 }
 
-_dot_extension_directory_stat() {
-  local REPLY_UID REPLY_MODE REPLY_LINKS
-
-  _dot_extension_stat_fields "$1"
-}
-
-_dot_extension_root_validate() {
-  local root=${DOT_EXTENSIONS_DIR:-}
+# The same for a PATH below the extension root, both spelled without `.`, `..`,
+# or doubled slashes.
+_dot_extension_collect_parents() {
+  local path=$1 root=${DOT_EXTENSIONS_DIR:-}
 
   case $root in
     '' | / | */ | *//* | */./* | */. | */../* | */.. | *$'\n'* | *$'\r'*)
@@ -49,67 +98,35 @@ _dot_extension_root_validate() {
     /*) ;;
     *) return 1 ;;
   esac
-  [[ -d $root && ! -L $root ]] || return 1
-  _dot_extension_directory_stat "$root"
-}
-
-_dot_extension_parent_components_validate() {
-  local path=$1 root=${DOT_EXTENSIONS_DIR:-} relative parent component current
-  local -a components=()
-
-  _dot_extension_root_validate || return 1
-  case $path in
-    "$root"/*) relative=${path#"$root"/} ;;
-    *) return 1 ;;
-  esac
-  case $relative in
+  case ${path#"$root"/} in
     '' | /* | . | .. | ./* | ../* | */./* | */../* | */. | */.. | */ | *//* | *$'\n'* | *$'\r'*)
       return 1
       ;;
   esac
-  [[ $relative == */* ]] || return 0
-  parent=${relative%/*}
-  IFS=/ read -r -a components <<<"$parent"
-  current=$root
-  for component in "${components[@]}"; do
-    current=$current/$component
-    [[ -d $current && ! -L $current ]] || return 1
-    _dot_extension_directory_stat "$current" || return 1
-  done
+  _dot_extension_collect_directories "$root" "$path"
 }
 
-_dot_extension_directory_validate() {
-  local path=$1
+# Set the caller's `_dot_trust_records` to the first record of the link REL in
+# REPLY_MANIFEST, if there is one. Bytes, not characters: in a UTF-8 locale the
+# pattern would pass over a record with an invalid byte, which the parser must
+# see and refuse. Callers discard stderr, where Bash repeats its warning about a
+# locale that is not installed when LC_ALL returns to it.
+_dot_extension_first_record() {
+  local LC_ALL=C || return 1
 
-  _dot_extension_parent_components_validate "$path" || return 1
-  [[ -d $path && ! -L $path ]] || return 1
-  _dot_extension_directory_stat "$path"
+  [[ ! $'\n'$REPLY_MANIFEST =~ $'\n'("$1"$'\t'[^$'\n']*)$'\n' ]] ||
+    _dot_trust_records=${BASH_REMATCH[1]}$'\n'
 }
 
-_dot_extension_owned_parent_components_validate() {
-  local root=$1 path=$2 relative parent component current
-  local -a components=()
-
-  [[ -d $root && ! -L $root ]] || return 1
-  _dot_extension_directory_stat "$root" || return 1
-  case $path in
-    "$root"/*) relative=${path#"$root"/} ;;
-    *) return 1 ;;
-  esac
-  [[ $relative == */* ]] || return 0
-  parent=${relative%/*}
-  IFS=/ read -r -a components <<<"$parent"
-  current=$root
-  for component in "${components[@]}"; do
-    current=$current/$component
-    [[ -d $current && ! -L $current ]] || return 1
-    _dot_extension_directory_stat "$current" || return 1
-  done
-}
-
+# Whether the linked file PATH belongs to an active overlay. Sets REPLY to the
+# real file and appends the overlay's directories above it to `_dot_trust_directories`,
+# which the caller still has to check.
 _dot_extension_symlink_authorized() {
   local path=$1 rel line owner='' target='' entry name overlay_path url sync verified
-  local source_root resolved expected REPLY_REL REPLY_OWNER REPLY_TARGET
+  local source_root resolved expected _dot_trust_link _dot_trust_records='' ||
+    return 1
+  # shellcheck disable=SC2034 # The record parser also sets REPLY_REL.
+  local REPLY_REL REPLY_OWNER REPLY_TARGET REPLY_MANIFEST || return 1
 
   if [[ $HOME == / ]]; then
     case $path in
@@ -124,14 +141,20 @@ _dot_extension_symlink_authorized() {
   fi
   [[ -L $path && -f ${DOT_OVERLAY_MANIFEST:-} ]] || return 1
   _overlay_manifest_safe "$DOT_OVERLAY_MANIFEST" || return 1
-  while IFS= read -r line || [[ -n $line ]]; do
+  _dot_trust_link=$(command readlink "$path") || return 1
+  # Nearly always the first record of this link is the one. Otherwise go through
+  # all of them.
+  _dot_extension_first_record "$rel" 2>/dev/null || :
+  _dot_trust_records+=$REPLY_MANIFEST
+  while IFS= read -r line; do
+    [[ $line == "$rel"$'\t'* ]] || continue
     _overlay_parse_manifest_record "$line" || return 1
-    if [[ $REPLY_REL == "$rel" && $(command readlink "$path") == "$REPLY_TARGET" ]]; then
+    if [[ $_dot_trust_link == "$REPLY_TARGET" ]]; then
       owner=$REPLY_OWNER
       target=$REPLY_TARGET
       break
     fi
-  done <"$DOT_OVERLAY_MANIFEST"
+  done <<<"$_dot_trust_records"
   [[ -n $owner && -n $target ]] || return 1
 
   # A private manifest records prior ownership; only a currently active,
@@ -143,8 +166,8 @@ _dot_extension_symlink_authorized() {
     [[ $sync == git ]] || return 1
     # The identity probe costs two Git processes, and an extension that
     # sources several support files from one overlay used to pay them for
-    # every file. Verify each checkout once per worker; the stat checks
-    # below still run for every file.
+    # every file. Verify each checkout once per worker; the caller still
+    # checks the owner and mode of every directory for every file.
     verified=$name'|'$overlay_path'|'$url$'\n'
     case $_dot_extension_verified_checkouts in
       *$'\n'"$verified"*) ;;
@@ -154,9 +177,8 @@ _dot_extension_symlink_authorized() {
         ;;
     esac
     [[ -d $overlay_path && ! -L $overlay_path ]] || return 1
-    _dot_extension_directory_stat "$overlay_path" || return 1
     [[ -d $overlay_path/home && ! -L $overlay_path/home ]] || return 1
-    _dot_extension_directory_stat "$overlay_path/home" || return 1
+    _dot_trust_directories+=("$overlay_path" "$overlay_path/home")
     _overlay_link_target "$rel" "$owner"
     expected=$REPLY
     [[ $target == "$expected" ]] || return 1
@@ -165,8 +187,9 @@ _dot_extension_symlink_authorized() {
     resolved=$(command realpath "$path" 2>/dev/null) || return 1
     case $resolved in
       "$source_root"/*)
-        _dot_extension_owned_parent_components_validate \
-          "$source_root" "$resolved" || return 1
+        _dot_extension_collect_directories "$source_root" "$resolved" ||
+          return 1
+        REPLY=$resolved
         return 0
         ;;
       *) return 1 ;;
@@ -176,19 +199,19 @@ _dot_extension_symlink_authorized() {
 }
 
 _dot_extension_file_validate() {
-  local path=$1 resolved
+  local path=$1 resolved REPLY
+  local -a _dot_trust_directories=() || return 1
 
-  _dot_extension_parent_components_validate "$path" || return 1
+  _dot_extension_collect_parents "$path" || return 1
   [[ -r $path ]] || return 1
   if [[ -L $path ]]; then
     _dot_extension_symlink_authorized "$path" || return 1
-    resolved=$(command realpath "$path" 2>/dev/null) || return 1
+    resolved=$REPLY
   else
     [[ -f $path ]] || return 1
     resolved=$path
   fi
-  [[ -f $resolved && ! -L $resolved ]] || return 1
-  _dot_extension_file_stat "$resolved"
+  _dot_extension_file_private "$resolved"
 }
 
 # Validate the one repository-owned lifecycle entry point that is deliberately
@@ -198,6 +221,7 @@ _dot_extension_file_validate() {
 _dot_profile_deactivation_validate() {
   local record=${1:-} script=${2:-}
   local name path url _descriptor _optional sync
+  local -a _dot_trust_directories=() || return 1
 
   [[ $# -eq 2 ]] || return 2
   _dot_overlay_record_validate "$record" || return 1
@@ -205,10 +229,8 @@ _dot_profile_deactivation_validate() {
   [[ $sync == git && $path == "$HOME/.dotfiles-$name" ]] || return 1
   [[ $script == "$path/dot/profile-deactivate" ]] || return 1
   _overlay_checkout_matches "$path" "$url" || return 1
-  [[ -f $script && ! -L $script ]] || return 1
-  _dot_extension_owned_parent_components_validate "$path" "$script" ||
-    return 1
-  _dot_extension_file_stat "$script"
+  _dot_extension_collect_directories "$path" "$script" || return 1
+  _dot_extension_file_private "$script"
 }
 
 # Resolve a support file from the already validated retiring checkout. The
@@ -216,6 +238,7 @@ _dot_profile_deactivation_validate() {
 # the saved Git identity and fixed deactivation entry point.
 dot_retiring_overlay_file() {
   local relative=${1:-} root=${DOT_RETIRING_OVERLAY_ROOT:-} path
+  local -a _dot_trust_directories=() || return 1
 
   [[ $# -eq 1 ]] || return 2
   case $relative in
@@ -226,9 +249,8 @@ dot_retiring_overlay_file() {
   esac
   [[ -n $root && -d $root && ! -L $root ]] || return 1
   path=$root/$relative
-  _dot_extension_owned_parent_components_validate "$root" "$path" ||
-    return 1
-  [[ -f $path && ! -L $path && -r $path ]] || return 1
-  _dot_extension_file_stat "$path" || return 1
+  _dot_extension_collect_directories "$root" "$path" || return 1
+  [[ -r $path ]] || return 1
+  _dot_extension_file_private "$path" || return 1
   REPLY=$path
 }

@@ -14,6 +14,7 @@ lib/dot/public/hook-runtime-v1/merge-block.sh	dotfiles:core/merge-block.sh@dotfi
 lib/dot/public/hook-runtime-v1/merge-hooks.sh	dotfiles:core/merge-hooks.sh@dotfiles-v1
 lib/dot/public/hook-runtime-v1/repos/config.sh	dotfiles:core/repos/config.sh@dotfiles-v1
 lib/dot/public/hook-runtime-v1/repos/overlays.sh	dotfiles:core/repos/overlays.sh@dotfiles-v1
+lib/dot/public/hook-runtime-v1/stat.sh	standalone:new
 lib/dot/public/hook-runtime-v1/temp.sh	dotfiles:core/temp.sh@dotfiles-v1
 lib/dot/public/hook-runtime-v1/worker.sh	standalone:new
 lib/dot/public/run-bounded-v1	standalone:new

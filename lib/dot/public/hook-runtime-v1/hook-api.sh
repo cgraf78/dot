@@ -166,31 +166,70 @@ _dot_hook_lower() {
   esac
 }
 
-_dot_hook_platform() {
-  local value
+# The platform and host name found last, each with the inputs it was found for.
+# A hook asks once per fragment line, and every answer took three programs.
+# Only a worker keeps them: it ends with its hook, while a test that loads this
+# file may change what its `uname` prints. Assigned at source time so the
+# environment cannot seed them.
+_dot_hook_keeps_identity=
+_dot_hook_platform_found=
+_dot_hook_platform_key=
+_dot_hook_host_found=
+_dot_hook_host_key=
 
+# Set REPLY to what an answer depends on, or fail when it cannot be kept: a
+# hook that defines its own `uname` may change the answer at any time.
+_dot_hook_identity_key() {
+  [[ -n $_dot_hook_keeps_identity ]] || return 1
+  ! declare -F uname >/dev/null && ! declare -F grep >/dev/null || return 1
+  REPLY="$PATH|${WSL_DISTRO_NAME:-}|${WSL_INTEROP:-}"
+}
+
+# Set REPLY to this machine's platform name.
+_dot_hook_platform() {
+  local value _dot_hook_key=
+
+  if _dot_hook_identity_key; then
+    _dot_hook_key=$REPLY
+    if [[ -n $_dot_hook_platform_found && $_dot_hook_key == "$_dot_hook_platform_key" ]]; then
+      REPLY=$_dot_hook_platform_found
+      return
+    fi
+  fi
   if [[ -n ${WSL_DISTRO_NAME:-} || -n ${WSL_INTEROP:-} ]] ||
     { [[ -r /proc/sys/kernel/osrelease ]] &&
       grep -qi microsoft /proc/sys/kernel/osrelease; }; then
-    printf 'wsl\n'
-    return
+    REPLY=wsl
+  else
+    value=$(uname -s 2>/dev/null) || return 1
+    _dot_hook_lower "$value"
+    [[ $REPLY != darwin ]] || REPLY=macos
   fi
-  value=$(uname -s 2>/dev/null) || return 1
-  _dot_hook_lower "$value"
-  value=$REPLY
-  [[ $value == darwin ]] && value=macos
-  printf '%s\n' "$value"
+  if [[ -n $_dot_hook_key ]]; then
+    _dot_hook_platform_found=$REPLY
+    _dot_hook_platform_key=$_dot_hook_key
+  fi
 }
 
-# The kernel host name cut at its first dot: what the engine reads through
-# gethostname(2), so hooks and profile selection agree on every host, including
-# minimal images that ship no `hostname` binary.
+# Set REPLY to the kernel host name cut at its first dot: what the engine reads
+# through gethostname(2), so hooks and profile selection agree on every host,
+# including minimal images that ship no `hostname` binary.
 _dot_hook_host() {
-  local value
+  local value _dot_hook_key=
 
+  if _dot_hook_identity_key; then
+    _dot_hook_key=$REPLY
+    if [[ -n $_dot_hook_host_found && $_dot_hook_key == "$_dot_hook_host_key" ]]; then
+      REPLY=$_dot_hook_host_found
+      return
+    fi
+  fi
   value=$(uname -n 2>/dev/null) || return 1
   _dot_hook_lower "${value%%.*}"
-  printf '%s\n' "$REPLY"
+  if [[ -n $_dot_hook_key ]]; then
+    _dot_hook_host_found=$REPLY
+    _dot_hook_host_key=$_dot_hook_key
+  fi
 }
 
 _dot_hook_match_specs() {
@@ -231,10 +270,11 @@ _dot_hook_match_specs() {
 }
 
 dot_hook_platform_match() {
-  local platform
+  local platform REPLY
 
   [[ $# -eq 1 ]] || return 2
-  platform=$(_dot_hook_platform) || return 1
+  _dot_hook_platform || return 1
+  platform=$REPLY
   if [[ -n ${PREFIX:-} && $PREFIX == */com.termux/* ]]; then
     _dot_hook_match_specs "$1" exact "$platform" android
   else
@@ -243,10 +283,11 @@ dot_hook_platform_match() {
 }
 
 dot_hook_host_match() {
-  local host
+  local host REPLY
 
   [[ $# -eq 1 ]] || return 2
-  host=$(_dot_hook_host) || return 1
+  _dot_hook_host || return 1
+  host=$REPLY
   _dot_hook_match_specs "$1" lowercase "$host"
 }
 
