@@ -1238,10 +1238,10 @@ fn an_update_that_was_killed_before_its_last_step_is_completed() {
         let parents = git_text(repo, &["log", "-1", "--format=%P", bridge.trim_end()]);
         assert!(parents.trim_end().ends_with(tip.trim_end()), "{parents}");
         git(repo, &["update-ref", "HEAD", bridge.trim_end()]);
-        // Dot does not run it for this step either.
+        // Dot does not run it for this step either. A fetch does, for other refs.
         let hook = repo.join(".git/hooks/reference-transaction");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::write(&hook, "#!/bin/sh\n! grep -q ' refs/heads/'\n").unwrap();
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(&hook, mode).unwrap();
 
@@ -1252,8 +1252,6 @@ fn an_update_that_was_killed_before_its_last_step_is_completed() {
             commit(&fixture.origin, "more");
             expected = "mine\nmine\nmine\nmore\nnews\n".to_string();
             status = PullOverlayStatus::Changed;
-            // Fetching is a step of its own, which such a hook does stop.
-            std::fs::remove_file(&hook).unwrap();
         }
         let (outcome, _, warnings) = fixture.pull(&fixture.origin_text, false, None, false);
         let warnings = String::from_utf8_lossy(&warnings);
