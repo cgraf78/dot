@@ -324,12 +324,6 @@ fn fetch_args(remote: &str) -> [&str; 4] {
     ["fetch", "--quiet", "--no-write-fetch-head", remote]
 }
 
-/// Whether this process has a controlling terminal, where Git and SSH ask for
-/// passphrases. Cron and services have none.
-fn has_terminal() -> bool {
-    std::fs::File::open("/dev/tty").is_ok()
-}
-
 /// Run `git fetch` under `prefix` in the foreground, its diagnostics
 /// indented under the stage on `warnings` instead of the inherited
 /// descriptor: written straight to the terminal they landed at the end
@@ -365,7 +359,7 @@ fn fetch(
     }
     let mut indented = crate::progress_ui::IndentedLines::new(warnings);
     let mut sink = Lenient(&mut indented);
-    let end = if has_terminal() {
+    let end = if crate::cleanup::has_controlling_terminal() {
         fetch_in_foreground(prefix, remote, &mut sink, terminal, limit)
     } else {
         fetch_in_session(prefix, remote, &mut sink, limit)

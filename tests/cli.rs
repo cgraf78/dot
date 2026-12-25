@@ -395,7 +395,7 @@ fn process_output_relay_drains_an_open_stream_when_the_other_was_closed() {
         drop(stdout);
         drop(stderr);
         assert_eq!(
-            relay.finish(true),
+            relay.finish(dot::cleanup::OutputDrain::UntilRead),
             dot::cleanup::ProcessOutputFinish::Complete,
             "healthy stderr relay did not drain"
         );
@@ -441,7 +441,7 @@ fn process_output_relay_serializes_exactly_aliased_stdout_and_stderr() {
         drop(stdout);
         drop(stderr);
         assert_eq!(
-            relay.finish(true),
+            relay.finish(dot::cleanup::OutputDrain::UntilRead),
             dot::cleanup::ProcessOutputFinish::Complete,
             "output relay did not drain"
         );
@@ -525,7 +525,7 @@ fn process_output_relay_does_not_inherit_unrelated_descriptors() {
         std::fs::write(std::env::var_os(READY).expect("ready path"), b"ready")
             .expect("publish relay readiness");
         assert_eq!(
-            relay.finish(true),
+            relay.finish(dot::cleanup::OutputDrain::UntilRead),
             dot::cleanup::ProcessOutputFinish::Complete
         );
         return;
@@ -762,6 +762,173 @@ fn binary_unknown_command_has_the_public_error_contract() {
         String::from_utf8(output.stderr).expect("stderr UTF-8"),
         "dot: unknown command: frobnicate\n"
     );
+}
+
+/// A connection that is full from the start, so everything Dot prints is still
+/// queued when its command has ended. Returns the reader, the child's end and
+/// the number of bytes that fill it.
+#[cfg(unix)]
+fn full_sink() -> (
+    std::os::unix::net::UnixStream,
+    std::os::unix::net::UnixStream,
+    usize,
+) {
+    use std::io::Write as _;
+
+    let (reader, mut writer) = std::os::unix::net::UnixStream::pair().expect("output pair");
+    // Now, because Darwin refuses it once the other end is closed.
+    reader
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .expect("bounded reader");
+    writer.set_nonblocking(true).expect("nonblocking sink");
+    let mut filled = 0;
+    // Single bytes at the end: a sink can refuse a block and still have room.
+    for block in [4096, 1] {
+        loop {
+            match writer.write(&vec![b'x'; block]) {
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                // Darwin's name for the same state.
+                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => break,
+                Err(error) => panic!("fill the sink: {error}"),
+            }
+        }
+    }
+    writer.set_nonblocking(false).expect("blocking sink");
+    (reader, writer, filled)
+}
+
+/// `dot frobnicate` with its message going to `stderr`.
+#[cfg(unix)]
+fn unknown_command(scope: &Path, stderr: std::os::unix::net::UnixStream) -> std::process::Child {
+    let mut command = bin();
+    command
+        .arg("frobnicate")
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("PATH", fixture_path())
+        .env("HOME", scope)
+        .env("XDG_STATE_HOME", scope)
+        .env("DOT_SOURCE_ROOT", env!("CARGO_MANIFEST_DIR"))
+        .current_dir(scope)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(std::os::fd::OwnedFd::from(stderr)));
+    command.spawn().expect("run dot frobnicate")
+}
+
+/// Wait for `child`, or stop it after `limit`.
+#[cfg(unix)]
+fn wait_within(
+    child: &mut std::process::Child,
+    limit: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().expect("wait for Dot") {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Longer than Dot waits for a reader after a cancelled command.
+#[cfg(unix)]
+const READER_PAUSE: Duration = Duration::from_millis(2500);
+
+#[test]
+#[cfg(unix)]
+fn output_waits_for_a_reader_that_pauses_after_the_command_ended() {
+    use std::io::Read as _;
+
+    let scope = TempDir::new("paused-reader").expect("fixture");
+    let (mut reader, writer, filled) = full_sink();
+    let mut child = unknown_command(scope.path(), writer);
+    thread::sleep(READER_PAUSE);
+    let early = child.try_wait().expect("look at Dot");
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output).expect("read the output");
+    let status = wait_within(&mut child, Duration::from_secs(30));
+    assert_eq!(
+        String::from_utf8_lossy(&output[filled..]),
+        "dot: unknown command: frobnicate\n"
+    );
+    assert_eq!(early, None, "Dot ended before its output was read");
+    assert_eq!(status.and_then(|status| status.code()), Some(1));
+}
+
+#[test]
+#[cfg(unix)]
+fn output_stops_waiting_when_the_reader_goes_away() {
+    let scope = TempDir::new("gone-reader").expect("fixture");
+    let (reader, writer, _) = full_sink();
+    let mut child = unknown_command(scope.path(), writer);
+    thread::sleep(READER_PAUSE);
+    drop(reader);
+    let status = wait_within(&mut child, Duration::from_secs(30)).expect("Dot kept waiting");
+    assert_eq!(status.code(), Some(1));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_stuck_reader_does_not_hold_a_command_that_was_stopped() {
+    const MODE: &str = "DOT_OUTPUT_RELAY_STOPPED_HELPER";
+    if std::env::var_os(MODE).is_some() {
+        use std::io::Write as _;
+
+        let relay = dot::cleanup::ProcessOutputRelay::start().expect("start output relay");
+        let mut stderr = relay.stderr();
+        stderr.write_all(b"stopped\n").expect("queue the message");
+        drop(stderr);
+        let finish = relay.finish(dot::cleanup::OutputDrain::for_status(130, false));
+        std::process::exit(dot::cleanup::process_output_status(130, finish));
+    }
+
+    let (reader, writer, _) = full_sink();
+    let mut child = Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "a_stuck_reader_does_not_hold_a_command_that_was_stopped",
+            "--nocapture",
+        ])
+        .env(MODE, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(std::os::fd::OwnedFd::from(writer)))
+        .spawn()
+        .expect("run the helper");
+    // Half of what a reader gets after a command that ended by itself.
+    let status = wait_within(&mut child, Duration::from_secs(30));
+    drop(reader);
+    assert_eq!(status.and_then(|status| status.code()), Some(130));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_signal_ends_the_wait_for_a_reader() {
+    use std::io::Read as _;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let scope = TempDir::new("signalled-reader").expect("fixture");
+    let (mut reader, writer, _) = full_sink();
+    let mut child = unknown_command(scope.path(), writer);
+    thread::sleep(READER_PAUSE);
+    // SAFETY: the unreaped child of this test.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let status = wait_within(&mut child, Duration::from_secs(30)).expect("Dot kept waiting");
+    // On a very busy host the signal can come before Dot handles any.
+    assert!(
+        status.code() == Some(128 + libc::SIGTERM) || status.signal() == Some(libc::SIGTERM),
+        "{status}"
+    );
+    // The relay holds the only other copy of the child's end.
+    let ended = reader.read_to_end(&mut Vec::new());
+    assert!(ended.is_ok(), "the output relay outlived Dot: {ended:?}");
 }
 
 #[test]
