@@ -149,6 +149,11 @@ link, Dot recognizes that link from its private ownership manifest and adopts
 the path without creating a conflict-backup copy. Unrelated untracked files
 remain user-owned and are backed up normally.
 
+A file may also stay in both: the overlay's version is linked, and the base's
+version is still updated underneath. If an update changes the base's version,
+the link is away while the base is pulled, and set again right after it. If
+the base puts a directory or a link of its own in that place, that stays.
+
 For the strongest failure isolation across independently published
 repositories, use a two-release handoff:
 

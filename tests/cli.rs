@@ -2072,6 +2072,178 @@ fn an_edit_that_blocks_an_overlay_is_kept_and_named_until_it_is_gone() {
     assert_eq!(read(), "news\n");
 }
 
+/// A client whose base tracks `f` and whose overlay ships it too, so that it is
+/// a link into the overlay.
+#[cfg(unix)]
+struct SharedFile {
+    scope: TempDir,
+    _overlay: TempDir,
+    home: TempDir,
+    state: TempDir,
+}
+
+#[cfg(unix)]
+impl SharedFile {
+    fn new(label: &str) -> Self {
+        let overlay_scope = TempDir::new(&format!("{label}-overlay")).expect("overlay scope");
+        let (overlay, seed, _) = seed_bare_origin(overlay_scope.path(), "work");
+        std::fs::create_dir_all(seed.join("home")).expect("overlay home");
+        seed_advance(&seed, "home/f", b"overlay\n");
+        let conf = format!("url=file://{}\n", overlay.display());
+        let (scope, home, state) = client_pulling(
+            label,
+            &[
+                ("f", b"base\n"),
+                ("g", b"base\n"),
+                (".config/dot/overlays.d/10-work.conf", conf.as_bytes()),
+            ],
+        );
+        let client = Self {
+            scope,
+            _overlay: overlay_scope,
+            home,
+            state,
+        };
+        client.update("the first update", Some(0));
+        client.assert_linked("the first update");
+        client
+    }
+
+    fn seed(&self) -> PathBuf {
+        self.scope.path().join("dotfiles-seed")
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let done = dot_test_support::git()
+            .arg("--git-dir")
+            .arg(self.home.path().join(".dotfiles"))
+            .arg("--work-tree")
+            .arg(self.home.path())
+            .current_dir(self.home.path())
+            .args(args)
+            .output()
+            .expect("client git");
+        assert!(done.status.success(), "git {args:?}");
+        String::from_utf8(done.stdout).expect("UTF-8")
+    }
+
+    fn update(&self, label: &str, expected: Option<i32>) {
+        let (code, stderr, outcome) = cron_update(&self.home, &self.state);
+        assert_eq!(code, expected, "{label}: {outcome}: {stderr}");
+    }
+
+    /// `f` is Dot's link, and Git sees nothing to complain about.
+    fn assert_linked(&self, label: &str) {
+        let live = self.home.path().join("f");
+        let target = std::fs::read_link(&live).expect(label);
+        assert_eq!(target, Path::new(".dotfiles-work/home/f"), "{label}");
+        assert_eq!(self.git(&["status", "--porcelain", "-uno"]), "", "{label}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_base_file_that_an_overlay_replaces_does_not_block_the_base() {
+    // Git does not update a file that it was told to skip. It refused the whole
+    // pull, so the client got nothing any more.
+    type News = fn(&Path);
+    let cases: [(&str, News); 4] = [
+        ("new content", |seed| seed_advance(seed, "f", b"news\n")),
+        ("made executable", |seed| {
+            make_executable(&seed.join("f"));
+            seed_advance(seed, "f", b"base\n");
+        }),
+        ("removed", |seed| {
+            std::fs::remove_file(seed.join("f")).expect("remove");
+            seed_advance(seed, "h", b"news\n");
+        }),
+        ("another file", |seed| seed_advance(seed, "g", b"news\n")),
+    ];
+    for (label, news) in cases {
+        let client = SharedFile::new("cli-shared");
+        news(&client.seed());
+        client.update(label, Some(0));
+        client.assert_linked(label);
+        let behind = client.git(&["rev-list", "--count", "HEAD..@{upstream}"]);
+        assert_eq!(behind.trim(), "0", "{label}");
+        client.update(label, Some(0));
+        client.assert_linked(label);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_update_from_a_directory_below_the_home_does_the_same() {
+    // Git takes the names of files relative to the current directory.
+    let client = SharedFile::new("cli-shared-below");
+    let below = client.home.path().join("d");
+    std::fs::create_dir(&below).expect("directory");
+    seed_advance(&client.seed(), "f", b"news\n");
+    std::fs::create_dir(client.seed().join("d")).expect("seed directory");
+    // The name that `f` would be from there.
+    seed_advance(&client.seed(), "d/f", b"mine\n");
+    for label in ["with news", "without"] {
+        let run = init_bin(&client.home, &client.state)
+            .arg("update")
+            .current_dir(&below)
+            .output()
+            .expect("update");
+        let said = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(0), "{label}: {said}");
+        client.assert_linked(label);
+    }
+    // An edit there is still one.
+    write(&below.join("f"), "edited\n");
+    assert_eq!(client.git(&["status", "--porcelain", "-uno"]), " M d/f\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_pull_leaves_the_links_on_base_files() {
+    let client = SharedFile::new("cli-shared-conflict");
+    write(&client.home.path().join("g"), "mine\n");
+    client.git(&["config", "user.name", "T"]);
+    client.git(&["config", "user.email", "t@e"]);
+    client.git(&["commit", "-qam", "mine"]);
+    seed_advance(&client.seed(), "g", b"theirs\n");
+    seed_advance(&client.seed(), "f", b"news\n");
+    client.update("a conflict", Some(1));
+    client.assert_linked("a conflict");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_of_the_user_on_a_base_file_is_left_alone() {
+    let client = SharedFile::new("cli-shared-own");
+    let live = client.home.path().join("f");
+    std::fs::remove_file(&live).expect("remove Dot's link");
+    std::os::unix::fs::symlink("elsewhere", &live).expect("own link");
+    seed_advance(&client.seed(), "f", b"news\n");
+    client.update("own link", Some(1));
+    let target = std::fs::read_link(&live).expect("own link");
+    assert_eq!(target, Path::new("elsewhere"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_update_sets_a_link_again_that_a_killed_one_took_away() {
+    let client = SharedFile::new("cli-shared-killed");
+    // The link is still there, but looks like an edit.
+    client.git(&["update-index", "--no-skip-worktree", "f"]);
+    assert_ne!(client.git(&["status", "--porcelain", "-uno"]), "");
+    client.update("killed early", Some(0));
+    client.assert_linked("killed early");
+    let log = std::fs::read_to_string(client.state.path().join("dot/update.log")).expect("log");
+    assert!(log.ends_with(" ok update\n"), "{log}");
+
+    client.git(&["update-index", "--no-skip-worktree", "f"]);
+    client.git(&["checkout", "--", "f"]);
+    let live = client.home.path().join("f");
+    assert!(std::fs::read_link(&live).is_err(), "the base file is there");
+    client.update("killed late", Some(0));
+    client.assert_linked("killed late");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_bare_client_that_fetches_no_copies_learns_how_to() {

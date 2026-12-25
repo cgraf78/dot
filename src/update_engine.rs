@@ -413,6 +413,22 @@ fn snapshot_installed_links(
     Some(snapshot_out)
 }
 
+/// See [`repos_overlays::mark_links`]: before cron takes a link of Dot for an edit.
+fn mark_installed_links(
+    inputs: &EngineInputs<'_>,
+    prefix: Option<&[OsString]>,
+    err: &mut dyn std::io::Write,
+) {
+    let Some(base) = inputs.base else {
+        return;
+    };
+    let edited = crate::repos_dirty::dirty_file_list(prefix, &[]);
+    if let Some(found) = snapshot_installed_links(inputs, err) {
+        let links = found.rels.iter().zip(&found.targets);
+        repos_overlays::mark_links(base, inputs.home, links, &edited);
+    }
+}
+
 /// Append one `_warn` row to the stderr stream.
 fn warn_row(err: &mut dyn std::io::Write, palette: &Palette, message: &str) {
     let _ = err.write_all(&crate::progress_ui::warn_line(palette, message.as_bytes()));
@@ -3918,8 +3934,13 @@ fn run_gathered(
         .base
         .filter(|base| base.exists())
         .and_then(crate::repos_base::Base::git_prefix);
+    let is_dirty = || crate::repos_dirty::is_worktree_dirty(base.as_deref(), inputs.entries);
     if inputs.flags.cron
-        && crate::repos_dirty::is_worktree_dirty(base.as_deref(), inputs.entries)
+        && is_dirty()
+        && {
+            mark_installed_links(inputs, base.as_deref(), err);
+            is_dirty()
+        }
         && !crate::repos_dirty::try_resolve_dirty(inputs.home, base.as_deref(), inputs.entries, err)
     {
         let files = crate::repos_dirty::dirty_file_list(base.as_deref(), inputs.entries);

@@ -18,6 +18,7 @@ use crate::repos_config::has_upstream;
 use crate::repos_overlays::{DestinationInputs, QuarantineInputs};
 use crate::repos_pull_backup::{BackupConflictsInputs, backup_pull_conflicts};
 use crate::repos_pull_edits::LocalEdits;
+use crate::repos_pull_links::SuspendedLinks;
 use crate::repos_pull_normalize::{normalize_updated_paths, snapshot_updated_path_parents};
 use crate::repos_pull_queries::{
     CandidateEnv, accept_current_generation, candidate_config_problem, repo_head, repo_head_is,
@@ -1316,6 +1317,7 @@ pub fn pull_base(
         return skipped(SkipReason::LocalEdits);
     }
     edits.prepare(&prefix, &upstream);
+    let _links = SuspendedLinks::suspend(inputs, &prefix, &upstream);
     rebase.begin();
     if pull_repo(&repo_inputs, moves, out, warnings) != 0 {
         if !rebase.abort_failed(&prefix) {

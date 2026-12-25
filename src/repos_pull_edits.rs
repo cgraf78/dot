@@ -11,7 +11,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::repos_base::run_git;
+use crate::repos_base::{literal_path, run_git};
 use crate::repos_pull::{
     absolute_git_dir, fast_forward_command, git_hint, rebase_command, throttled,
 };
@@ -83,7 +83,7 @@ impl LocalEdits {
     pub(crate) fn prepare(&self, prefix: &[OsString], upstream: &str) {
         if let Obstacle::Beside(arrived) = &self.obstacle {
             for path in arrived {
-                let path = format!(":(top,literal){path}");
+                let path = literal_path(path);
                 let _ = run_git(prefix, &["reset", "--quiet", upstream, "--", &path]);
             }
         }
@@ -183,7 +183,7 @@ fn obstacle(prefix: &[OsString], upstream: &str) -> Obstacle {
 /// The directory above the tracked `path` that the user has replaced by a file
 /// or a link. Git takes that for an untracked file in the way of what the update
 /// adds there, and Dot would move it to the backups.
-fn replaced_dir<'a>(root: &Path, path: &'a [u8]) -> Option<&'a [u8]> {
+pub(crate) fn replaced_dir<'a>(root: &Path, path: &'a [u8]) -> Option<&'a [u8]> {
     let slashes = path.iter().enumerate().filter(|(_, byte)| **byte == b'/');
     slashes.map(|(end, _)| &path[..end]).find(|dir| {
         root.join(OsStr::from_bytes(dir))
@@ -210,7 +210,7 @@ fn overlap(one: &[u8], other: &[u8]) -> bool {
 }
 
 /// The NUL-terminated names that a Git command prints, or `None` if it fails.
-fn names(prefix: &[OsString], args: &[&str]) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn names(prefix: &[OsString], args: &[&str]) -> Option<Vec<Vec<u8>>> {
     let output = run_git(prefix, args).filter(|output| output.status.success())?;
     let names = output.stdout.split(|byte| *byte == 0);
     Some(

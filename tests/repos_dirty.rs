@@ -373,6 +373,19 @@ fn normalize_dirty_files_keeps_an_edit_that_an_external_diff_tool_accepts() {
     );
 }
 #[test]
+fn normalize_dirty_files_takes_a_name_for_no_pattern() {
+    let d = repo("dirty-normalize-pattern");
+    std::fs::write(d.path().join("track*"), b"v1\n").unwrap();
+    git(d.path(), &["add", "track*"]);
+    filetime_touch(&d.path().join("track*"));
+    std::fs::write(d.path().join("tracked"), b"changed\n").unwrap();
+    repos_dirty::normalize_dirty_files(&prefix(d.path()));
+    assert_eq!(
+        std::fs::read(d.path().join("tracked")).unwrap(),
+        b"changed\n"
+    );
+}
+#[test]
 fn normalize_filtered_visits_base_and_git_overlays_only() {
     let b = repo("dirty-filter-base");
     let o = repo("dirty-filter-overlay");

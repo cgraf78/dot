@@ -5,7 +5,7 @@
 //! same authority boundary; repository commands consume its topology model.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -96,9 +96,19 @@ pub fn overlay_path_sync(entry: &str) -> (String, String) {
     (path, sync)
 }
 
+/// The one file `path`, relative to the top of the work tree, for a Git command
+/// that takes patterns: a plain `a*` would also mean its neighbour `ab`.
+pub(crate) fn literal_path(path: &str) -> String {
+    format!(":(top,literal){path}")
+}
+
 /// Run `git` with `prefix` plus `args`: stdout piped, stderr
 /// nulled, stdin null. `None` on spawn failure (callers treat that
 /// like any other git failure).
+///
+/// It starts at the top of the work tree that `prefix` names. Callers use names
+/// from there, but Git takes and lists many of them relative to the current
+/// directory, and Dot can be started in one below the home.
 pub fn run_git(prefix: &[OsString], args: &[&str]) -> Option<Output> {
     run_git_typed(prefix, args).ok()
 }
@@ -110,6 +120,14 @@ pub(crate) fn run_git_typed(prefix: &[OsString], args: &[&str]) -> Result<Output
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    let top = prefix
+        .iter()
+        .find_map(|word| word.as_bytes().strip_prefix(b"--work-tree="));
+    if let Some(top) = top.map(|top| Path::new(OsStr::from_bytes(top))) {
+        if top.is_absolute() && top.is_dir() {
+            cmd.current_dir(top);
+        }
+    }
     crate::cleanup::run_session_output_typed(
         cmd,
         None,

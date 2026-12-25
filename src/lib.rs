@@ -76,6 +76,7 @@ pub mod repos_pull_backup;
 pub mod repos_pull_clone;
 mod repos_pull_edits;
 pub mod repos_pull_fleet;
+mod repos_pull_links;
 pub mod repos_pull_normalize;
 pub mod repos_pull_overlay;
 pub mod repos_pull_queries;
