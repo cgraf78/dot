@@ -516,6 +516,7 @@ pub fn pull_overlay(
             return done(PullOverlayStatus::Failed, live);
         }
     };
+    settle_interrupted(&prefix, &upstream);
     // Match the base fast path, including local-delta policy and a
     // final HEAD generation check before accepting the checkout.
     let (accept_status, head_before) = accept_current_generation(
@@ -539,7 +540,6 @@ pub fn pull_overlay(
             return done(PullOverlayStatus::Failed, live);
         }
     }
-    let head_before = settle_interrupted(&prefix, head_before);
     if !validate_candidate_tree(
         &prefix,
         "overlay",

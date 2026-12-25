@@ -25,9 +25,9 @@ pub(crate) const LOCAL_EDITS: &str = "local edits block the pull";
 /// fixed, so the next update removes one that a kill has left.
 const REPLAY: &str = "dot-replay";
 
-/// The file in the Git directory that names a [`Replayed`] while the checkout
-/// moves to it: `<tip> <bridge>`.
-const BRIDGE: &str = "dot-replay-bridge";
+/// The message of a [`Replayed::bridge`], by which [`settle_interrupted`] knows
+/// one.
+const BRIDGE: &str = "dot update: replayed";
 
 /// Settings that must not count for that work tree and what is done in it. The
 /// user's branches stay where they are, no process stays behind, and Git writes
@@ -127,15 +127,7 @@ impl LocalEdits {
 
     /// Just before the pull: Git moves a checkout past a file that has the new
     /// version already only if the index has it too.
-    ///
-    /// And record the replayed commits, in case this update is interrupted
-    /// before it can [settle](Self::settle).
     pub(crate) fn prepare(&self, prefix: &[OsString], upstream: &str) {
-        if let Some(Replayed { tip, bridge }) = &self.replayed {
-            if let Some(git_dir) = absolute_git_dir(prefix) {
-                let _ = std::fs::write(git_dir.join(BRIDGE), format!("{tip} {bridge}\n"));
-            }
-        }
         if let Obstacle::Beside(arrived) = &self.obstacle {
             for path in arrived {
                 let path = literal_path(path);
@@ -146,10 +138,10 @@ impl LocalEdits {
     }
 
     /// After the pull: leave the bridge for the replayed commits, which have the
-    /// same files.
+    /// same files. If this fails, the next update does it.
     pub(crate) fn settle(&self, prefix: &[OsString]) {
-        if self.replayed.is_some() {
-            settle_interrupted(prefix, String::new());
+        if let Some(Replayed { tip, bridge }) = &self.replayed {
+            leave_bridge(prefix, tip, bridge);
         }
     }
 
@@ -181,36 +173,44 @@ impl LocalEdits {
     }
 }
 
-/// If the checkout is at the bridge of a replay, which can be that of an update
-/// that was interrupted, let its branch point to the replayed commits. Returns
-/// the commit that is checked out, which was `head`.
-///
-/// Otherwise the next rebase would find the commits twice, as they were and as
-/// they are now, and they could be in conflict with each other.
-pub(crate) fn settle_interrupted(prefix: &[OsString], head: String) -> String {
-    let Some(record) = absolute_git_dir(prefix).map(|git_dir| git_dir.join(BRIDGE)) else {
-        return head;
+/// Let the branch at `bridge` point to `tip`. Refused if it has moved on.
+fn leave_bridge(prefix: &[OsString], tip: &str, bridge: &str) {
+    let hookless: Vec<OsString> = NO_HOOKS.iter().map(OsString::from).collect();
+    let args = ["update-ref", "-m", BRIDGE, "HEAD", tip, bridge];
+    let _ = run_git(&[&hookless, prefix].concat(), &args);
+}
+
+/// If the checkout is still at the bridge of a replay, because the update was
+/// interrupted, take that last step now. Otherwise the next rebase would find
+/// the commits twice, as they were and as they are now, and they could be in
+/// conflict with each other. A bridge that `upstream` has got stays.
+pub(crate) fn settle_interrupted(prefix: &[OsString], upstream: &str) {
+    let show = |commit: &str, format: &str| {
+        let output = run_git(
+            prefix,
+            &["log", "-1", "--no-show-signature", format, commit, "--"],
+        )
+        .filter(|output| output.status.success())?;
+        String::from_utf8(output.stdout).ok()
     };
-    let Ok(text) = std::fs::read_to_string(&record) else {
-        return head;
+    let Some(found) = show("HEAD", "--format=%H %P %T%n%B") else {
+        return;
     };
-    let settled = text.trim_end().split_once(' ').filter(|(tip, bridge)| {
-        // Refused if the checkout is not at the bridge (any more).
-        let args = [
-            "update-ref",
-            "-m",
-            "dot update: replayed",
-            "HEAD",
-            tip,
-            bridge,
-        ];
-        run_git(prefix, &args).is_some_and(|output| output.status.success())
-    });
-    // A signal keeps Git from running, and the next update tries again.
-    if settled.is_some() || crate::cleanup::received_signal().is_none() {
-        let _ = std::fs::remove_file(&record);
+    let Some((ids, message)) = found.split_once('\n') else {
+        return;
+    };
+    let &[bridge, _, tip, tree] = &ids.split(' ').collect::<Vec<_>>()[..] else {
+        return;
+    };
+    let is_bridge = message.trim_end() == BRIDGE
+        && show(tip, "--format=%T").is_some_and(|files| files.trim_end() == tree);
+    let is_shared = || {
+        run_git(prefix, &["merge-base", "--is-ancestor", bridge, upstream])
+            .is_none_or(|output| output.status.success())
+    };
+    if is_bridge && !is_shared() {
+        leave_bridge(prefix, tip, bridge);
     }
-    settled.map_or(head, |(tip, _)| tip.to_string())
 }
 
 fn obstacle(
@@ -272,8 +272,10 @@ fn obstacle(
             blocking.push(path);
         } else if changed.iter().any(|other| overlap(&path, other)) {
             // A name that is not UTF-8 cannot be passed on: assume the worst.
-            let has_it = std::str::from_utf8(&path)
-                .is_ok_and(|path| crate::repos_dirty::has_version(prefix, target, path));
+            let has_it = std::str::from_utf8(&path).is_ok_and(|path| {
+                crate::repos_dirty::has_version(prefix, target, path)
+                    && !holds_other_version(prefix, target, path)
+            });
             if has_it {
                 arrived.push(path);
             } else {
@@ -288,8 +290,19 @@ fn obstacle(
     }
 }
 
+/// Whether the index has a version of `path` that is neither that of HEAD nor
+/// that of `target`, so that it would be lost.
+fn holds_other_version(prefix: &[OsString], target: &str, path: &str) -> bool {
+    let path = literal_path(path);
+    ["HEAD", target].iter().all(|version| {
+        let args = ["diff-index", "--cached", "--quiet", version, "--", &path];
+        !run_git(prefix, &args).is_some_and(|output| output.status.success())
+    })
+}
+
 /// Rebase the commits of the checkout on `upstream` in a work tree of its own,
-/// so that neither the checkout nor its edits are touched. `None` if that fails.
+/// so that neither the checkout nor its edits are touched. `None` if that fails,
+/// or if one of them is a merge: a rebase drops it with whatever it changes.
 fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Option<Replayed> {
     let git = |prefix: &[OsString], args: &[&str]| {
         let output = run_git_apart(prefix, args).filter(|output| output.status.success())?;
@@ -301,6 +314,10 @@ fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Optio
     let head = id(prefix, &["rev-parse", "--verify", "HEAD"])?;
     // `@{upstream}` means nothing in the other work tree.
     let onto = id(prefix, &["rev-parse", "--verify", upstream])?;
+    let merges = format!("{onto}..{head}");
+    if !git(prefix, &["rev-list", "--merges", "-n1", &merges])?.is_empty() {
+        return None;
+    }
     let git_dir = absolute_git_dir(prefix)?;
     discard_leftovers(prefix, &git_dir);
     let dir = git_dir.join(REPLAY);
@@ -326,16 +343,7 @@ fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Optio
         git(&other, &[&rebase[..], &extra].concat())?;
         let tip = id(&other, &["rev-parse", "--verify", "HEAD"])?;
         let files = format!("{tip}^{{tree}}");
-        let commit = [
-            "commit-tree",
-            "-p",
-            &head,
-            "-p",
-            &tip,
-            "-m",
-            "dot update",
-            &files,
-        ];
+        let commit = ["commit-tree", "-p", &head, "-p", &tip, "-m", BRIDGE, &files];
         let bridge = id(&other, &commit)?;
         Some(Replayed { tip, bridge })
     });

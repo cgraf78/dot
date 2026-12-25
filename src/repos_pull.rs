@@ -1222,6 +1222,7 @@ pub fn pull_base(
         Ok(upstream) => upstream,
         Err(_) => return failed(),
     };
+    settle_interrupted(&prefix, &upstream);
     let (accept_status, head_before) = accept_current_generation(
         &prefix,
         "base",
@@ -1235,7 +1236,6 @@ pub fn pull_base(
         1 => {}
         _ => return failed(),
     }
-    let head_before = settle_interrupted(&prefix, head_before);
     if !validate_candidate_tree(
         &prefix,
         "base",
