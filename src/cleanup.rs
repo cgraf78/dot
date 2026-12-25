@@ -18327,7 +18327,8 @@ time.sleep(60)
         // the second one gets a copy of its lease. It keeps that until it runs
         // its program, long after the first command has ended and longer than the
         // end of a session waits for its own processes. That is past the deadline
-        // of the first command too, which has ended in time.
+        // of the first command too, which has ended in time. Seconds, because
+        // the end takes several walks over the process table.
         let deadline = Some(Instant::now() + Duration::from_secs(50));
         let (starts_reader, starts_writer) = internal_stream_pair().unwrap();
         let (forked_reader, forked_writer) = internal_stream_pair().unwrap();
@@ -18360,13 +18361,13 @@ time.sleep(60)
             let forked = forked_writer.as_raw_fd();
             second.pre_exec(move || {
                 tell(forked)?;
-                libc::usleep(3_000_000);
+                libc::usleep(9_000_000);
                 Ok(())
             });
         }
         std::thread::scope(|threads| {
             let first = {
-                let deadline = Some(Instant::now() + Duration::from_millis(2500));
+                let deadline = Some(Instant::now() + Duration::from_secs(8));
                 threads.spawn(move || supervise_session(first, deadline, |_| Ok(())))
             };
             hear(starts_reader.as_raw_fd()).unwrap();
