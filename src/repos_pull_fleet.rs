@@ -238,6 +238,11 @@ impl PullOverlaysOutcome {
         self.names_with(crate::repos_pull_overlay::PullOverlayStatus::LostUpstream.as_str())
     }
 
+    /// Names of the overlays skipped because local edits block their pull.
+    pub fn local_edits_names(&self) -> impl Iterator<Item = &str> {
+        self.names_with(crate::repos_pull_overlay::PullOverlayStatus::LocalEdits.as_str())
+    }
+
     fn names_with(&self, wanted: &'static str) -> impl Iterator<Item = &str> {
         self.summaries.iter().filter_map(move |line| {
             line.rsplit_once(' ')

@@ -177,7 +177,7 @@ pub fn record_status(name: &str, status: &str, tally: &mut PullTally) -> Option<
             tally.changed_items.push_str(name);
             tally.changed_items.push_str(" dotfiles cloned\n");
         }
-        "skipped" | "lost-upstream" => tally.skipped += 1,
+        "skipped" | "lost-upstream" | "local-edits" => tally.skipped += 1,
         "current" => tally.current += 1,
         _ => {}
     }

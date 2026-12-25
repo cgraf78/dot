@@ -268,6 +268,20 @@ pub fn dirty_files_match_ref(worktree: &str, remote_ref: &str, prefix: &[OsStrin
     true
 }
 
+/// Whether the live `file` is that of `version`, also in its mode and type.
+///
+/// Git compares only files that are in the index, so one that was taken out of it
+/// but is still there counts as different.
+pub(crate) fn has_version(prefix: &[OsString], version: &str, file: &str) -> bool {
+    let path = format!(":(top,literal){file}");
+    run_git(prefix, &["ls-files", "--others", "--", &path])
+        .is_some_and(|output| output.status.success() && output.stdout.is_empty())
+        && git_quiet_ok(
+            prefix,
+            &[&DIFF_CONTENT[..], &[version, "--", &path]].concat(),
+        )
+}
+
 /// Whether `file`, whose content is that of `remote_ref`, can be restored from
 /// the index without losing an edit.
 ///
@@ -278,12 +292,11 @@ pub fn dirty_files_match_ref(worktree: &str, remote_ref: &str, prefix: &[OsStrin
 /// although the user has put it back since.
 fn is_restorable(prefix: &[OsString], remote_ref: &str, file: &str) -> bool {
     let path = format!(":(top,literal){file}");
-    let same = |args: &[&str]| {
-        let args: Vec<&str> = args.iter().copied().chain(["--", &path]).collect();
+    let indexed = |version: &str| {
+        let args = ["diff-index", "--cached", "--quiet", version, "--", &path];
         git_quiet_ok(prefix, &args)
     };
-    let indexed = |version: &str| same(&["diff-index", "--cached", "--quiet", version]);
-    same(&[&DIFF_CONTENT[..], &[remote_ref]].concat())
+    has_version(prefix, remote_ref, file)
         && (indexed(remote_ref)
             || git_lines(prefix, &["merge-base", "HEAD", remote_ref])
                 .first()
