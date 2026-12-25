@@ -221,6 +221,37 @@ fn repos_terminal_all_git_commands_honor_pager_configuration() {
 }
 
 #[test]
+fn repos_terminal_does_not_wait_for_what_a_pager_leaves_running() {
+    let client = stage_repos_client();
+    repos_dirty(&client);
+    let holders = client.scope.path().join("holders");
+    // The process keeps the pager's output terminal open. The terminal of this
+    // test gives a command 15 seconds.
+    let pager = format!(
+        "sleep 60 </dev/null 2>/dev/null & echo $! >>'{}'; cat",
+        holders.display()
+    );
+    repos_config(&client, "core.pager", &pager);
+    let output = repos_terminal(&client, &["diff", "--color=never"], &[]);
+    let started = std::fs::read_to_string(&holders).expect("started processes");
+    let mut alive = 0;
+    for holder in started.lines() {
+        let holder: i32 = holder.parse().expect("process ID");
+        // SAFETY: the fixture's own processes, which live for a minute.
+        alive += i32::from(unsafe { libc::kill(holder, libc::SIGKILL) } == 0);
+    }
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(alive, 2, "both pagers left a process running");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .matches("+v2")
+            .count(),
+        2,
+        "{output:?}"
+    );
+}
+
+#[test]
 fn repos_terminal_respects_disabled_pager_and_color() {
     let client = stage_repos_client();
     repos_dirty(&client);

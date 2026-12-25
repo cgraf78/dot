@@ -1747,6 +1747,31 @@ impl Signals {
     }
 }
 
+/// Latch a handled signal that waits on this thread, and leave it pending.
+/// Safe to repeat: unlike [`record_pending_signal`] it never touches a
+/// disposition, so a signal that arrives in between cannot get lost.
+fn latch_pending_signal() {
+    // SAFETY: both calls only access the initialized local set.
+    let signal = unsafe {
+        let mut pending: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut pending);
+        if libc::sigpending(&mut pending) != 0 {
+            return;
+        }
+        HANDLED_SIGNALS
+            .into_iter()
+            .find(|signal| libc::sigismember(&pending, *signal) == 1)
+    };
+    if let Some(signal) = signal {
+        let _ = INTERRUPTED.compare_exchange(
+            0,
+            signal,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+}
+
 fn record_pending_signal() {
     // The caller blocks every handled signal before entering this loop.
     // sigtimedwait consumes all currently pending instances so restoring a
@@ -2049,7 +2074,14 @@ pub fn outward_write_aborted() -> bool {
     OUTWARD_WRITE_ABORTED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Whether a deadline ever cancelled outward writes. Unlike
+/// [`outward_write_aborted`] this outlives [`resume_outward_writes`]: a sink
+/// that was stuck once must not hold the end of the process either.
+static OUTWARD_WRITES_CUT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn abort_outward_writes() {
+    OUTWARD_WRITES_CUT.store(true, std::sync::atomic::Ordering::Release);
     OUTWARD_WRITE_ABORTED.store(true, std::sync::atomic::Ordering::Release);
 }
 
@@ -2283,6 +2315,116 @@ pub fn process_output_status(code: i32, finish: ProcessOutputFinish) -> i32 {
         ProcessOutputFinish::CleanupIncomplete => CLEANUP_INCOMPLETE_STATUS,
         ProcessOutputFinish::OutputFailed if code == 0 => 1,
         ProcessOutputFinish::Complete | ProcessOutputFinish::OutputFailed => code,
+    }
+}
+
+/// How long the end of the process waits for whoever reads its output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputDrain {
+    /// Drop what is queued.
+    Discard,
+    /// Give the reader the fixed cleanup grace.
+    Briefly,
+    /// Give the reader one minute, or until a signal arrives.
+    Limited,
+    /// Wait like any other program that writes to a pipe: until the reader has
+    /// taken everything, goes away, or a signal ends the process. Where no
+    /// terminal can send one, this is [`Self::Limited`].
+    UntilRead,
+}
+
+impl OutputDrain {
+    /// The wait that fits a command that ended with `code`. `continues` says
+    /// that an updated Dot takes over this process, and with it the update
+    /// lock.
+    pub fn for_status(code: i32, continues: bool) -> Self {
+        Self::select(
+            code,
+            continues,
+            outward_write_interrupted() || outward_write_aborted(),
+            OUTWARD_WRITES_CUT.load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
+    /// Only a command that ended by itself waits for its reader. After a
+    /// cancellation or a deadline, a sink that nobody reads must not keep Dot
+    /// alive.
+    fn select(code: i32, continues: bool, cancelled: bool, cut: bool) -> Self {
+        // A child's signal, which Dot itself did not get. Not SIGHUP: 129 is
+        // how Git reports a wrong option.
+        let stopped = matches!(code - 128, libc::SIGINT | libc::SIGQUIT | libc::SIGTERM)
+            || matches!(code, TIMED_OUT_STATUS | CLEANUP_INCOMPLETE_STATUS);
+        if cancelled {
+            Self::Discard
+        } else if stopped || cut {
+            Self::Briefly
+        } else if continues {
+            Self::Limited
+        } else {
+            Self::UntilRead
+        }
+    }
+}
+
+/// How long a finished command waits for its reader where it must not wait
+/// forever: in a cron job or a hook nobody can press Ctrl-C, and an update that
+/// continues in the new Dot still has work to do.
+const READER_LIMIT: Duration = Duration::from_secs(60);
+
+/// Whether this process has a controlling terminal, whatever its standard
+/// streams are: Ctrl-C comes from there, and Git and SSH ask for passphrases
+/// there. Cron and services have none.
+pub(crate) fn has_controlling_terminal() -> bool {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open("/dev/tty")
+        .is_ok()
+}
+
+/// When the end of the process stops waiting for its output.
+struct OutputDrainLimit {
+    deadline: Option<Instant>,
+    /// A signal ends the wait too: set while waiting for a reader, not during
+    /// the cleanup grace, which is short and often follows a signal.
+    interruptible: bool,
+}
+
+impl OutputDrainLimit {
+    fn new(drain: OutputDrain, attended: impl FnOnce() -> bool) -> Self {
+        let interruptible = matches!(drain, OutputDrain::Limited | OutputDrain::UntilRead);
+        let deadline = match drain {
+            OutputDrain::Discard | OutputDrain::Briefly => Some(cleanup_deadline()),
+            OutputDrain::UntilRead if attended() => None,
+            OutputDrain::Limited | OutputDrain::UntilRead => Some(Instant::now() + READER_LIMIT),
+        };
+        Self {
+            deadline,
+            interruptible,
+        }
+    }
+
+    /// Stop waiting for the reader: from now on only the cleanup grace counts.
+    fn give_up_reader(&mut self) {
+        if std::mem::take(&mut self.interruptible) {
+            self.deadline = Some(cleanup_deadline());
+        }
+    }
+
+    fn expired(&self) -> bool {
+        if self.interruptible {
+            // A finished command leaves the handled signals blocked until the
+            // process exits. Without a look at them, neither Ctrl-C nor a plain
+            // `kill` could end this wait.
+            latch_pending_signal();
+            if outward_write_interrupted() {
+                return true;
+            }
+        }
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 }
 
@@ -2770,8 +2912,9 @@ impl ProcessOutputEndpoint {
         })
     }
 
-    fn finish(&mut self, drain: bool) -> ProcessOutputFinish {
-        let deadline = cleanup_deadline();
+    fn finish(&mut self, drain: OutputDrain) -> ProcessOutputFinish {
+        let mut limit = OutputDrainLimit::new(drain, has_controlling_terminal);
+        let drain = drain != OutputDrain::Discard;
         let channel_failed = self.channel.as_ref().is_some_and(|channel| {
             channel
                 .lock()
@@ -2801,7 +2944,7 @@ impl ProcessOutputEndpoint {
                         // here skipped the marker, and the watchdog then
                         // killed a healthy relay and reported OutputFailed.
                         Err(error) if output_relay_backpressure(&error) => {
-                            if Instant::now() >= deadline {
+                            if limit.expired() {
                                 break;
                             }
                             std::thread::sleep(Duration::from_millis(10));
@@ -2826,8 +2969,9 @@ impl ProcessOutputEndpoint {
             // EOF is the portable parent-lifetime signal. The watchdog, not
             // this process, owns the possibly blocked relay and reaps it.
             self.lifetime_writer.take();
+            limit.give_up_reader();
         }
-        while Instant::now() < deadline {
+        while !limit.expired() {
             let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
             if waited == pid {
                 self.registration.take();
@@ -2965,9 +3109,9 @@ impl ProcessOutputRelay {
         }
     }
 
-    /// Finish queued output without allowing an external sink to hold process
-    /// termination beyond the fixed cleanup grace.
-    pub fn finish(mut self, drain: bool) -> ProcessOutputFinish {
+    /// Finish queued output; `drain` says how long an external sink may hold
+    /// process termination.
+    pub fn finish(mut self, drain: OutputDrain) -> ProcessOutputFinish {
         let fallback_used = self
             .stderr_fallback_channel
             .as_ref()
@@ -2987,12 +3131,16 @@ impl ProcessOutputRelay {
             .map_or(ProcessOutputFinish::Complete, |endpoint| {
                 endpoint.finish(drain)
             });
-        let fallback_complete = self
-            .stderr_fallback
-            .as_mut()
-            .map_or(ProcessOutputFinish::Complete, |endpoint| {
-                endpoint.finish(fallback_used)
-            });
+        let fallback_complete =
+            self.stderr_fallback
+                .as_mut()
+                .map_or(ProcessOutputFinish::Complete, |endpoint| {
+                    endpoint.finish(if fallback_used {
+                        drain
+                    } else {
+                        OutputDrain::Discard
+                    })
+                });
         match (primary_complete, fallback_complete) {
             (ProcessOutputFinish::CleanupIncomplete, _)
             | (_, ProcessOutputFinish::CleanupIncomplete) => ProcessOutputFinish::CleanupIncomplete,
@@ -5666,7 +5814,15 @@ fn forward_terminal() -> Option<(ForwardReader, Stdio)> {
             }
             && (!sized || libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ as _, &size) == 0)
     };
-    prepared.then(|| (ForwardReader::Terminal(master), Stdio::from(slave)))
+    if !prepared {
+        return None;
+    }
+    let child_end = slave.try_clone().ok()?;
+    let reader = ForwardReader::Terminal {
+        master,
+        _slave: slave,
+    };
+    Some((reader, Stdio::from(child_end)))
 }
 
 /// Allocate through the API-21-compatible primitives on Linux and Android.
@@ -5729,7 +5885,18 @@ enum ForwardReader {
     /// A private socket ([`SessionCapture`]).
     Socket(SessionCapture),
     /// A pseudo-terminal master ([`forward_terminal`]).
-    Terminal(std::fs::File),
+    Terminal {
+        master: std::fs::File,
+        /// Our own copy of the child's end, open for as long as we read. When
+        /// the last copy closes, macOS waits about half a second for the
+        /// output to be read and then discards it, so a finished child's last
+        /// lines vanished whenever Dot was late: a busy host, or a slow
+        /// terminal that Dot was writing to. The end of the output is the end
+        /// of the child, never an end of file here, so holding this cannot
+        /// keep Dot waiting. Declared after `master`: closing that first
+        /// spares the same wait when unread output is given up.
+        _slave: std::os::fd::OwnedFd,
+    },
 }
 
 /// Keep the forwarding terminal aligned with the user's terminal. The pager
@@ -5794,7 +5961,7 @@ impl ForwardReader {
                     .drain(output, &mut remaining, budget, false)
                     .map(|_| ())
             }
-            ForwardReader::Terminal(master) => {
+            ForwardReader::Terminal { master, .. } => {
                 use std::io::Read as _;
                 sync_terminal_size(master, group);
                 let mut drained = 0;
@@ -5809,7 +5976,7 @@ impl ForwardReader {
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                        // Every slave descriptor closed: nothing more can come.
+                        // The terminal was hung up: nothing more can come.
                         Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
                         Err(error) => return Err(error),
                     }
@@ -5888,7 +6055,7 @@ fn forward_drained(
     mut reader: ForwardReader,
     sink: &mut dyn std::io::Write,
 ) -> impl FnMut(bool) -> std::io::Result<()> {
-    let prompting = matches!(reader, ForwardReader::Terminal(_));
+    let prompting = matches!(reader, ForwardReader::Terminal { .. });
     let mut scratch = Vec::new();
     let mut sink_failed = false;
     move |final_pass| {
@@ -10157,6 +10324,86 @@ mod tests {
         assert!(!spawn_retryable(&std::io::Error::from(
             std::io::ErrorKind::PermissionDenied
         )));
+    }
+
+    #[test]
+    fn only_a_terminal_lets_the_output_wait_without_a_limit() {
+        let _signals = hold_signal_ownership_for_test();
+        let limit = |drain, attended| {
+            OutputDrainLimit::new(drain, || attended)
+                .deadline
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+        };
+        assert_eq!(limit(OutputDrain::UntilRead, true), None);
+        for (drain, attended) in [
+            (OutputDrain::UntilRead, false),
+            (OutputDrain::Limited, false),
+            (OutputDrain::Limited, true),
+        ] {
+            let limit = limit(drain, attended).unwrap();
+            assert!(limit > READER_LIMIT / 2, "{drain:?}: {limit:?}");
+        }
+        for drain in [OutputDrain::Briefly, OutputDrain::Discard] {
+            let grace = limit(drain, true).unwrap();
+            assert!(grace <= Duration::from_secs(1), "{drain:?}: {grace:?}");
+        }
+        // A relay that failed has nothing to wait for but its own end.
+        let mut failed = OutputDrainLimit::new(OutputDrain::UntilRead, || true);
+        failed.give_up_reader();
+        assert!(failed.deadline.unwrap() <= Instant::now() + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn only_a_command_that_ended_by_itself_waits_for_its_reader() {
+        // Success, failure, Git's fatal error and Git's wrong option.
+        for code in [0, 1, 2, 128, 129] {
+            let select = |continues| OutputDrain::select(code, continues, false, false);
+            assert_eq!(select(false), OutputDrain::UntilRead, "{code}");
+            assert_eq!(select(true), OutputDrain::Limited, "{code}");
+        }
+        for code in [124, 125, 130, 131, 143] {
+            let drain = OutputDrain::select(code, false, false, false);
+            assert_eq!(drain, OutputDrain::Briefly, "{code}");
+        }
+        for code in [0, 1, 130] {
+            let cut = OutputDrain::select(code, true, false, true);
+            assert_eq!(cut, OutputDrain::Briefly, "{code} after a deadline");
+            let cancelled = OutputDrain::select(code, true, true, true);
+            assert_eq!(cancelled, OutputDrain::Discard, "{code} after a signal");
+        }
+    }
+
+    #[test]
+    fn a_pending_signal_ends_the_wait_and_stays_pending() {
+        const HELPER: &str = "DOT_PENDING_SIGNAL_WAIT_HELPER";
+        if std::env::var_os(HELPER).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cleanup::tests::a_pending_signal_ends_the_wait_and_stays_pending",
+                    "--nocapture",
+                ])
+                .env(HELPER, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            return;
+        }
+        let _signals = hold_signal_ownership_for_test();
+        let _blocked = BlockedLaunchSignals::install().unwrap();
+        let limit = OutputDrainLimit::new(OutputDrain::UntilRead, || true);
+        assert!(!limit.expired());
+        // SAFETY: the signal is blocked on this thread, so it stays pending.
+        assert_eq!(
+            unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGTERM) },
+            0
+        );
+        assert!(limit.expired());
+        assert_eq!(received_signal(), Some(libc::SIGTERM));
+        // Whoever ends the process still finds it.
+        INTERRUPTED.store(0, std::sync::atomic::Ordering::SeqCst);
+        record_pending_signal();
+        assert_eq!(received_signal(), Some(libc::SIGTERM));
     }
 
     #[test]
@@ -15920,6 +16167,96 @@ os._exit(0)
             sink.bytes, b"xxxxxxx",
             "partially delivered bytes were replayed"
         );
+    }
+
+    /// Longer than macOS keeps the output of a terminal that nobody holds open.
+    const LATE_READ: Duration = Duration::from_millis(1500);
+
+    #[test]
+    fn forward_terminal_keeps_the_output_of_a_finished_child_for_a_late_reader() {
+        let (mut reader, child_end) = forward_terminal().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "printf 'last line'"])
+            .stdin(Stdio::null())
+            .stdout(child_end);
+        let mut child = command.spawn().unwrap();
+        // The command holds a copy of the child's end until it is dropped.
+        drop(command);
+        assert!(child.wait().unwrap().success());
+        std::thread::sleep(LATE_READ);
+        let mut output = Vec::new();
+        reader
+            .drain(&mut output, COMMAND_CAPTURE_FINAL_BYTES)
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output), "last line");
+        // Only macOS loses output, but every platform shows whether our copy is
+        // still open: without one, the empty terminal reports its end.
+        let ForwardReader::Terminal { master, .. } = &mut reader else {
+            panic!("not a terminal");
+        };
+        let empty = std::io::Read::read(master, &mut [0; 1]).unwrap_err();
+        assert_eq!(empty.kind(), std::io::ErrorKind::WouldBlock, "{empty}");
+    }
+
+    #[test]
+    fn forward_terminal_delivers_the_last_line_past_a_stalled_sink() {
+        /// Holds up the supervisor once, like a terminal that is slow to scroll.
+        struct Stalled(Vec<u8>);
+        impl std::io::Write for Stalled {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    std::thread::sleep(LATE_READ);
+                }
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "printf 'first,' >&2; sleep 0.2; printf 'last' >&2"])
+            .stdin(Stdio::null());
+        let mut sink = Stalled(Vec::new());
+        let status = run_foreground_forward_stderr_terminal(command, &mut sink, None);
+        assert_eq!(status, 0);
+        assert_eq!(String::from_utf8_lossy(&sink.0), "first,last");
+    }
+
+    #[test]
+    fn forward_terminal_does_not_wait_for_a_process_that_keeps_it_open() {
+        let scope = dot_test_support::TempDir::new("forward-terminal-holder").unwrap();
+        let holder = scope.path().join("holder.pid");
+        let mut command = Command::new("/bin/sh");
+        // Like a connection that OpenSSH leaves in the background: stderr stays
+        // open in a process that outlives the command.
+        command
+            .args([
+                "-c",
+                "sleep 60 </dev/null >/dev/null & echo $! >\"$1\"; printf 'done' >&2",
+                "sh",
+            ])
+            .arg(&holder)
+            .stdin(Stdio::null());
+        let mut sink = Vec::new();
+        let started = Instant::now();
+        let status = run_foreground_forward_stderr_terminal(command, &mut sink, None);
+        let elapsed = started.elapsed();
+        let pid = read_pidfile(&holder);
+        // An adopted zombie would still answer a signal.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let alive = linux_process_info(pid as u32).is_some_and(|process| process.live);
+        // SAFETY: signal 0 only asks whether the process exists.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        // End the fixture before anything can fail.
+        reap_fixture_daemon(&holder);
+        assert!(alive, "the process that keeps the terminal open is gone");
+        assert_eq!(status, 0);
+        assert_eq!(String::from_utf8_lossy(&sink), "done");
+        assert!(elapsed < Duration::from_secs(30), "waited for {elapsed:?}");
     }
 
     #[test]

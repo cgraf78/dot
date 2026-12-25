@@ -57,7 +57,8 @@ fn main() {
     }
     // Snapshot stdout/stderr before any runtime open can reuse an inherited
     // closed descriptor. External writes happen only in the retained relay
-    // process, so a blocked sink cannot hold cancellation or final teardown.
+    // process, so a blocked sink cannot hold cancellation or the teardown
+    // after it.
     let output_relay = match dot::cleanup::ProcessOutputRelay::start() {
         Ok(relay) => relay,
         Err(error) => {
@@ -76,7 +77,7 @@ fn main() {
             let _ = err.flush();
             drop(out);
             drop(err);
-            let finish = output_relay.finish(true);
+            let finish = output_relay.finish(dot::cleanup::OutputDrain::for_status(1, false));
             std::process::exit(dot::cleanup::process_output_status(1, finish));
         }
     };
@@ -91,9 +92,11 @@ fn main() {
     // closed at exec while the other stream still has valid queued output on
     // the shared relay. Drain whenever teardown itself was not interrupted;
     // `flushed` still controls the status, not whether healthy bytes survive.
-    let relay_finished = output_relay.finish(
-        !dot::cleanup::outward_write_interrupted() && !dot::cleanup::outward_write_aborted(),
-    );
+    let handoff = runtime.take_exec();
+    let relay_finished = output_relay.finish(dot::cleanup::OutputDrain::for_status(
+        code,
+        handoff.is_some(),
+    ));
     // A signal leaves the relay refusing writes, so a live row the update was
     // drawing would stay open under the shell prompt; end it (and show a
     // child's last refused diagnostic) on the terminal now that the relay is
@@ -105,9 +108,10 @@ fn main() {
     let code = if code == 0 && !flushed { 1 } else { code };
     let code = dot::cleanup::process_output_status(code, relay_finished);
     // An update whose Tools stage upgraded this packaged release continues in
-    // the new binary. Exec only now: every byte of this half has drained
-    // through the relay, so the continuation's output follows it in order.
-    let code = match runtime.take_exec() {
+    // the new binary. Exec only now: this half's output has drained through
+    // the relay, or its reader stood still for too long, so what the
+    // continuation prints follows it in order.
+    let code = match handoff {
         Some(handoff) => handoff.run(code),
         None => code,
     };
