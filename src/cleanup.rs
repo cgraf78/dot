@@ -4978,6 +4978,10 @@ fn supervise_session_with_completion(
                     .tick_error
                     .or_else(|| final_tick.err())
                     .or_else(|| trailing_tick.err());
+                // The command has ended in time, also if a program that has
+                // nothing to do with it held the end up.
+                let waited = child.lease.waited_for_others;
+                let deadline = deadline.map(|deadline| deadline + waited);
                 return decide_after_cleanup(stopped.status, deadline, deferred_error, |status| {
                     SessionEnd::Exited(status)
                 });
@@ -5229,6 +5233,8 @@ struct SessionLease {
     ancestor_registration: Option<std::os::unix::net::UnixStream>,
     boundary: String,
     lease_inode: u64,
+    /// How long the end of this session has waited for programs of others.
+    waited_for_others: Duration,
     leader: Option<u32>,
     registration: Option<u64>,
 }
@@ -5319,6 +5325,7 @@ impl SessionLease {
             ancestor_registration,
             boundary,
             lease_inode,
+            waited_for_others: Duration::ZERO,
             leader: None,
             registration: None,
         })
@@ -5354,16 +5361,23 @@ impl SessionLease {
     /// Longer than `deadline` only while a program that is being started has a
     /// copy, since that says nothing about this session.
     fn await_closed(&mut self, deadline: Instant) -> std::io::Result<()> {
-        let lease = self.lease_inode;
-        let mut poll =
-            |until| poll_until(until, || self.closed().map(|closed| closed.then_some(())));
-        let mut result = poll(deadline);
-        let limit = Instant::now() + STARTING_CHILD_GRACE;
-        while result.is_err() && Instant::now() < limit && starting_child_holds_lease(lease) {
-            result = poll(Instant::now() + Duration::from_millis(100));
+        let mut result = self.poll_closed(deadline);
+        let late = Instant::now();
+        while result.is_err()
+            && late.elapsed() < STARTING_CHILD_GRACE
+            && starting_child_holds_lease(self.lease_inode)
+        {
+            result = self.poll_closed(Instant::now() + Duration::from_millis(100));
+            self.waited_for_others = late.elapsed();
         }
         // It can have closed after the last look at the starting ones.
-        result.or_else(|_| poll(Instant::now()))
+        result.or_else(|_| self.poll_closed(Instant::now()))
+    }
+
+    fn poll_closed(&mut self, deadline: Instant) -> std::io::Result<()> {
+        poll_until(deadline, || {
+            self.closed().map(|closed| closed.then_some(()))
+        })
     }
 
     fn closed(&mut self) -> std::io::Result<bool> {
@@ -18312,7 +18326,8 @@ time.sleep(60)
         // The first command is still being started when the second one forks, so
         // the second one gets a copy of its lease. It keeps that until it runs
         // its program, long after the first command has ended and longer than the
-        // end of a session waits for its own processes.
+        // end of a session waits for its own processes. That is past the deadline
+        // of the first command too, which has ended in time.
         let deadline = Some(Instant::now() + Duration::from_secs(50));
         let (starts_reader, starts_writer) = internal_stream_pair().unwrap();
         let (forked_reader, forked_writer) = internal_stream_pair().unwrap();
@@ -18350,7 +18365,10 @@ time.sleep(60)
             });
         }
         std::thread::scope(|threads| {
-            let first = threads.spawn(|| supervise_session(first, deadline, |_| Ok(())));
+            let first = {
+                let deadline = Some(Instant::now() + Duration::from_millis(2500));
+                threads.spawn(move || supervise_session(first, deadline, |_| Ok(())))
+            };
             hear(starts_reader.as_raw_fd()).unwrap();
             let second = supervise_session(second, deadline, |_| Ok(()));
             let first = first.join().unwrap();
