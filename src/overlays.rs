@@ -942,6 +942,90 @@ pub fn checkout_matches(path: &Path, url: &str, home: &str) -> Result<String, St
     origin_matches(path, &expected)
 }
 
+/// Most overlay checkouts whose probes run at the same time.
+const PRIME_CHECKOUTS_AT_ONCE: usize = 8;
+
+/// Fill the probe cache for the Git overlays among `records`, one thread
+/// per overlay. Discovery asks each overlay two questions, one overlay
+/// after the other, so their Git starts add up; asked side by side they
+/// take as long as one overlay's. Only the cache changes: discovery still
+/// asks every question itself, in its own order, and decides from the
+/// answers. A single overlay has nothing to share a wait with.
+fn prime_checkouts(records: &[String], home: &str) {
+    let checkouts: Vec<(&str, &str)> = records
+        .iter()
+        .filter(|record| matches!(record_fields(record).2.as_str(), "" | "git"))
+        .filter_map(|record| {
+            let mut fields = record.split('|').skip(1);
+            Some((fields.next()?, fields.next()?))
+        })
+        .collect();
+    if checkouts.len() < 2 {
+        return;
+    }
+    let host_git = crate::init_client_identity::carry_host_git();
+    for group in checkouts.chunks(PRIME_CHECKOUTS_AT_ONCE) {
+        std::thread::scope(|scope| {
+            for (path, url) in group {
+                let host_git = &host_git;
+                // A thread that cannot start is only a missed optimization.
+                let _ = std::thread::Builder::new()
+                    .name("dot-prime".to_string())
+                    .spawn_scoped(scope, move || {
+                        let _host_git = host_git.bind();
+                        let _ = checkout_matches(Path::new(path), url, home);
+                    });
+            }
+        });
+    }
+}
+
+/// The records discovery is about to probe, parsed ahead of its loop, in the
+/// order of that loop. What this reports is dropped: the loop parses each
+/// descriptor again and owns every warning, error, and skip. It ends where the
+/// loop ends, at the first invalid descriptor, and leaves out a name that is
+/// taken, so it asks nothing that the loop would not ask.
+fn prime_descriptors<'a>(
+    descriptors: impl Iterator<Item = &'a str>,
+    profile_name: bool,
+    inputs: &Inputs,
+    matches: &MatchInputs,
+) {
+    let mut records = Vec::new();
+    let mut names = HashSet::new();
+    for file in descriptors {
+        let mut unknown_keys = Vec::new();
+        let parsed = parse_conf(
+            Path::new(file),
+            file,
+            profile_name,
+            &inputs.home,
+            matches,
+            &mut Vec::new(),
+            &mut unknown_keys,
+        );
+        // A descriptor that this release cannot fully read claims its name too.
+        if let Some(DataKey {
+            effect: Effect::OverlaySkipped(name),
+            ..
+        }) = unknown_keys.first()
+        {
+            names.insert(name.clone());
+        }
+        match parsed {
+            Ok(Some(record)) => {
+                let name = record.split('|').next().unwrap_or("").to_string();
+                if names.insert(name) {
+                    records.push(record);
+                }
+            }
+            Ok(None) | Err(Error::Filtered) => {}
+            Err(_) => break,
+        }
+    }
+    prime_checkouts(&records, &inputs.home);
+}
+
 /// `_overlay_physical_dir_candidate`: resolve the existing
 /// ancestor physically, then append the still-missing suffix
 /// lexically. Returns the `REPLY` value.
@@ -1368,6 +1452,16 @@ pub fn discover(
             );
         }
     }
+    prime_descriptors(
+        state
+            .configured
+            .iter()
+            .filter(|name| selected.contains(*name))
+            .map(|name| descriptors[name].as_str()),
+        true,
+        inputs,
+        matches,
+    );
     for name in state.configured.clone() {
         let file = descriptors[&name].clone();
         if !selected.contains(&name) {
@@ -1475,10 +1569,17 @@ fn discover_legacy(
 ) -> Result<(), Error> {
     let _ = conf_text;
     let mut seen: HashSet<String> = HashSet::new();
-    for file in descriptor_files(conf_dir) {
-        if !descriptor_present(&file) {
-            continue;
-        }
+    let files: Vec<PathBuf> = descriptor_files(conf_dir)
+        .into_iter()
+        .filter(|file| descriptor_present(file))
+        .collect();
+    prime_descriptors(
+        files.iter().filter_map(|file| file.to_str()),
+        false,
+        inputs,
+        matches,
+    );
+    for file in files {
         let text = file.to_string_lossy().into_owned();
         let mut unknown_keys = Vec::new();
         let parsed = parse_conf(
@@ -1998,5 +2099,203 @@ mod tests {
             );
         });
         assert_eq!(git.invocations(), 2);
+    }
+
+    /// A home with one descriptor per entry: file name and text.
+    fn discovery_home(
+        tag: &str,
+        descriptors: &[(String, String)],
+    ) -> (dot_test_support::TempDir, PathBuf) {
+        let scope = dot_test_support::TempDir::new(tag).expect("home");
+        let conf = scope.path().join("conf");
+        std::fs::create_dir(&conf).expect("conf");
+        for (name, text) in descriptors {
+            std::fs::write(conf.join(name), text).expect("descriptor");
+        }
+        (scope, conf)
+    }
+
+    /// Discover every descriptor in `conf`, selected by a profile or not.
+    fn discover_all(home: &Path, conf: &Path, selected: &[&str]) -> (State, Result<(), Error>) {
+        let mut state = State::default();
+        let inputs = Inputs {
+            home: home.to_string_lossy().into(),
+            xdg_config: String::new(),
+            discovery_silent: true,
+            profiles_present: !selected.is_empty(),
+            selected: selected.iter().map(|name| (*name).into()).collect(),
+            platform: Some("linux".into()),
+            termux: false,
+            host: Some("example".into()),
+            euid: unsafe { libc::geteuid() },
+        };
+        let matches = MatchInputs {
+            platform: Some("linux".into()),
+            termux: false,
+            host: Some("example".into()),
+        };
+        let result = discover(&mut state, conf, &conf.to_string_lossy(), &inputs, &matches);
+        (state, result)
+    }
+
+    /// Discovery's questions overlap: every checkout's first probe waits
+    /// until all of them have started, which a serial loop never reaches.
+    #[test]
+    fn discovery_asks_all_checkouts_side_by_side() {
+        let _cache_still = crate::memo::probe_cache_test_gate::exclusive();
+        let descriptors: Vec<(String, String)> = ["one", "two", "three"]
+            .iter()
+            .map(|name| {
+                let text = "url=https://example/repo.git\n".to_string();
+                (format!("10-{name}.conf"), text)
+            })
+            .collect();
+        for selected in [&["one", "two", "three"][..], &[]] {
+            let git = CountingGit::with_body(
+                "prime",
+                "log=\"$(dirname \"$0\")/invocations.log\"\ntries=0\nwhile [ \"$3\" = rev-parse ] && [ \"$(wc -l <\"$log\")\" -lt 3 ]; do\n  tries=$((tries + 1))\n  [ \"$tries\" -lt 2000 ] || exit 1\n  sleep 0.01\ndone\nif [ \"$3\" = rev-parse ]; then printf '%s\\n' \"$2\"; else printf '%s\\n' https://example/repo.git; fi\n",
+            );
+            let (home, conf) = discovery_home("prime-home", &descriptors);
+            for name in ["one", "two", "three"] {
+                std::fs::create_dir_all(home.path().join(format!(".dotfiles-{name}")).join(".git"))
+                    .expect("checkout");
+            }
+            crate::init_client_identity::with_host_git(git.shim.as_path(), || {
+                let (state, result) = discover_all(home.path(), &conf, selected);
+                assert!(result.is_ok(), "{:?}", state.discovery_error);
+                assert_eq!(state.active_names, ["one", "three", "two"]);
+            });
+            // The loop decided from the same answers.
+            assert_eq!(git.invocations(), 6);
+        }
+    }
+
+    /// Many overlays of every kind, again and again: the answers must never
+    /// end up with another overlay, and the order stays that of the files.
+    #[test]
+    fn stress_side_by_side_discovery_decides_like_a_serial_one() {
+        let _cache_still = crate::memo::probe_cache_test_gate::exclusive();
+        const KINDS: [&str; 6] = ["good", "other", "missing", "broken", "local", "elsewhere"];
+        let names: Vec<String> = (0..24)
+            .map(|index| format!("{}{index:02}", KINDS[index % KINDS.len()]))
+            .collect();
+        let descriptors: Vec<(String, String)> = names
+            .iter()
+            .enumerate()
+            .map(
+                |(index, name)| match name.trim_end_matches(char::is_numeric) {
+                    "local" => (
+                        format!("{index:02}-{name}.local.conf"),
+                        format!("sync=none\npath=~/.dotfiles-{name}\n"),
+                    ),
+                    kind => (
+                        format!("{index:02}-{name}.conf"),
+                        format!(
+                            "url=https://example/{name}.git\n{}",
+                            if kind == "elsewhere" {
+                                "hosts=nowhere\n"
+                            } else {
+                                ""
+                            }
+                        ),
+                    ),
+                },
+            )
+            .collect();
+        let selected: Vec<&str> = names.iter().map(String::as_str).collect();
+        // Each checkout answers with its own name, late by a varying time.
+        let git = CountingGit::with_body(
+            "stress",
+            "name=${2##*/.dotfiles-}\nsleep \"0.0$(($$ % 5))\"\ncase $name in broken*) exit 1 ;; other*) name=other ;; esac\nif [ \"$3\" = rev-parse ]; then printf '%s\\n' \"$2\"; else printf 'https://example/%s.git\\n' \"$name\"; fi\n",
+        );
+        for round in 0..6 {
+            let (home, conf) = discovery_home("stress-home", &descriptors);
+            for name in names.iter().filter(|name| !name.starts_with("missing")) {
+                std::fs::create_dir_all(home.path().join(format!(".dotfiles-{name}")).join(".git"))
+                    .expect("checkout");
+                std::fs::create_dir_all(home.path().join(format!(".dotfiles-{name}/home")))
+                    .expect("overlay files");
+            }
+            let selected = if round % 2 == 0 { &selected[..] } else { &[] };
+            crate::init_client_identity::with_host_git(git.shim.as_path(), || {
+                let (state, result) = discover_all(home.path(), &conf, selected);
+                assert!(result.is_ok(), "{:?}", state.discovery_error);
+                let of = |kinds: &[&str]| -> Vec<String> {
+                    names
+                        .iter()
+                        .filter(|name| kinds.iter().any(|kind| name.starts_with(kind)))
+                        .cloned()
+                        .collect()
+                };
+                assert_eq!(state.active_names, of(&["good", "local"]), "round {round}");
+                assert_eq!(
+                    state.eligible_names,
+                    of(&["good", "other", "missing", "broken", "local"]),
+                    "round {round}"
+                );
+            });
+        }
+    }
+
+    /// Discovery stops at an invalid descriptor and skips a second overlay of
+    /// the same name. Nothing may ask Git about those: it could take long.
+    #[test]
+    fn priming_asks_nothing_that_discovery_would_not_ask() {
+        let _cache_still = crate::memo::probe_cache_test_gate::exclusive();
+        let good = || "url=https://example/repo.git\n".to_string();
+        let git = CountingGit::new("prime-stop", "https://example/repo.git");
+        crate::init_client_identity::with_host_git(git.shim.as_path(), || {
+            for selected in [&["bad", "one", "two"][..], &[]] {
+                let (home, conf) = discovery_home(
+                    "prime-stop-home",
+                    &[
+                        ("10-bad.conf".into(), "sync=never\n".into()),
+                        ("20-one.conf".into(), good()),
+                        ("30-two.conf".into(), good()),
+                    ],
+                );
+                for name in ["one", "two"] {
+                    std::fs::create_dir_all(
+                        home.path().join(format!(".dotfiles-{name}")).join(".git"),
+                    )
+                    .expect("checkout");
+                }
+                let (_, result) = discover_all(home.path(), &conf, selected);
+                assert!(result.is_err());
+                assert_eq!(git.invocations(), 0);
+            }
+            let (home, conf) = discovery_home(
+                "prime-same-home",
+                &[
+                    ("10-one.conf".into(), good()),
+                    ("20-one.conf".into(), good()),
+                    ("30-two.conf".into(), good()),
+                ],
+            );
+            for name in ["one", "two"] {
+                std::fs::create_dir_all(home.path().join(format!(".dotfiles-{name}")).join(".git"))
+                    .expect("checkout");
+            }
+            let (state, result) = discover_all(home.path(), &conf, &[]);
+            assert!(result.is_ok(), "{:?}", state.discovery_error);
+            assert_eq!(state.active_names, ["one", "two"]);
+            assert_eq!(git.invocations(), 4);
+        });
+    }
+
+    #[test]
+    fn priming_leaves_a_single_checkout_to_discovery() {
+        let _cache_still = crate::memo::probe_cache_test_gate::exclusive();
+        let git = CountingGit::new("prime-one", "https://example/repo.git");
+        let repo = git._scope.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).expect("fixture git dir");
+        let records = [format!(
+            "name|{}|https://example/repo.git|conf|false|git",
+            repo.display()
+        )];
+        crate::init_client_identity::with_host_git(git.shim.as_path(), || {
+            prime_checkouts(&records, "/home/example");
+        });
+        assert_eq!(git.invocations(), 0);
     }
 }
