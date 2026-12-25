@@ -4268,25 +4268,45 @@ fn boundary_tokens(environ: &[u8]) -> Option<Vec<Vec<u8>>> {
 /// orphans, and claiming still revalidates identity through a pidfd.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn process_holds_session_lease(pid: u32, lease: u64) -> bool {
-    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return false;
-    };
-    let mut passing = false;
+    match session_lease_copy(pid, lease) {
+        None => false,
+        // A child with an owner is no leftover. It is asked again after the copy
+        // was found, because a program can start in between.
+        Some(LeaseCopy::Stays) => {
+            !is_registered_session_leader(pid) && !is_registered_status_child(pid)
+        }
+        Some(LeaseCopy::ClosesOnExec) => !child_may_be_starting(pid),
+    }
+}
+
+/// A process's copy of a session lease.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaseCopy {
+    /// It stays open in the programs that the process runs. Every process of the
+    /// session has such a copy.
+    Stays,
+    /// It is closed there. A child has it that this process has forked while the
+    /// session was being launched, until the child runs its program. It belongs
+    /// to another launch, and a signal would end that one's program.
+    ClosesOnExec,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn session_lease_copy(pid: u32, lease: u64) -> Option<LeaseCopy> {
+    let dir = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
     let needle = format!("socket:[{lease}]");
     let needle = std::ffi::OsStr::new(&needle);
+    let mut found = None;
     for entry in dir.flatten() {
         if std::fs::read_link(entry.path()).is_ok_and(|target| target.as_os_str() == needle) {
             if !closes_on_exec(pid, &entry.file_name()) {
-                return true;
+                return Some(LeaseCopy::Stays);
             }
-            passing = true;
+            found = Some(LeaseCopy::ClosesOnExec);
         }
     }
-    // Every process of the session has a copy that stays open in the programs it
-    // runs. One that closes there is what a child has that this process has forked
-    // while the session was being launched, and that has not run its program yet.
-    // It belongs to another launch, and a signal would end that one's program.
-    passing && !child_may_be_starting(pid)
+    found
 }
 
 /// Whether a descriptor of a process is closed when that runs another program.
@@ -4305,17 +4325,48 @@ fn closes_on_exec(pid: u32, descriptor: &std::ffi::OsStr) -> bool {
     })
 }
 
-/// Whether a child of this process, seen before it had run its program, can be
-/// one that this module launches.
+/// Whether a child of this process with a copy that closes on exec can be one that
+/// this module launches: it still is this program, or it is registered.
 ///
 /// The order matters: a launch ends after its child is registered, so a child
 /// whose launch is not in progress any more is found in the registration.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn child_may_be_starting(pid: u32) -> bool {
-    STATUS_CHILD_LAUNCHES.load(std::sync::atomic::Ordering::SeqCst) != 0
-        || is_registered_session_leader(pid)
+    let launching = STATUS_CHILD_LAUNCHES.load(std::sync::atomic::Ordering::SeqCst) != 0;
+    let is_this_program = || {
+        let program = |process: &str| std::fs::read_link(format!("/proc/{process}/exe"));
+        match (program(&pid.to_string()), program("self")) {
+            (Ok(child), Ok(own)) => child == own,
+            _ => true,
+        }
+    };
+    is_registered_session_leader(pid)
         || is_registered_status_child(pid)
+        || (launching && is_this_program())
 }
+
+/// Whether a child that is still being started has a copy of a session lease.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn starting_child_holds_lease(lease: u64) -> bool {
+    let own = std::process::id();
+    process_snapshot(completion_snapshot_deadline()).is_some_and(|processes| {
+        processes.iter().any(|process| {
+            process.parent == own
+                && process.live
+                && session_lease_copy(process.pid, lease) == Some(LeaseCopy::ClosesOnExec)
+                && child_may_be_starting(process.pid)
+        })
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn starting_child_holds_lease(_lease: u64) -> bool {
+    false
+}
+
+/// How long the end of a session waits for programs that are being started and
+/// have a copy of its lease until then.
+const STARTING_CHILD_GRACE: Duration = Duration::from_secs(10);
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 struct OwnedMember {
@@ -5296,6 +5347,23 @@ impl SessionLease {
             self.control_state.clone(),
         ));
         self.leader = Some(leader);
+    }
+
+    /// Wait until the lease is closed, after everything of the session has ended.
+    ///
+    /// Longer than `deadline` only while a program that is being started has a
+    /// copy, since that says nothing about this session.
+    fn await_closed(&mut self, deadline: Instant) -> std::io::Result<()> {
+        let lease = self.lease_inode;
+        let mut poll =
+            |until| poll_until(until, || self.closed().map(|closed| closed.then_some(())));
+        let mut result = poll(deadline);
+        let limit = Instant::now() + STARTING_CHILD_GRACE;
+        while result.is_err() && Instant::now() < limit && starting_child_holds_lease(lease) {
+            result = poll(Instant::now() + Duration::from_millis(100));
+        }
+        // It can have closed after the last look at the starting ones.
+        result.or_else(|_| poll(Instant::now()))
     }
 
     fn closed(&mut self) -> std::io::Result<bool> {
@@ -7290,9 +7358,7 @@ impl OwnedSession {
             let _ = wait_child_until(child, cleanup_deadline());
         }
         self.child.take();
-        let lease = poll_until(cleanup_deadline(), || {
-            self.lease.closed().map(|closed| closed.then_some(()))
-        });
+        let lease = self.lease.await_closed(cleanup_deadline());
         if result.status.is_ok() && lease.is_err() {
             result.status = Err(std::io::Error::other(
                 "owned subprocess lease remained open after bounded cleanup",
@@ -8204,12 +8270,7 @@ pub(crate) fn stop_owned_sessions(
     let mut results = stop_sessions(&mut children, first_signal);
     let lease_deadline = cleanup_deadline();
     for (session, result) in sessions.iter_mut().zip(&mut results) {
-        if result.is_ok()
-            && poll_until(lease_deadline, || {
-                session.lease.closed().map(|closed| closed.then_some(()))
-            })
-            .is_err()
-        {
+        if result.is_ok() && session.lease.await_closed(lease_deadline).is_err() {
             *result = Err(std::io::Error::other(
                 "owned subprocess lease remained open after bounded cleanup",
             ));
@@ -13589,6 +13650,15 @@ os._exit(1)
             !process_holds_session_lease(u32::MAX - 7, inode),
             "a missing PID matched the lease proof"
         );
+        // A child with an owner is no leftover of a session.
+        let registration = StatusChildRegistration::new(inheriting.child.id());
+        assert!(!process_holds_session_lease(inheriting.child.id(), inode));
+        drop(registration);
+        // During a launch, a child that runs another program has been started.
+        let launch = StatusChildLaunch::begin();
+        assert!(!child_may_be_starting(inheriting.child.id()));
+        assert!(child_may_be_starting(std::process::id()));
+        drop(launch);
         let _ = inheriting.child.kill();
         let _ = inheriting.child.wait();
         let _ = plain.child.kill();
@@ -18241,21 +18311,23 @@ time.sleep(60)
         }
         // The first command is still being started when the second one forks, so
         // the second one gets a copy of its lease. It keeps that until it runs
-        // its program, long after the first command has ended.
+        // its program, long after the first command has ended and longer than the
+        // end of a session waits for its own processes.
         let deadline = Some(Instant::now() + Duration::from_secs(50));
         let (starts_reader, starts_writer) = internal_stream_pair().unwrap();
         let (forked_reader, forked_writer) = internal_stream_pair().unwrap();
-        let tell = |writer: i32| {
-            // SAFETY: write is async-signal-safe and the buffer is a constant.
-            let count = unsafe { libc::write(writer, [1u8].as_ptr().cast(), 1) };
-            assert_eq!(count, 1);
+        // If one of the two fails, the other must not wait for ever.
+        for reader in [&starts_reader, &forked_reader] {
+            let limit = Some(Duration::from_secs(20));
+            reader.set_read_timeout(limit).unwrap();
+        }
+        let done = |count: isize| match count {
+            1 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
         };
-        let hear = |reader: i32| {
-            let mut byte = [0u8];
-            // SAFETY: read is async-signal-safe and writes one local byte.
-            let count = unsafe { libc::read(reader, byte.as_mut_ptr().cast(), 1) };
-            assert_eq!(count, 1);
-        };
+        // SAFETY: both are async-signal-safe and use one local byte.
+        let tell = move |to: i32| done(unsafe { libc::write(to, [1u8].as_ptr().cast(), 1) });
+        let hear = move |from: i32| done(unsafe { libc::read(from, [0u8].as_mut_ptr().cast(), 1) });
         let exit = |status: i32| {
             let mut command = Command::new("/bin/sh");
             command.args(["-c", &format!("exit {status}")]);
@@ -18267,20 +18339,19 @@ time.sleep(60)
         // SAFETY: both callbacks use only system calls that are allowed there.
         unsafe {
             first.pre_exec(move || {
-                tell(starts);
-                hear(forked);
-                Ok(())
+                tell(starts)?;
+                hear(forked)
             });
             let forked = forked_writer.as_raw_fd();
             second.pre_exec(move || {
-                tell(forked);
-                libc::usleep(600_000);
+                tell(forked)?;
+                libc::usleep(3_000_000);
                 Ok(())
             });
         }
         std::thread::scope(|threads| {
             let first = threads.spawn(|| supervise_session(first, deadline, |_| Ok(())));
-            hear(starts_reader.as_raw_fd());
+            hear(starts_reader.as_raw_fd()).unwrap();
             let second = supervise_session(second, deadline, |_| Ok(()));
             let first = first.join().unwrap();
             let seen = format!("first {first:?}, second {second:?}");
