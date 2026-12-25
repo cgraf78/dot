@@ -830,7 +830,7 @@ fn a_pull_leaves_everything_alone_if_it_would_change_an_edited_file() {
     let other: Change = |root| put(root, "home/other.txt", "news\n");
     let mine: Change = |root| put(root, "home/overlay.txt", "mine\n");
     // The last column is a file that the warning has to name.
-    let cases: [(&str, Change, Change, &str); 19] = [
+    let cases: [(&str, Change, Change, &str); 20] = [
         ("edited", write, mine, "home/overlay.txt"),
         (
             "edited and staged",
@@ -946,6 +946,26 @@ fn a_pull_leaves_everything_alone_if_it_would_change_an_edited_file() {
                 git(root, &["merge", "-q", "--no-commit", "side"]);
                 put_staged(root, "home/merged.txt", "only here\n");
                 commit(root, "merge");
+                put(root, "home/mine.txt", "mine\n");
+            },
+            "home/mine.txt",
+        ),
+        (
+            "edited, with a merge that a rebase would undo",
+            write,
+            |root| {
+                put_staged(root, "home/mine.txt", "v1\n");
+                put_staged(root, "home/line.txt", "1\n");
+                commit(root, "mine");
+                git(root, &["checkout", "-q", "-b", "side"]);
+                for text in ["2\n", "1\n"] {
+                    put_staged(root, "home/line.txt", text);
+                    commit(root, "side");
+                }
+                git(root, &["checkout", "-q", "-"]);
+                put_staged(root, "home/line.txt", "2\n");
+                commit(root, "line");
+                git(root, &["merge", "-q", "--no-edit", "side"]);
                 put(root, "home/mine.txt", "mine\n");
             },
             "home/mine.txt",
@@ -1086,7 +1106,7 @@ fn a_pull_goes_on_beside_edits_that_it_does_not_change() {
 
 /// What an overlay looks like after a pull that replayed commits.
 #[cfg(unix)]
-fn assert_replayed(fixture: &Fixture, label: &str, subjects: &str) {
+fn assert_replayed(fixture: &Fixture, label: &str, subjects: Option<&str>) {
     let repo = &fixture.overlay;
     let (outcome, _, warnings) = fixture.pull(&fixture.origin_text, false, None, false);
     let warnings = String::from_utf8_lossy(&warnings);
@@ -1095,7 +1115,9 @@ fn assert_replayed(fixture: &Fixture, label: &str, subjects: &str) {
         PullOverlayStatus::Changed,
         "{label}: {warnings}"
     );
-    assert_eq!(git_text(repo, &["log", "--format=%s"]), subjects, "{label}");
+    if let Some(subjects) = subjects {
+        assert_eq!(git_text(repo, &["log", "--format=%s"]), subjects, "{label}");
+    }
     // Still on its branch, which still follows the same upstream.
     let ahead = git_text(repo, &["rev-list", "--count", "HEAD..@{upstream}"]);
     assert_eq!(ahead, "0\n", "{label}");
@@ -1129,7 +1151,11 @@ fn commits_are_replayed_beside_edits() {
         put_staged(repo, "home/side.txt", "side\n");
         commit(repo, "side");
         git(repo, &["checkout", "-q", "-"]);
-        git(repo, &["merge", "-q", "--no-edit", "side"]);
+        git(repo, &["checkout", "-q", "-b", "third", "HEAD~1"]);
+        put_staged(repo, "home/third.txt", "third\n");
+        commit(repo, "third");
+        git(repo, &["checkout", "-q", "-"]);
+        git(repo, &["merge", "-q", "--no-edit", "side", "third"]);
         put(repo, edited, "edit\n");
         put_staged(repo, "home/staged.txt", "staged\n");
         // A commit gate must not run. The path is set, because the host's
@@ -1151,8 +1177,14 @@ fn commits_are_replayed_beside_edits() {
 
         let first = git_text(repo, &["log", "--reverse", "--format=%s"]);
         let first = first.lines().next().unwrap().to_string();
-        let subjects = format!("side\nmine\nnews\nother\n{first}\n");
-        assert_replayed(&fixture, label, &subjects);
+        assert_replayed(&fixture, label, None);
+        assert_eq!(git_text(repo, &["rev-list", "--merges", "HEAD"]), "");
+        let log = git_text(repo, &["log", "--format=%s"]);
+        let (mine, theirs) = log.split_at(log.find("news\n").unwrap());
+        let mut mine: Vec<&str> = mine.lines().collect();
+        mine.sort_unstable();
+        assert_eq!(mine, ["mine", "side", "third"], "{label}");
+        assert_eq!(theirs, format!("news\nother\n{first}\n"), "{label}");
         let after = files(repo);
         assert_eq!(after["home/overlay.txt"].1, "news\n", "{label}");
         assert_eq!(after[edited].1, "edit\n", "{label}");
@@ -1181,7 +1213,7 @@ fn a_rewritten_upstream_is_pulled_beside_an_edit() {
     put(&fixture.overlay, "home/overlay.txt", "edit\n");
     let first = git_text(&fixture.overlay, &["log", "-1", "--format=%s", "HEAD~1"]);
     // Git drops the old commit, because it adds nothing any more.
-    assert_replayed(&fixture, "rewritten", &format!("rewritten\n{first}"));
+    assert_replayed(&fixture, "rewritten", Some(&format!("rewritten\n{first}")));
     let after = files(&fixture.overlay);
     assert_eq!(after["home/new.txt"].1, "new\n");
     assert_eq!(after["home/overlay.txt"].1, "edit\n");

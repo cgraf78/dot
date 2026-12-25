@@ -41,6 +41,16 @@ const REPLAY_CONFIG: [&str; 6] = [
     "worktree.useRelativePaths=false",
 ];
 
+/// Merge the upstream into the files and the index, whatever the user has set.
+const MERGE_ONLY: [&str; 6] = [
+    "merge",
+    "--quiet",
+    "--no-ff",
+    "--no-commit",
+    "--no-squash",
+    "--no-verify-signatures",
+];
+
 /// What the edits mean for the pull.
 enum Obstacle {
     /// Nothing: there are no edits.
@@ -302,7 +312,8 @@ fn holds_other_version(prefix: &[OsString], target: &str, path: &str) -> bool {
 
 /// Rebase the commits of the checkout on `upstream` in a work tree of its own,
 /// so that neither the checkout nor its edits are touched. `None` if that fails,
-/// or if one of them is a merge that changes something itself: a rebase drops it.
+/// or if merges are among them and the result is not what a merge with the
+/// upstream gives: a rebase drops them, with whatever they decided.
 fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Option<Replayed> {
     let git = |prefix: &[OsString], args: &[&str]| {
         let output = run_git_apart(prefix, args).filter(|output| output.status.success())?;
@@ -314,19 +325,8 @@ fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Optio
     let head = id(prefix, &["rev-parse", "--verify", "HEAD"])?;
     // `@{upstream}` means nothing in the other work tree.
     let onto = id(prefix, &["rev-parse", "--verify", upstream])?;
-    let range = format!("{onto}..{head}");
-    let merges = git(prefix, &["rev-list", "--merges", "--parents", &range])?;
-    let is_plain = |merge: &str| {
-        let &[merge, one, other] = &merge.split(' ').collect::<Vec<_>>()[..] else {
-            return false;
-        };
-        // An older Git cannot tell, and then it takes the user.
-        let files = id(prefix, &["rev-parse", &format!("{merge}^{{tree}}")]);
-        files.is_some() && files == id(prefix, &["merge-tree", "--write-tree", one, other])
-    };
-    if !merges.lines().all(is_plain) {
-        return None;
-    }
+    let merges = format!("{onto}..{head}");
+    let has_merges = !git(prefix, &["rev-list", "--merges", "-n1", &merges])?.is_empty();
     let git_dir = absolute_git_dir(prefix)?;
     discard_leftovers(prefix, &git_dir);
     let dir = git_dir.join(REPLAY);
@@ -351,7 +351,14 @@ fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Optio
         git(&main, &add)?;
         git(&other, &[&rebase[..], &extra].concat())?;
         let tip = id(&other, &["rev-parse", "--verify", "HEAD"])?;
-        let files = format!("{tip}^{{tree}}");
+        let files = id(&other, &["rev-parse", &format!("{tip}^{{tree}}")])?;
+        if has_merges {
+            git(&other, &["checkout", "--quiet", "--detach", &head])?;
+            git(&other, &[&MERGE_ONLY[..], &[&onto]].concat())?;
+            if id(&other, &["write-tree"])? != files {
+                return None;
+            }
+        }
         let commit = ["commit-tree", "-p", &head, "-p", &tip, "-m", BRIDGE, &files];
         let bridge = id(&other, &commit)?;
         Some(Replayed { tip, bridge })
