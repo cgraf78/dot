@@ -40,8 +40,10 @@ packaging, and test-harness boundaries.
 
 What CI runs (`test.yml` plus the shared `rust-ci` and `shell-ci`):
 
-- Two parallel shards: `cargo test --locked`, and
-  `cargo build --locked && bash tests/run && bash tests/release-scripts-test`
+- Two parallel shards: `bash tests/cargo-part rest`, and `cargo build --locked`,
+  `bash tests/run`, `bash tests/release-scripts-test`,
+  `bash tests/cargo-part git-heavy`. The two parts together are
+  `cargo test --locked`; a new test file lands in `rest` by itself
 - `bash tests/library-test` (shell matrix, no Rust toolchain)
 - `cargo fmt --check`, plus `rustfmt --edition 2024 --check` on the two
   standalone supervisor sources named in `test.yml` (outside Cargo targets)

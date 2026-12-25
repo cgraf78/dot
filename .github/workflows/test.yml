@@ -23,21 +23,22 @@ jobs:
       # rust-version is a compatibility promise, so exercise it inside the
       # shared required gate instead of leaving it aspirational. The shared
       # defaults own Clippy's locked all-target/all-feature scope, rustdoc
-      # missing-doc lint, fmt, audit, and the default `cargo test --locked`
-      # invocation; local copies would drift.
+      # missing-doc lint, fmt, and audit; local copies would drift.
       msrv-toolchain: "1.85"
       # Wall-clock tests run once, in release mode, in the dedicated Ubuntu
       # performance job below. Keep the portable matrix deterministic.
       #
       # Run the Cargo suites and the native-backed shell acceptance suites as
       # parallel jobs on every platform. Serially they bounded the macOS leg
-      # at roughly their sum; the two halves are close to balanced. Each shard
-      # starts from a fresh runner, so the acceptance shard builds the debug
-      # `dot` binary that `bin/dot` and the suites execute.
+      # at roughly their sum. The acceptance shard also runs the Cargo test
+      # files that start the most Git processes, so that both halves take about
+      # as long on macOS; `tests/cargo-part` owns that split. Each shard starts
+      # from a fresh runner, so the acceptance shard builds the debug `dot`
+      # binary that `bin/dot` and the suites execute.
       test-shards: |
         [
-          {"name": "cargo", "command": "cargo test --locked"},
-          {"name": "acceptance", "command": "cargo build --locked\nbash tests/run\nbash tests/release-scripts-test"}
+          {"name": "cargo", "command": "bash tests/cargo-part rest"},
+          {"name": "acceptance", "command": "cargo build --locked\nbash tests/run\nbash tests/release-scripts-test\nbash tests/cargo-part git-heavy"}
         ]
       # Formatting is platform-independent, so check it once on the
       # Ubuntu quality gate (which installs the rustfmt component)
