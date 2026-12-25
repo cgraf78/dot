@@ -80,7 +80,9 @@ process_is_live() {
   kill -0 "$pid" 2>/dev/null || return 1
   # A container PID 1 may leave an already-terminated orphan as a zombie.
   # `kill -0` still succeeds for that inert record, while the production
-  # cleanup contract consistently treats procfs state Z as no longer live.
+  # cleanup contract consistently treats procfs state Z as no longer live. While
+  # its parent collects it, the record passes through state X, so a check right
+  # after one that saw Z can still find it.
   # Bind procfs-backed checks to the captured start tick as well: a busy CI
   # host can reuse the numeric PID after the owner has reaped its exact worker.
   if [[ -r /proc/$pid/stat ]] &&
@@ -92,7 +94,7 @@ process_is_live() {
     [[ $# -ge 20 && ${20} =~ ^[0-9]+$ ]] || return 1
     identity=proc:${20}
     [[ -z $expected_identity || $identity == "$expected_identity" ]] || return 1
-    [[ $1 != Z ]] || return 1
+    [[ $1 != [ZXx] ]] || return 1
   elif [[ -n $expected_identity ]]; then
     return 1
   fi
