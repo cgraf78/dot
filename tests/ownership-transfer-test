@@ -3,6 +3,7 @@
 # leaving stale links, losing rollback authority, or backing up managed links
 # as though they were user-owned conflicts.
 
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
 set -euo pipefail
 
 root=$(CDPATH='' cd -P -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)

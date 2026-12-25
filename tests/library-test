@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
 set -euo pipefail
 
 # shellcheck disable=SC1091 # Test helper path is resolved from this file.

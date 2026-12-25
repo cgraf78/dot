@@ -36,11 +36,13 @@ program	scripts/termux-ci.sh
 program	scripts/verify-shdeps-lock
 program	support/client-launcher.sh
 program	tests/batch-verification-test
+program	tests/clean-env-test
 program	tests/client-launcher-test
 program	tests/completion-test
 program	tests/hooks-test
 program	tests/init-test
 program	tests/library-test
+program	tests/lib/clean-env.sh
 program	tests/lib/repo.sh
 program	tests/lib/test.sh
 program	tests/license-test

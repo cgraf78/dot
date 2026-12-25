@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
 set -euo pipefail
 
 # Trust fixtures must be secure independent of the caller's ambient umask.
@@ -91,6 +92,9 @@ mkdir -p "$library_fixture/tests/lib" "$library_fixture/docs" \
   "$library_fixture/bin" "$library_fixture/lib/dot" "$library_fixture/support"
 cp "$root/tests/library-test" "$library_fixture/tests/"
 cp "$root/tests/lib/test.sh" "$library_fixture/tests/lib/"
+# The faults below reach the suite through its environment, so this copy starts
+# without the restart that would drop them.
+: >"$library_fixture/tests/lib/clean-env.sh"
 cp "$root/docs/library.md" "$library_fixture/docs/"
 cp -R "$root/lib/dot/public" "$library_fixture/lib/dot/"
 policy_file="$library_fixture/bin/fixture path"

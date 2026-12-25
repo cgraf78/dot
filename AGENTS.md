@@ -53,6 +53,11 @@ What CI runs (`test.yml` plus the shared `rust-ci` and `shell-ci`):
 
 ## Test isolation
 
+Every shell suite and every cargo test binary starts through
+`tests/lib/clean-env.sh` with the variables listed there and no others. Add a new
+test switch to that list by its exact name, never a prefix, and never a variable
+that holds or names a credential.
+
 `tests/lib/test.sh` unsets the `XDG_*` roots, prefers a plain Git over any
 client Git launcher, and owns a `DOT_TEST_TMP` scratch root;
 `tests/lib/repo.sh` runs `bin/dot` with a synthetic `HOME`. Use both.

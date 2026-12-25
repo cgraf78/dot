@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# clean-env-test - no suite sees a credential of whoever runs it.
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
+set -euo pipefail
+
+# shellcheck source=lib/test.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test.sh"
+
+# A credential of the caller must not reach a test: not as a variable, not as
+# the name of a file, not inside an exported function, and not under a name
+# that Bash cannot unset. A mark inherited from another process proves nothing.
+planted="planted-value-that-no-test-may-see"
+cat >"$DOT_TEST_TMP/probe" <<SUITE
+#!/usr/bin/env bash
+. "$DOT_TEST_ROOT/tests/lib/clean-env.sh" || exit 1
+printf 'arguments:%s\n' "\$*"
+export -p
+declare -f
+env
+bash -c 'env; declare -f'
+SUITE
+# `dot test` finds what a suite leaves running by these variables.
+owner_marks=()
+while IFS= read -r name; do owner_marks+=("$name"); done \
+  < <(grep -oE 'DOT_OWNED_SESSION_[A-Z_]+_V1' "$DOT_TEST_ROOT/src/cleanup.rs" | LC_ALL=C sort -u)
+((${#owner_marks[@]})) || fail 'the variables that name the owner of a process are not found'
+seen=$(
+  # shellcheck disable=SC2317,SC2329 # reaches the probe through the environment
+  planted_function() { : planted-value-that-no-test-may-see; }
+  export -f planted_function
+  env "GH_TOKEN=$planted" "FAKE_API_KEY=$planted" \
+    "FAKE_TOKEN_FILE=/$planted" "UNLISTED=$planted" "odd.token=$planted" \
+    "TEST_ENV_CLEAN_PID=1" LC_ALL=C "${owner_marks[@]/%/=kept}" bash "$DOT_TEST_TMP/probe" one "two  three" 2>&1
+) || fail "the probe failed: $(cut -d= -f1 <<<"$seen")"
+# Names only: outside this test the values could be real.
+assert_eq '' "$({ grep -F "$planted" <<<"$seen" || true; } | cut -d= -f1)" \
+  'a suite sees no credential of its caller'
+assert_eq 'arguments:one two  three' "${seen%%$'\n'*}" \
+  'a suite keeps its arguments'
+assert_contains $'\nPATH=' "$seen" 'listed variables stay'
+for name in "${owner_marks[@]}"; do
+  assert_contains $'\n'"$name=kept"$'\n' "$seen" "$name stays for the cleanup of dot test"
+done
+[[ "$seen" != *TEST_ENV_CLEAN_PID* ]] || fail 'the mark stays'
+# Someone can still put a credential on the list by mistake.
+refused=0
+sed 's/^_clean_env_names=($/&FAKE_API_TOKEN/' "$DOT_TEST_ROOT/tests/lib/clean-env.sh" >"$DOT_TEST_TMP/listed"
+"$BASH" "$DOT_TEST_TMP/listed" program-0123456789abcdef >/dev/null 2>&1 || refused=$?
+assert_eq 1 "$refused" 'a credential on the list is refused'
+for suite in "$DOT_TEST_ROOT"/tests/*-test; do
+  # shellcheck disable=SC2016 # the text of the command, not its result
+  assert_eq '. "$(dirname "$0")/lib/clean-env.sh" || exit 1' \
+    "$(awk '!/^#/ && !/^[[:space:]]*$/ { print; exit }' "$suite")" \
+    "${suite##*/} loads clean-env.sh first"
+done
+
+printf 'clean-env-test: ok\n'
