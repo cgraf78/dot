@@ -1410,10 +1410,7 @@ fn append_line(state: &mut Option<std::fs::File>, path: &Path, line: &str) -> bo
             .ok();
     }
     match state {
-        Some(file) => file
-            .write_all(line.as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .is_ok(),
+        Some(file) => file.write_all(format!("{line}\n").as_bytes()).is_ok(),
         None => false,
     }
 }
@@ -2122,26 +2119,23 @@ pub fn ensure_destination_parent_recording(
 /// `_overlay_record_final`: append one installed record and mark
 /// its rel current. A failed append records nothing, like the
 /// shell `|| return 1` before the map assignment.
+///
+/// The caller keeps `manifest_new` open for all records. Opening it for each one
+/// would be cheap by itself, but security software on macOS inspects a file on
+/// every close after a write, which took 2 to 3 ms for each installed link.
 pub fn record_final(
     rel: &str,
     owner: &str,
     target: &str,
-    manifest_new: &Path,
+    mut manifest_new: &std::fs::File,
     current: &mut HashSet<String>,
 ) -> bool {
     use std::io::Write as _;
     if crate::cancellation::check().is_err() {
         return false;
     }
-    let mut file = match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(manifest_new)
-    {
-        Ok(file) => file,
-        Err(_) => return false,
-    };
-    if writeln!(file, "{rel}\t{owner}\t{target}").is_err() {
+    let record = format!("{rel}\t{owner}\t{target}\n");
+    if manifest_new.write_all(record.as_bytes()).is_err() {
         return false;
     }
     current.insert(rel.to_string());

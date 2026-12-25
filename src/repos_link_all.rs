@@ -300,9 +300,9 @@ fn temp_suffix() -> String {
 }
 
 /// `mktemp "${manifest}.tmp.XXXXXX"` plus `chmod 600`: an
-/// exclusively created empty `0600` file. The name is only unique,
-/// never contractual.
-fn create_manifest_new(manifest: &str) -> Option<PathBuf> {
+/// exclusively created empty `0600` file, with the handle that every record
+/// is appended to. The name is only unique, never contractual.
+fn create_manifest_new(manifest: &str) -> Option<(PathBuf, std::fs::File)> {
     use std::os::unix::fs::OpenOptionsExt as _;
     for _ in 0..16 {
         if cancelled() {
@@ -310,12 +310,12 @@ fn create_manifest_new(manifest: &str) -> Option<PathBuf> {
         }
         let path = PathBuf::from(format!("{manifest}.tmp.{}", temp_suffix()));
         match std::fs::OpenOptions::new()
-            .write(true)
+            .append(true)
             .create_new(true)
             .mode(0o600)
             .open(&path)
         {
-            Ok(_) => return Some(path),
+            Ok(file) => return Some((path, file)),
             Err(_) => continue,
         }
     }
@@ -421,7 +421,7 @@ fn carry_skipped(
     pending: &str,
     skipped: &HashSet<String>,
     authority_paths: &HashSet<String>,
-    manifest_new: &Path,
+    manifest_new: &std::fs::File,
     current: &mut HashSet<String>,
 ) -> bool {
     for manifest in manifests {
@@ -696,7 +696,7 @@ fn link_phase(
     if cancelled() {
         return outcome;
     }
-    let Some(manifest_new) = create_manifest_new(inputs.manifest) else {
+    let Some((manifest_new, manifest_file)) = create_manifest_new(inputs.manifest) else {
         warn_row(
             err,
             inputs.palette,
@@ -921,7 +921,7 @@ fn link_phase(
             base_tracked: &tracked,
             manifest: inputs.manifest,
             legacy_manifest: inputs.legacy_manifest,
-            manifest_new: &manifest_new,
+            manifest_new: &manifest_file,
             source_root: prepared.source_roots.get(&name).map(String::as_str),
             source_identity: prepared.source_identities.get(&name).map(String::as_str),
             euid: inputs.euid,
@@ -977,7 +977,7 @@ fn link_phase(
             &repos_overlays::pending_manifest_path(inputs.manifest),
             &skipped,
             &authority.paths,
-            &manifest_new,
+            &manifest_file,
             &mut overlay_state.current,
         )
     {
@@ -1159,6 +1159,7 @@ fn link_phase(
         cleanup(Some(&manifest_new), Some(&inventory_root));
         return outcome;
     }
+    drop(manifest_file);
     // Commit the prepared manifest with the inode check that
     // proves the prepared file (not an intervening replacement)
     // landed at the selected path.

@@ -69,8 +69,8 @@ pub struct Inputs<'a> {
     pub manifest: &'a str,
     /// Legacy manifest for authority comparisons.
     pub legacy_manifest: &'a str,
-    /// Manifest under construction (`$_overlay_manifest_new`).
-    pub manifest_new: &'a Path,
+    /// Manifest under construction (`$_overlay_manifest_new`), open for append.
+    pub manifest_new: &'a std::fs::File,
     /// Frozen source root (local overlays only).
     pub source_root: Option<&'a str>,
     /// Frozen `dev:ino` of that root (local overlays only).

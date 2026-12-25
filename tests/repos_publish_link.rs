@@ -131,22 +131,38 @@ fn ensure_destination_parent_clamps_default_acl_group_write() {
 fn record_final_appends_exact_bytes_and_updates_current_only_after_success() {
     let scope = TempDir::new("publish-final").unwrap();
     let manifest = stage(scope.path(), "new.tsv", b"old\tbase\tt\n");
+    let open = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&manifest)
+        .unwrap();
     let mut current = HashSet::new();
-    assert!(repos_overlays::record_final(
-        "app.conf",
-        "web",
-        ".config/app.conf",
-        &manifest,
-        &mut current
-    ));
+    for rel in ["app.conf", "sub/b.conf"] {
+        let target = format!(".config/{rel}");
+        assert!(repos_overlays::record_final(
+            rel,
+            "web",
+            &target,
+            &open,
+            &mut current
+        ));
+        // Each record is in the file at once, so an error belongs to its link.
+        assert!(
+            std::fs::read_to_string(&manifest)
+                .unwrap()
+                .ends_with(&format!("{rel}\tweb\t{target}\n"))
+        );
+    }
     assert_eq!(
         std::fs::read(&manifest).unwrap(),
-        b"old\tbase\tt\napp.conf\tweb\t.config/app.conf\n"
+        b"old\tbase\tt\napp.conf\tweb\t.config/app.conf\nsub/b.conf\tweb\t.config/sub/b.conf\n"
     );
-    assert_eq!(current, HashSet::from(["app.conf".to_string()]));
+    assert_eq!(
+        current,
+        HashSet::from(["app.conf".to_string(), "sub/b.conf".to_string()])
+    );
 
-    let blocked = scope.path().join("blocked");
-    std::fs::create_dir(&blocked).unwrap();
+    // A handle without write access fails like a full disk.
+    let blocked = std::fs::File::open(&manifest).unwrap();
     let mut failed = HashSet::new();
     assert!(!repos_overlays::record_final(
         "x",
