@@ -469,6 +469,57 @@ fn restore_tracked(base: &repos_base::Base, rel: &str) -> bool {
     }
 }
 
+/// The files of the base checkout, read once for a whole restore: asking Git
+/// for each of about a thousand links took minutes on macOS whenever a pull
+/// failed. A restore changes files and index bits, not which paths the index
+/// has, so one answer serves all links.
+struct TrackedFiles<'a> {
+    base: &'a repos_base::Base,
+    /// `None` when Git gave no complete list: then ask for each path.
+    files: Option<std::collections::BTreeSet<Vec<u8>>>,
+}
+
+impl<'a> TrackedFiles<'a> {
+    fn read(base: &'a repos_base::Base) -> Self {
+        let files = base
+            .git_prefix()
+            .and_then(|prefix| repos_base::run_git(&prefix, &["ls-files", "-z"]))
+            .filter(|output| output.status.success())
+            .map(|output| {
+                output
+                    .stdout
+                    .split(|byte| *byte == 0)
+                    .filter(|path| !path.is_empty())
+                    .map(<[u8]>::to_vec)
+                    .collect()
+            });
+        Self { base, files }
+    }
+
+    /// The answer of [`restore_tracked`]: a pathspec also matches a directory
+    /// that has tracked files.
+    fn contains(&self, rel: &str) -> bool {
+        let Some(files) = &self.files else {
+            return restore_tracked(self.base, rel);
+        };
+        if files.contains(rel.as_bytes()) {
+            return true;
+        }
+        let below = [rel.as_bytes(), b"/"].concat();
+        if files
+            .range(below.clone()..)
+            .next()
+            .is_some_and(|path| path.starts_with(&below))
+        {
+            return true;
+        }
+        // Git composes accents on macOS, and matches an empty name or a final
+        // slash in its own way. Only Git itself can say no to such a name.
+        let plain = rel.is_ascii() && !rel.is_empty() && !rel.ends_with('/');
+        !plain && restore_tracked(self.base, rel)
+    }
+}
+
 /// Whether the base checkout takes the skip-worktree bit for `rel`.
 fn restore_mark_skip(base: &repos_base::Base, rel: &str) -> bool {
     match base.git_prefix() {
@@ -541,12 +592,13 @@ fn restore_publish(
 fn restore_one(
     inputs: &RestoreInstalledInputs<'_>,
     authority: &mut AuthorityCtx<'_>,
+    tracked_files: &TrackedFiles<'_>,
     rel: &str,
     target: &str,
 ) -> bool {
     let dst = format!("{}/{}", inputs.home, rel);
     let dst_path = Path::new(&dst);
-    let tracked = restore_tracked(inputs.base, rel);
+    let tracked = tracked_files.contains(rel);
     let points_at = |want: &str| restore_link_points(inputs.home, rel, want);
     if points_at(target) && link_target_available(rel, target, inputs.home) {
         return !tracked || restore_mark_skip(inputs.base, rel);
@@ -647,9 +699,13 @@ pub fn restore_installed_links(inputs: &RestoreInstalledInputs<'_>) -> bool {
         cache: &mut cache,
         euid: inputs.euid,
     };
+    if inputs.rels.is_empty() {
+        return true;
+    }
+    let tracked_files = TrackedFiles::read(inputs.base);
     let mut ok = true;
     for (rel, target) in inputs.rels.iter().zip(inputs.targets.iter()) {
-        if !restore_one(inputs, &mut authority, rel, target) {
+        if !restore_one(inputs, &mut authority, &tracked_files, rel, target) {
             ok = false;
         }
     }

@@ -462,3 +462,105 @@ fn restore_applies_good_records_despite_bad_ones() {
         false,
     );
 }
+
+/// A Git that logs how often its index is asked for files, and refuses a full
+/// list when `refuse_list` is set.
+fn listing_git(scope: &TempDir, refuse_list: bool) -> (PathBuf, PathBuf) {
+    let log = scope.path().join("ls-files.log");
+    let shim = scope.path().join("git");
+    dot_test_support::publish_fixture_script(
+        &shim,
+        &format!(
+            "case \" $* \" in\n\
+             *' ls-files -z '*) echo all >>'{log}'; {refuse} ;;\n\
+             *' ls-files --error-unmatch '*) echo one >>'{log}' ;;\n\
+             esac\n\
+             exec '{git}' \"$@\"\n",
+            log = log.display(),
+            refuse = if refuse_list { "exit 1" } else { ":" },
+            git = dot_test_support::real_tool("git").display(),
+        ),
+    )
+    .expect("git shim");
+    (shim, log)
+}
+
+/// Restore links to `real.txt` at `rels` with `git`.
+fn restore_links(side: &Side, rels: &[&str], git: &Path) -> bool {
+    let rels: Vec<String> = rels.iter().map(|rel| rel.to_string()).collect();
+    let target = format!("{}/real.txt", side.home_text());
+    let targets = vec![target.clone(); rels.len()];
+    for rel in &rels {
+        std::os::unix::fs::symlink(&target, side.home.join(rel)).expect("link");
+    }
+    let (base, dest) = base_and_dest(side, &[]);
+    let mut moves = dot::temp::MoveCache::default();
+    let tool = moves.tool().expect("move tool");
+    let inputs = side.inputs(&base, &dest, &rels, &targets, &[], &tool);
+    dot::init_client_identity::with_host_git(git, || {
+        repos_overlays::restore_installed_links(&inputs)
+    })
+}
+
+/// A failed pull restores all links of the overlays, about a thousand. One Git
+/// start for each of them took minutes on macOS.
+#[test]
+fn restore_asks_git_once_which_links_the_base_tracks() {
+    for refuse_list in [false, true] {
+        let scope = TempDir::new_exec("restore-one-list").expect("scope");
+        let (shim, log) = listing_git(&scope, refuse_list);
+        let side = Side::build("restore-one-list-home");
+        stage(&side.home, "real.txt", b"real\n");
+        side.track("tracked.txt", b"base\n");
+        std::fs::remove_file(side.home.join("tracked.txt")).expect("make room");
+
+        let rels = ["one", "two", "tracked.txt", "three"];
+        assert!(restore_links(&side, &rels, &shim), "refused: {refuse_list}");
+        assert_eq!(skip_flag(&side.home, "tracked.txt"), "skip");
+        let asked = std::fs::read_to_string(&log).expect("log");
+        let expected = if refuse_list {
+            // Without a complete list, each path is asked for as before.
+            "all\none\none\none\none\n"
+        } else {
+            "all\n"
+        };
+        assert_eq!(asked, expected);
+    }
+}
+
+/// Git calls a path tracked when it is a directory with tracked files. A link
+/// in its place cannot take the skip-worktree bit, which has to be reported.
+/// A name that only starts like a tracked one is a different path.
+#[test]
+fn restore_knows_directories_from_names_that_start_alike() {
+    for refuse_list in [false, true] {
+        let scope = TempDir::new_exec("restore-directory").expect("scope");
+        let (shim, _) = listing_git(&scope, refuse_list);
+        let side = Side::build("restore-directory-home");
+        stage(&side.home, "real.txt", b"real\n");
+        side.track("place/below.txt", b"base\n");
+        side.track("name.txt", b"base\n");
+        side.track("name-other/below.txt", b"base\n");
+        std::fs::remove_dir_all(side.home.join("place")).expect("make room");
+
+        assert!(restore_links(&side, &["name", "plac"], &shim));
+        assert!(!restore_links(&side, &["place"], &shim));
+    }
+}
+
+/// Git can know a name with accents under another spelling than the list has,
+/// so it is asked before such a name counts as untracked.
+#[test]
+fn restore_asks_git_about_names_with_accents() {
+    let scope = TempDir::new_exec("restore-accents").expect("scope");
+    let (shim, log) = listing_git(&scope, false);
+    let side = Side::build("restore-accents-home");
+    stage(&side.home, "real.txt", b"real\n");
+    side.track("tracked-\u{e9}", b"base\n");
+    std::fs::remove_file(side.home.join("tracked-\u{e9}")).expect("make room");
+
+    let rels = ["tracked-\u{e9}", "caf\u{e9}", "plain"];
+    assert!(restore_links(&side, &rels, &shim));
+    assert_eq!(skip_flag(&side.home, "tracked-\u{e9}"), "skip");
+    assert_eq!(std::fs::read_to_string(&log).expect("log"), "all\none\n");
+}
