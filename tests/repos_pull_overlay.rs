@@ -1268,11 +1268,12 @@ fn a_rewritten_upstream_is_pulled_beside_an_edit() {
 /// The upstream got other author names in all of its history or in all but the
 /// first commit. A merge there, resolved by hand, is in conflict if it is
 /// replayed. The commit of the user takes back the last one of the upstream, so
-/// its files are those of an older commit.
+/// its files are those of an older commit. If the user then picks that one again,
+/// the new commit also has its date and title.
 #[cfg(unix)]
 #[test]
 fn a_rewritten_upstream_with_merges_is_pulled_beside_an_edit() {
-    for keeps_first in [false, true] {
+    for (keeps_first, picks_again) in [(false, false), (true, false), (false, true)] {
         let fixture = Fixture::new("overlay-rewritten-merges");
         let (origin, repo) = (&fixture.origin, &fixture.overlay);
         let first = git_text(origin, &["rev-parse", "HEAD"]);
@@ -1293,6 +1294,9 @@ fn a_rewritten_upstream_with_merges_is_pulled_beside_an_edit() {
         git(repo, &["pull", "-q", "--ff-only"]);
         git(repo, &["rm", "-q", "home/last.txt"]);
         commit(repo, "mine");
+        if picks_again {
+            git(repo, &["cherry-pick", "HEAD~1"]);
+        }
         put(repo, "home/overlay.txt", "edit\n");
 
         let range = match keeps_first {
@@ -1313,15 +1317,22 @@ fn a_rewritten_upstream_with_merges_is_pulled_beside_an_edit() {
         put_staged(origin, "home/other.txt", "news\n");
         commit(origin, "news");
 
-        let label = format!("keeps_first={keeps_first}");
+        let label = format!("keeps_first={keeps_first} picks_again={picks_again}");
         assert_replayed(&fixture, &label, None);
-        let log = git_text(repo, &["log", "--first-parent", "--format=%s", "-5"]);
-        assert_eq!(log, "mine\nnews\nlast\nmerge\nmain\n", "{label}");
+        let log = git_text(repo, &["log", "--first-parent", "--format=%s", "-6"]);
+        let mine = if picks_again {
+            "last\nmine\n"
+        } else {
+            "mine\n"
+        };
+        let expected = format!("{mine}news\nlast\nmerge\nmain\n");
+        assert!(log.starts_with(&expected), "{label}: {log}");
         let after = files(repo);
         assert_eq!(after["home/line.txt"].1, "both\n", "{label}");
         assert_eq!(after["home/other.txt"].1, "news\n", "{label}");
         assert_eq!(after["home/overlay.txt"].1, "edit\n", "{label}");
-        assert!(!after.contains_key("home/last.txt"), "{label}");
+        let has_last = after.contains_key("home/last.txt");
+        assert_eq!(has_last, picks_again, "{label}");
     }
 }
 

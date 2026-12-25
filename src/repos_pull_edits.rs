@@ -365,9 +365,12 @@ fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Optio
             if !base.is_some_and(|base| is_same_alone(&base)) {
                 // An upstream that was rewritten can have merges of its own.
                 let _ = git(&other, &["rebase", "--abort"]);
+                // Only what the two do not share can be there under another name.
+                let theirs = format!("{head}..{onto}");
                 known = last_known(
-                    &git(&other, &["log", LOG, &onto, "--"])?,
-                    &git(&other, &["log", LOG, "--first-parent", &head, "--"])?,
+                    &git(&other, &["log", LOG, &theirs, "--"])?,
+                    &git(&other, &["log", LOG, &merges, "--"])?,
+                    &git(&other, &["log", LOG, "--first-parent", &merges, "--"])?,
                 )?;
                 if known != head && !is_same_alone(&known) {
                     return None;
@@ -391,17 +394,29 @@ fn replay(prefix: &[OsString], upstream: &str, extra_args: &[OsString]) -> Optio
 /// What [`last_known`] reads: a commit, then its files, author date and title.
 const LOG: &str = "--format=%H %T %at %s";
 
-/// The newest commit of `ours` that is also in `theirs`, although under another
-/// name, because the upstream was rewritten. The files alone do not tell: a
-/// commit of the user that takes one back has the files of an older one.
-fn last_known(theirs: &str, ours: &str) -> Option<String> {
-    let theirs: std::collections::HashSet<&str> = theirs
-        .lines()
-        .filter_map(|line| Some(line.split_once(' ')?.1))
-        .collect();
-    let mut ours = ours.lines().filter_map(|line| line.split_once(' '));
-    ours.find(|(_, what)| theirs.contains(what))
-        .map(|(commit, _)| commit.to_string())
+/// The newest commit of `first_parents`, which are some of `ours`, that is also in
+/// `theirs`, although under another name, because the upstream was rewritten.
+///
+/// The files alone do not tell: a commit of the user that takes one back has the
+/// files of an older one. And one that the user has picked again has the date and
+/// the title too, but then it is in `ours` more often.
+fn last_known(theirs: &str, ours: &str, first_parents: &str) -> Option<String> {
+    let what = |line: &str| line.split_once(' ').map(|(_, what)| what.to_string());
+    let count = |log: &str| {
+        let mut counts = std::collections::HashMap::new();
+        for what in log.lines().filter_map(what) {
+            *counts.entry(what).or_insert(0) += 1;
+        }
+        counts
+    };
+    let (theirs, ours) = (count(theirs), count(ours));
+    let known = first_parents.lines().find(|line| {
+        what(line).is_some_and(|what| {
+            let there = theirs.get(&what).copied().unwrap_or(0);
+            there > 0 && ours.get(&what).copied().unwrap_or(0) <= there
+        })
+    })?;
+    Some(known.split_once(' ')?.0.to_string())
 }
 
 /// `prefix` for Git commands around a replay.
