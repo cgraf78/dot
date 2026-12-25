@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cleanup::Registry;
 use crate::log::Log;
+use crate::pull_reason::{Kept, Reason};
 use crate::repos_base::Base;
 use crate::repos_config::has_upstream;
 use crate::repos_overlays::{DestinationInputs, QuarantineInputs};
@@ -154,27 +155,31 @@ fn is_up_to_date_noise(line: &str) -> bool {
 
 /// `_pull_repo`: run the pull command into a log, back conflicting
 /// untracked files up and retry once on failure, dim the visible
-/// remainder when loud, and remove the log. Returns the pull exit
-/// code. The dim dump goes to `out` (the shell's stdout) and backup
+/// remainder when loud, and remove the log. Fails with the cause that
+/// Git named. The dim dump goes to `out` (the shell's stdout) and backup
 /// warnings to `warnings` (its stderr).
 pub fn pull_repo(
     inputs: &PullRepoInputs<'_>,
     moves: &mut MoveCache,
     out: &mut dyn Write,
     warnings: &mut dyn Write,
-) -> i32 {
+) -> Result<(), Reason> {
     let mut argv: Vec<OsString> = inputs.command.to_vec();
     if inputs.quiet {
         argv.push(OsString::from("--quiet"));
     }
+    let result = |rc: i32, said: &str| match rc {
+        0 => Ok(()),
+        _ => Err(Reason::from_git(said, NO_REBASE)),
+    };
     let Some(log) = logfile_create() else {
-        return run_streaming(&argv);
+        return result(run_streaming(&argv), "");
     };
     let mut rc = run_pull_to_log(&log, &argv);
     if crate::cleanup::received_signal().is_some() {
         let mut cleanup = Registry::new();
         let _ = cleanup.remove_path(&log);
-        return rc;
+        return result(rc, "");
     }
     if rc != 0 {
         let backup = BackupConflictsInputs {
@@ -225,10 +230,30 @@ pub fn pull_repo(
             }
         }
     }
+    // Quiet runs show nothing of it, so this is the last chance to say why.
+    let said = match rc {
+        0 => Vec::new(),
+        _ => std::fs::read(&log).unwrap_or_default(),
+    };
     let mut cleanup = Registry::new();
     let _ = cleanup.remove_path(&log);
-    rc
+    result(rc, &String::from_utf8_lossy(&said))
 }
+
+/// Why a pull failed, where no program said it. The warning beside each failure
+/// tells more; under cron it can be shown once only, while a record needs the
+/// reason every time.
+pub(crate) const NO_FETCH: &str = "the upstream could not be fetched";
+pub(crate) const NO_UPSTREAM: &str = "it has no upstream that can be fetched";
+const NO_REBASE: &str = "git rebase failed without a message";
+pub(crate) const UNABORTED: &str = "a dot rebase is still in progress";
+pub(crate) const REPEATED: &str = "the rebase onto the upstream failed on an earlier run";
+pub(crate) const LOCAL_GENERATION: &str =
+    "the checkout failed validation or changed during the update";
+pub(crate) const CANDIDATE: &str = "the new commit failed validation";
+pub(crate) const FOLDERS: &str = "the folders of updated files could not be read";
+pub(crate) const MOVED: &str = "the checkout changed during the update";
+pub(crate) const NOT_NORMALIZED: &str = "the updated files could not be verified";
 
 /// `-c` override for every rebase and `rebase --abort` dot runs.
 /// Replaying already-committed local commits onto upstream is not a
@@ -774,6 +799,11 @@ impl Unmerged {
         )
     }
 
+    /// The short form of [`Self::describe`] for a record.
+    pub(crate) fn reason(&self) -> String {
+        format!("unmerged paths: {}", self.paths.join(", "))
+    }
+
     /// Whether to print the warning now (once per state under cron;
     /// the status stays failed either way).
     pub(crate) fn warn_now(&self, quiet: bool) -> bool {
@@ -1054,9 +1084,8 @@ pub struct PullBaseOutcome {
     pub rc: i32,
     /// Why a `Skipped` pull skipped (`None` otherwise).
     pub skip: Option<SkipReason>,
-    /// What is wrong with the new commit's config, when that is why a
-    /// `Failed` pull failed.
-    pub config_problem: Option<String>,
+    /// Why a `Failed` pull failed (`None` otherwise).
+    pub reason: Option<Reason>,
 }
 
 /// Why [`pull_base`] skipped, for the verbose status row.
@@ -1149,23 +1178,23 @@ pub fn pull_base(
     out: &mut dyn Write,
     warnings: &mut dyn Write,
 ) -> PullBaseOutcome {
-    let failed = || PullBaseOutcome {
+    let failed = |reason: Reason| PullBaseOutcome {
         status: PullStatus::Failed,
         rc: 1,
         skip: None,
-        config_problem: None,
+        reason: Some(reason),
     };
     let done = |status| PullBaseOutcome {
         status,
         rc: 0,
         skip: None,
-        config_problem: None,
+        reason: None,
     };
     let skipped = |reason| PullBaseOutcome {
         status: PullStatus::Skipped,
         rc: 0,
         skip: Some(reason),
-        config_problem: None,
+        reason: None,
     };
     // A missing topology has no git function to probe, like the
     // shell's failing `_base_git`.
@@ -1186,7 +1215,7 @@ pub fn pull_base(
             );
         }
         if stranded.fails() {
-            return failed();
+            return failed(Reason::new(UNABORTED));
         }
         // A healed checkout is back on its branch: pull it now rather
         // than waiting a cycle. Anything else keeps the skip.
@@ -1217,7 +1246,7 @@ pub fn pull_base(
                     ),
                 );
             }
-            return failed();
+            return failed(Reason::new(unmerged.reason()));
         }
     }
     // With the Repos row hidden (quiet, cron), name the repository above its
@@ -1227,10 +1256,12 @@ pub fn pull_base(
         inputs.log.warn(&mut header, "  dotfiles fetch output:");
     }
     let mut fetch_output = crate::repos_pull_support::HeaderFirst::new(warnings, header);
-    let fetched = prepare_base_upstream(inputs.base, &mut fetch_output, inputs.terminal);
+    let mut kept = Kept::new(&mut fetch_output);
+    let fetched = prepare_base_upstream(inputs.base, &mut kept, inputs.terminal);
     let upstream = match fetched {
         Ok(upstream) => upstream,
-        Err(_) => return failed(),
+        Err(1) => return failed(Reason::new(NO_UPSTREAM)),
+        Err(_) => return failed(Reason::from_git(&kept.text(), NO_FETCH)),
     };
     settle_interrupted(&prefix, &upstream);
     let (accept_status, head_before) = accept_current_generation(
@@ -1244,7 +1275,7 @@ pub fn pull_base(
     match accept_status {
         0 => return done(PullStatus::Current),
         1 => {}
-        _ => return failed(),
+        _ => return failed(Reason::new(LOCAL_GENERATION)),
     }
     if !validate_candidate_tree(
         &prefix,
@@ -1254,7 +1285,7 @@ pub fn pull_base(
         inputs.log,
         warnings,
     ) {
-        return failed();
+        return failed(Reason::new(CANDIDATE));
     }
     if let Some(problem) = candidate_config_problem(&prefix, &upstream, inputs.candidate, warnings)
     {
@@ -1264,10 +1295,7 @@ pub fn pull_base(
                 "  warning: dotfiles stay as they are, because the new config would stop every dot command: {problem}"
             ),
         );
-        return PullBaseOutcome {
-            config_problem: Some(problem),
-            ..failed()
-        };
+        return failed(Reason::new(problem));
     }
     // The snapshot is in-memory `identity\trelative` text, not a temp
     // file: nothing to release, and it must never reach a path API
@@ -1275,10 +1303,10 @@ pub fn pull_base(
     let Some(snapshot) =
         snapshot_updated_path_parents(&prefix, &inputs.base.home, &head_before, &upstream)
     else {
-        return failed();
+        return failed(Reason::new(FOLDERS));
     };
     if !repo_head_is(&prefix, &head_before) {
-        return failed();
+        return failed(Reason::new(MOVED));
     }
     // The prefix carries only the topology flags; `_base_git`
     // supplies the `git` binary itself.
@@ -1317,7 +1345,7 @@ pub fn pull_base(
             warnings,
             &format!("  warning: dotfiles checkout {}", repeated_failure(&prefix)),
         );
-        return failed();
+        return failed(Reason::new(REPEATED));
     }
     if edits.block() {
         if edits.warn_now(inputs.quiet) {
@@ -1331,14 +1359,14 @@ pub fn pull_base(
     edits.prepare(&prefix, &upstream);
     let _links = SuspendedLinks::suspend(inputs, &prefix, edits.target(&upstream));
     rebase.begin();
-    if pull_repo(&repo_inputs, moves, out, warnings) != 0 {
+    if let Err(reason) = pull_repo(&repo_inputs, moves, out, warnings) {
         if !rebase.abort_failed(&prefix) {
             inputs.log.warn(
                 warnings,
                 &format!("  warning: dotfiles checkout {}", unaborted(&prefix)),
             );
         }
-        return failed();
+        return failed(reason);
     }
     rebase.succeeded();
     edits.settle(&prefix);
@@ -1361,7 +1389,7 @@ pub fn pull_base(
                 )
             });
         if !normalized {
-            return failed();
+            return failed(Reason::new(NOT_NORMALIZED));
         }
         status = PullStatus::Changed;
     }

@@ -419,8 +419,19 @@ fn abort_count(root: &Path) -> usize {
 #[test]
 fn pull_base_retries_a_conflict_once_either_side_moves() {
     let side = Side::new("diverged");
-    assert_eq!(run(&side, false, false).0.status, PullStatus::Failed);
+    // A quiet pull hides what Git says, but still tells the reason.
+    let first = run(&side, true, false).0;
+    assert_eq!(first.status, PullStatus::Failed);
+    assert_eq!(
+        first.reason.expect("reason").text,
+        "CONFLICT (content): Merge conflict in base.txt"
+    );
     assert_eq!(abort_count(&side.home), 1);
+    let repeated = run(&side, true, false).0;
+    assert_eq!(
+        repeated.reason.expect("reason").text,
+        "the rebase onto the upstream failed on an earlier run"
+    );
     // A new upstream commit is a new pair: the rebase runs again.
     stage(&side.origin, "later.txt", b"later\n");
     commit(&side.origin, "later");
@@ -818,6 +829,11 @@ fn pull_base_fails_without_pulling_while_the_index_has_unmerged_paths() {
         let (outcome, _stdout, stderr) = run(&side, true, false);
         assert_eq!(outcome.status, PullStatus::Failed);
         assert_eq!(outcome.rc, 1);
+        // Unlike the warning, the reason comes every time.
+        assert_eq!(
+            outcome.reason.expect("reason").text,
+            "unmerged paths: base.txt"
+        );
         assert_eq!(
             String::from_utf8_lossy(&stderr).contains("base.txt"),
             expect_warning,

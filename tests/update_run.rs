@@ -1251,9 +1251,10 @@ fn cron_base_pull_failure_records_fail_and_keeps_success_stamps() {
     let log = std::fs::read_to_string(dot::update_status::update_log_path(&state))
         .expect("cron outcome log");
     let last = log.lines().last().expect("one cron outcome");
-    assert_eq!(
-        last.split(' ').skip(1).collect::<Vec<_>>(),
-        ["fail", "update", "repos:dotfiles"],
+    let (_, outcome) = last.split_once(' ').expect("epoch");
+    // The log keeps Git's reason, because the next clean run removes the record.
+    assert!(
+        outcome.starts_with("fail update repos:dotfiles (fatal: ") && outcome.ends_with(')'),
         "{log}"
     );
     assert_eq!(last_run_fields(&state), ["fail", "cron"]);
@@ -1270,6 +1271,100 @@ fn cron_base_pull_failure_records_fail_and_keeps_success_stamps() {
     assert_eq!(dot::update_status::read_last_success(&state), Some(OLD));
     let converged = dot::update_status::read_last_converged(&state).expect("convergence stamp");
     assert_eq!((converged.at, converged.failing.as_str()), (OLD, ""));
+}
+
+/// Let Git say `words` instead of reaching the remote of `git_dir`: it starts
+/// this program in place of its server and passes on what it says, as it does
+/// with SSH.
+fn refuse_connections(scratch: &Scratch, git_dir: &Path, words: &str) {
+    let transport = scratch.path().join("transport");
+    dot_test_support::install_fixture_executable(
+        &transport,
+        format!("#!/bin/sh\necho '{words}' >&2\nexit 255\n"),
+        0o755,
+    )
+    .expect("transport");
+    let configured = dot_test_support::git()
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["config", "remote.origin.uploadpack"])
+        .arg(&transport)
+        .status()
+        .expect("git config");
+    assert!(configured.success());
+}
+
+#[test]
+fn an_overlay_that_cannot_be_reached_is_named_in_the_row_and_the_log() {
+    let scratch = Scratch::new("update-run-overlay-unreachable").expect("scratch dir");
+    let (overlay_origin, base_origin) = shared_remotes(&scratch);
+    let (home, state) = twin_client(&scratch, "overlay", &overlay_origin, &base_origin);
+    check_update(&["update"], &home, &state);
+    let cause = "ssh: connect to host git.example.com port 22: Connection refused";
+    refuse_connections(&scratch, &home.join(".dotfiles-overlay-0/.git"), cause);
+
+    let loud = dot_env(&["update"], &home, &state, &[]);
+    assert_eq!(loud.status.code(), Some(1), "{loud:?}");
+    let shown = String::from_utf8_lossy(&loud.stdout);
+    assert!(
+        shown.contains("1 repo failed: the remote can't be reached"),
+        "{shown}"
+    );
+    let cron = dot_env(&["update", "--cron"], &home, &state, &[]);
+    assert_eq!(cron.status.code(), Some(1), "{cron:?}");
+    let log = std::fs::read_to_string(dot::update_status::update_log_path(&state))
+        .expect("cron outcome log");
+    let expected = format!("fail update repos:overlay-0 (the remote can't be reached: {cause})\n");
+    assert!(log.ends_with(&expected), "{log}");
+}
+
+#[test]
+fn an_unreachable_remote_is_named_in_the_row_the_records_and_doctor() {
+    let scratch = Scratch::new("update-run-unreachable").expect("scratch dir");
+    let (overlay_origin, base_origin) = shared_remotes(&scratch);
+    let (home, state) = twin_client(&scratch, "unreachable", &overlay_origin, &base_origin);
+    check_update(&["update"], &home, &state);
+    let cause = "ssh: Could not resolve hostname github.com: Name or service not known";
+    refuse_connections(&scratch, &home.join(".dotfiles"), cause);
+
+    let plain = "GitHub can't be reached";
+    let loud = dot_env(&["update"], &home, &state, &[]);
+    assert_eq!(loud.status.code(), Some(1), "{loud:?}");
+    let shown =
+        String::from_utf8_lossy(&loud.stdout).into_owned() + &String::from_utf8_lossy(&loud.stderr);
+    assert!(
+        shown.contains(&format!("1 repo failed: {plain}")),
+        "{shown}"
+    );
+    assert!(shown.contains(cause), "{shown}");
+
+    // Every scheduled run says it again.
+    for _ in 0..2 {
+        let cron = dot_env(&["update", "--cron"], &home, &state, &[]);
+        assert_eq!(cron.status.code(), Some(1), "{cron:?}");
+    }
+    let log = std::fs::read_to_string(dot::update_status::update_log_path(&state))
+        .expect("cron outcome log");
+    let expected = format!("fail update repos:dotfiles ({plain}: {cause})");
+    let outcomes: Vec<&str> = log
+        .lines()
+        .rev()
+        .take(2)
+        .filter_map(|line| line.split_once(' '))
+        .map(|(_, outcome)| outcome)
+        .collect();
+    assert_eq!(outcomes, [expected.as_str(), expected.as_str()], "{log}");
+    let failure = dot::update_status::read_last_failure(&state).expect("failure cause");
+    assert_eq!(
+        failure.items[0].detail,
+        format!("pull failed: {plain}: {cause}")
+    );
+    let doctor = dot_env(&["doctor"], &home, &state, &[]);
+    assert!(
+        String::from_utf8_lossy(&doctor.stdout)
+            .contains(&format!("repos: dotfiles (pull failed: {plain}: ")),
+        "{doctor:?}"
+    );
 }
 
 /// Run the native binary on a fresh pseudo-terminal as its controlling,

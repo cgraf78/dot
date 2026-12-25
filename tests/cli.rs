@@ -2609,7 +2609,11 @@ fn update_leaves_a_config_that_would_stop_every_command_upstream() {
             stderr.contains("the new config would stop every dot command: dot: config: shdeps_update_policy must be pinned or latest, found: sometimes"),
             "run {run}: {stderr}"
         );
-        assert_eq!(outcome, "fail update repos:dotfiles", "run {run}");
+        assert_eq!(
+            outcome,
+            "fail update repos:dotfiles (dot: config: shdeps_update_policy must be pinned or latest, found: sometimes)",
+            "run {run}"
+        );
         assert_eq!(pulled(), "version=1\n", "run {run}");
     }
     // `dot doctor` reads the reason from here.
@@ -2769,7 +2773,13 @@ fn update_warns_about_a_pulled_typo_even_when_overlay_sync_then_fails() {
         ),
         "{stderr}"
     );
-    assert_eq!(outcome, "fail update repos:missing, config:defualt_profile");
+    // The cause in the parentheses is worded by Git.
+    assert!(
+        outcome.starts_with("fail update repos:missing (")
+            && outcome.contains("/nonexistent/dot-test-missing-overlay.git")
+            && outcome.ends_with("), config:defualt_profile"),
+        "{outcome}"
+    );
 }
 
 /// Two filesystem-backed overlays for profile scenarios, outside `$HOME`.

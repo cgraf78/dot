@@ -247,7 +247,10 @@ Every `dot update --cron` run records its outcome under
   items as `<stage>:<name>`, one per stage first, for example `1790000000
   degraded update tools:watchexec/watchexec` or `1790000000 fail update
   repos:overlays`, so a failure stays traceable after a later run replaces or
-  removes `update.last-failure`. A stage that recorded no item stands alone
+  removes `update.last-failure`. A repository that failed to pull is followed by
+  the cause in parentheses, in the words of Git or Dot: `1790000000 fail update
+  repos:dotfiles (GitHub can't be reached: Could not resolve host:
+  github.com)`. A stage that recorded no item stands alone
   (`tools`); before Dot named items there, a `degraded` line held only stages
   (`tools,prune`). A run in which `Tools`
   updates Dot itself writes two lines, one per revision.
@@ -273,7 +276,8 @@ detail, a merge-hook key and the last line of its output, a pre-sync
 extension (`pre-sync <name>` under `repos`) and its failure note, if any, a
 hook's `cleanup incomplete: …` detail when it otherwise succeeded but left a
 process running (see [extensions](extensions.md)), a repository that
-failed to pull, a file whose local edits skipped a cron run, or the stage's
+failed to pull and why (Git's line that names the cause, or Dot's own reason), a
+file whose local edits skipped a cron run, or the stage's
 own reason (for example Shdeps' last stderr line when it stopped before
 reporting any item). At most five items per stage are kept, followed by
 `more<TAB><stage><TAB><count>`; fields have URL credentials redacted, are

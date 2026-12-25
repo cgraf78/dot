@@ -67,16 +67,21 @@ pub fn repo_stage_finish(stage: &mut Stage, inputs: &RepoStageFinish<'_>) -> Vec
     if skipped != 0 {
         parts.push(part(skipped, b"skipped"));
     }
+    if let Some(reason) = inputs.reason.filter(|reason| forced && !reason.is_empty()) {
+        if failed == 0 {
+            // The counts all read fine, which is what made `failed  1 repo
+            // current` confusing.
+            parts = vec![reason.to_vec()];
+        } else {
+            // First, because a terminal cuts a long row at its end.
+            parts.retain(|text| !text.ends_with(b" failed"));
+            let mut why = part(failed, b"failed: ");
+            why.extend_from_slice(reason);
+            parts.insert(0, why);
+        }
+    }
     let fields: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-    // With no failed repository the reason replaces the counts: they all
-    // read fine, which is what made `failed  1 repo current` confusing.
-    let summary = match inputs
-        .reason
-        .filter(|reason| forced && failed == 0 && !reason.is_empty())
-    {
-        Some(reason) => reason.to_vec(),
-        None => join_comma(&fields),
-    };
+    let summary = join_comma(&fields);
     let mut output = stage.finish(status, &summary, crate::update_engine::now_secs());
     if arith_value(inputs.verbose.unwrap_or("0")) == Some(0) {
         for item in inputs.changed_items.split(|byte| *byte == b'\n') {

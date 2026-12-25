@@ -249,7 +249,7 @@ fn repository_stage_renders_all_statuses_counts_and_notes() {
 fn forced_repository_failure_reports_its_reason() {
     // A coordinator failure with no failed repository used to read
     // `failed  1 repo current`; the reason now says what failed.
-    let finish = |forced: &str, reason: Option<&[u8]>| {
+    let finish_with = |forced: &str, failed: &str, reason: Option<&[u8]>| {
         let mut stage = Stage::begin(
             dot::progress_ui::Palette::empty(),
             "4",
@@ -266,7 +266,7 @@ fn forced_repository_failure_reports_its_reason() {
                 forced_failure: Some(forced),
                 agg_current: Some("1"),
                 agg_changed: Some("0"),
-                agg_failed: Some("0"),
+                agg_failed: Some(failed),
                 agg_skipped: Some("0"),
                 changed_items: b"",
                 verbose: None,
@@ -275,6 +275,7 @@ fn forced_repository_failure_reports_its_reason() {
         );
         String::from_utf8(output).unwrap()
     };
+    let finish = |forced: &str, reason: Option<&[u8]>| finish_with(forced, "0", reason);
     let failed = finish("1", Some(b"overlay bad: invalid descriptor"));
     assert!(
         failed.contains("failed   overlay bad: invalid descriptor "),
@@ -282,4 +283,15 @@ fn forced_repository_failure_reports_its_reason() {
     );
     // A reason never decorates a run that did not fail.
     assert!(finish("0", Some(b"ignored")).contains("ok       1 repo current"));
+    // Beside a failed repository it follows its count, and both come first.
+    let failed = finish_with("1", "2", Some(b"no way"));
+    assert!(
+        failed.contains("failed   2 repos failed: no way, 1 repo current"),
+        "{failed:?}"
+    );
+    let unexplained = finish_with("1", "2", None);
+    assert!(
+        unexplained.contains("failed   1 repo current, 2 repos failed"),
+        "{unexplained:?}"
+    );
 }

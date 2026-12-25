@@ -147,6 +147,9 @@ pub const STAGE_UPDATE: &str = "update";
 /// See [`STAGE_REPOS`].
 pub const STAGE_PROVIDER: &str = "provider";
 
+/// Largest cause of a failed pull in an `update.log` line.
+const LOG_REASON_MAX_BYTES: usize = 120;
+
 /// Items kept per stage in `update.last-failure`; the rest are counted.
 pub const MAX_FAILURE_ITEMS_PER_STAGE: usize = 5;
 
@@ -247,6 +250,9 @@ impl LastRun {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Failures {
     items: Vec<FailureItem>,
+    /// The causes of failed pulls that [`Failures::log_detail`] may name, by
+    /// the name of the repository.
+    pull_reasons: std::collections::BTreeMap<String, String>,
 }
 
 /// One failing item: its stage, what failed (a package, a hook key, a
@@ -278,6 +284,19 @@ impl Failures {
         });
     }
 
+    /// Record that the pull of repository `name` failed, with its cause in the
+    /// words of Git or Dot, if known.
+    pub fn push_pull(&mut self, name: &str, reason: Option<&str>) {
+        let Some(reason) = reason else {
+            return self.push(STAGE_REPOS, name, "pull failed");
+        };
+        self.push(STAGE_REPOS, name, &format!("pull failed: {reason}"));
+        self.pull_reasons.insert(
+            record_field(name, FAILURE_NAME_MAX_BYTES),
+            record_field(reason, LOG_REASON_MAX_BYTES),
+        );
+    }
+
     /// Whether nothing was recorded.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
@@ -299,8 +318,9 @@ impl Failures {
     ///
     /// The log outlives `update.last-failure`, which the
     /// next clean run removes, so a failure that fixed itself can still be
-    /// traced to what failed. Item details stay out: they can hold a line of
-    /// hook or provider output, which must not outlive the problem.
+    /// traced to what failed. A failed pull also tells why, in parentheses:
+    /// most of them fix themselves. Other details stay out: they can hold a
+    /// line of hook or provider output, which must not outlive the problem.
     pub fn log_detail(&self) -> String {
         // One item per stage goes first, so many failures in one stage cannot
         // push another stage's, perhaps the one that failed the run, off the
@@ -318,7 +338,12 @@ impl Failures {
             let cause = if item.name.is_empty() {
                 item.stage.clone()
             } else {
-                format!("{}:{}", item.stage, item.name)
+                let reason = self
+                    .pull_reasons
+                    .get(&item.name)
+                    .filter(|_| item.stage == STAGE_REPOS)
+                    .map_or_else(String::new, |reason| format!(" ({reason})"));
+                format!("{}:{}{reason}", item.stage, item.name)
             };
             if !causes.contains(&cause) {
                 causes.push(cause);
