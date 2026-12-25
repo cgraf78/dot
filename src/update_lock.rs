@@ -24,7 +24,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::errors::{Error, Result};
 use crate::log::Log;
@@ -556,18 +556,56 @@ fn write_owner(lock_dir: &Path, start: &str) -> Result<Option<String>> {
         let _ = std::fs::remove_file(&path);
         return Err(failed(source));
     }
-    Ok(holds(lock_dir, &owner).then_some(owner.token))
+    let current = settled_owner(lock_dir, CLAIM_PATIENCE);
+    Ok((current.as_ref() == Some(&owner)).then_some(owner.token))
 }
 
 fn fill_owner(mut file: std::fs::File, owner: &Owner) -> std::io::Result<()> {
     std::io::Write::write_all(&mut file, format_owner(owner).as_bytes())
 }
 
-/// Whether the lock names `owner`. A run that stood still for seconds before it
-/// filled its record, on a host that slept for example, has lost the lock:
-/// another one took the empty record for a damaged one.
-fn holds(lock_dir: &Path, owner: &Owner) -> bool {
-    read_record(&owner_file(lock_dir)).as_ref() == Some(owner)
+/// How long to wait for a record that another run is looking at. That takes two
+/// renames and a read.
+const CLAIM_PATIENCE: Duration = Duration::from_secs(1);
+
+/// The owner that the lock names, for a run that has just written or still
+/// holds the record.
+///
+/// Another run that found an older owner dead takes the record away for a
+/// moment, sees that it is not the one it judged, and puts it back
+/// ([`claim_judged`]). A run that took the gap for a lost lock would give up
+/// while its record comes back, and then nobody has the lock.
+///
+/// The record can also be gone for good or name another run: a run that stood
+/// still for seconds before it filled its record, on a host that slept for
+/// example, has lost the lock, because another one took the empty record for a
+/// damaged one.
+fn settled_owner(lock_dir: &Path, patience: Duration) -> Option<Owner> {
+    let path = owner_file(lock_dir);
+    let deadline = Instant::now() + patience;
+    loop {
+        let missing = match std::fs::read_to_string(&path) {
+            Ok(text) => return parse_owner(&text),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        if !missing || !lock_dir.exists() || Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Whether everything in the lock directory belongs to other runs of Dot.
+fn holds_only_lock_files(lock_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(lock_dir) else {
+        // The other run is done with it already.
+        return !lock_dir.exists();
+    };
+    entries.flatten().all(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name == OWNER_FILE_NAME || name == GUARD_DIR_NAME || name.starts_with(CLAIM_PREFIX)
+    })
 }
 
 /// Take a lock directory that has no owner record, or `None` when another run
@@ -611,19 +649,12 @@ impl LockGuard {
     /// Verified release: re-read the owner and only remove when pid and
     /// token still match this guard (shell `_dot_update_lock_release`).
     /// Removal failures warn through `log` into `warn_sink`.
-    /// Returns true when the lock was removed.
+    /// Returns true when this run held the lock and has let go of it, also when
+    /// another one has taken the directory over since. An unknown file that
+    /// keeps the directory counts as a failure, although the record is gone.
     pub fn release(mut self, log: &Log, warn_sink: &mut dyn std::io::Write) -> bool {
-        let removed = match read_owner(&self.lock_dir) {
-            Some(owner)
-                if owner.pid == self.pid
-                    && owner.token == self.token
-                    && std::fs::remove_file(owner_file(&self.lock_dir)).is_ok() =>
-            {
-                std::fs::remove_dir(&self.lock_dir).is_ok()
-            }
-            _ => false,
-        };
-        if !removed {
+        let released = self.give_up(CLAIM_PATIENCE);
+        if !released {
             log.warn(
                 warn_sink,
                 &format!(
@@ -633,7 +664,33 @@ impl LockGuard {
             );
         }
         self.released = true;
-        removed
+        released
+    }
+
+    /// Remove this guard's record and the lock directory.
+    fn give_up(&self, patience: Duration) -> bool {
+        loop {
+            match settled_owner(&self.lock_dir, patience) {
+                Some(found) if found.pid == self.pid && found.token == self.token => {}
+                _ => return false,
+            }
+            match std::fs::remove_file(owner_file(&self.lock_dir)) {
+                Ok(()) => break,
+                // Taken away since it was read.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return false,
+            }
+        }
+        // The record was the lock. From here on another run can take the
+        // directory over, and can even have finished with it already.
+        match std::fs::remove_dir(&self.lock_dir) {
+            Ok(()) => true,
+            Err(error) => match error.kind() {
+                std::io::ErrorKind::NotFound => true,
+                std::io::ErrorKind::DirectoryNotEmpty => holds_only_lock_files(&self.lock_dir),
+                _ => false,
+            },
+        }
     }
 
     /// Whether the lock file still names this guard's token.
@@ -1216,7 +1273,7 @@ mod tests {
         age(&lock_dir);
         let guard = acquire(state.path(), false, &test_log(), None, &mut Vec::new()).unwrap();
         fill_owner(file, &slow).unwrap();
-        assert!(!holds(&lock_dir, &slow));
+        assert_ne!(read_owner(&lock_dir), Some(slow));
         assert!(guard.is_current());
     }
 
@@ -1239,6 +1296,74 @@ mod tests {
     #[test]
     fn an_old_lock_without_a_record_goes_to_one_run_only() {
         contend(|lock_dir, _| age(lock_dir));
+    }
+
+    #[test]
+    fn a_release_succeeds_when_another_run_uses_the_directory() {
+        // What can lie there when the directory is removed, and whether that
+        // counts as released.
+        for (name, expected) in [("owner.reclaim.1.2.3", true), ("foreign", false)] {
+            let state = dot_test_support::TempDir::new("lock-moved-in").unwrap();
+            let guard = acquire(state.path(), false, &test_log(), None, &mut Vec::new()).unwrap();
+            let other = guard.lock_dir().join(name);
+            std::fs::write(&other, b"").unwrap();
+            let mut sink = Vec::new();
+            assert_eq!(guard.release(&test_log(), &mut sink), expected, "{name}");
+            assert_eq!(sink.is_empty(), expected, "{name}");
+            assert!(other.exists());
+            assert!(!other.with_file_name(OWNER_FILE_NAME).exists());
+        }
+    }
+
+    /// Take the record of `lock_dir` away for a moment, as a run does that
+    /// judged an older owner, while `run` works.
+    fn while_looked_at<T>(lock_dir: &Path, run: impl FnOnce() -> T) -> T {
+        let claim = claim_file(&owner_file(lock_dir)).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                std::fs::rename(&claim, owner_file(lock_dir)).unwrap();
+            });
+            run()
+        })
+    }
+
+    #[test]
+    fn a_record_that_another_run_looks_at_is_awaited() {
+        let patience = Duration::from_secs(60);
+        let state = dot_test_support::TempDir::new("lock-looked-at").unwrap();
+        let guard = acquire(state.path(), false, &test_log(), None, &mut Vec::new()).unwrap();
+        let lock_dir = guard.lock_dir().to_path_buf();
+        // A run that has just written its record has the lock.
+        let owner = while_looked_at(&lock_dir, || settled_owner(&lock_dir, patience));
+        assert_eq!(owner.map(|owner| owner.token), Some(guard.token.clone()));
+        // A run that ends lets go of it.
+        assert!(while_looked_at(&lock_dir, || guard.give_up(patience)));
+        assert!(!lock_dir.exists());
+    }
+
+    #[test]
+    fn a_damaged_or_vanished_lock_is_not_awaited() {
+        let patience = Duration::from_secs(60);
+        let started = Instant::now();
+        let root = dot_test_support::TempDir::new("lock-gone").unwrap();
+        assert_eq!(settled_owner(&root.path().join("lock"), patience), None);
+        std::fs::write(owner_file(root.path()), "pid").unwrap();
+        assert_eq!(settled_owner(root.path(), patience), None);
+        assert!(started.elapsed() < patience / 2);
+    }
+
+    #[test]
+    fn a_release_leaves_the_lock_of_another_run_alone() {
+        let state = dot_test_support::TempDir::new("lock-of-another").unwrap();
+        let guard = acquire(state.path(), false, &test_log(), None, &mut Vec::new()).unwrap();
+        let lock_dir = guard.lock_dir().to_path_buf();
+        let other = record(1, "other");
+        std::fs::write(owner_file(&lock_dir), format_owner(&other)).unwrap();
+        let mut sink = Vec::new();
+        assert!(!guard.release(&test_log(), &mut sink));
+        assert!(String::from_utf8_lossy(&sink).contains("unable to remove"));
+        assert_eq!(read_owner(&lock_dir), Some(other));
     }
 
     /// Several runs want a lock that `abandon` made look left behind.
@@ -1267,7 +1392,11 @@ mod tests {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                         assert!(guard.is_current(), "the lock was taken from its holder");
                         holding.fetch_sub(1, Ordering::SeqCst);
-                        assert!(guard.release(&test_log(), &mut sink));
+                        assert!(
+                            guard.release(&test_log(), &mut sink),
+                            "{}",
+                            String::from_utf8_lossy(&sink)
+                        );
                     });
                 }
             });
