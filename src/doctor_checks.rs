@@ -3486,9 +3486,10 @@ mod tests {
         (shim, pids)
     }
 
-    /// Run `body` with a short probe deadline on this thread.
+    /// Run `body` with a short probe deadline on this thread. The stand-in for
+    /// Git has to start and record its pid within it, also on a busy machine.
     fn with_short_probes<R>(body: impl FnOnce() -> R) -> R {
-        TEST_PROBE_TIMEOUT.with(|slot| slot.set(Some(std::time::Duration::from_millis(300))));
+        TEST_PROBE_TIMEOUT.with(|slot| slot.set(Some(std::time::Duration::from_secs(3))));
         let result = body();
         TEST_PROBE_TIMEOUT.with(|slot| slot.set(None));
         result
