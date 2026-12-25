@@ -12,12 +12,21 @@ use dot_test_support::publish_fixture_script;
 const PARTS: [&str; 2] = ["git-heavy", "rest"];
 
 fn cargo_part(cargo: &Path, arguments: &[&str]) -> Output {
-    Command::new("bash")
+    // One number of threads for the tests of the script itself, whatever the
+    // caller and the platform use.
+    cargo_part_with(cargo, arguments, |command| {
+        command.env("RUST_TEST_THREADS", "2");
+    })
+}
+
+fn cargo_part_with(cargo: &Path, arguments: &[&str], prepare: impl FnOnce(&mut Command)) -> Output {
+    let mut command = Command::new("bash");
+    command
         .arg("tests/cargo-part")
         .args(arguments)
-        .env("CARGO", cargo)
-        .output()
-        .expect("start tests/cargo-part")
+        .env("CARGO", cargo);
+    prepare(&mut command);
+    command.output().expect("start tests/cargo-part")
 }
 
 /// A stand-in for Cargo that writes down how it is started and runs no test.
@@ -36,6 +45,7 @@ impl Stub {
         let body = format!(
             "here=${{0%/*}}\nif [ \"$1\" = metadata ]; then\n  {metadata}\n  exit\nfi\n\
              printf '%s\\n' \"$*\" >>\"$here/log\"\n\
+             echo \"${{RUST_TEST_THREADS:--}}\" >>\"$here/threads\"\n\
              for argument; do [ \"$argument\" != '{failing}' ] || exit 7; done\n"
         );
         publish_fixture_script(&stub.cargo(), &body).unwrap();
@@ -142,7 +152,7 @@ fn each_part_starts_its_own_targets_and_the_doc_tests_come_last() {
     assert!(cargo_part(&stub.cargo(), &["rest"]).status.success());
     assert_eq!(
         stub.runs(),
-        "test --locked --lib --bin dot --test a_new_file\ntest --locked --doc\n"
+        "test --locked --lib --bin dot\ntest --locked --test a_new_file\ntest --locked --doc\n"
     );
 }
 
@@ -190,4 +200,36 @@ fn an_unknown_part_is_an_error() {
         assert_eq!(output.status.code(), Some(2), "{arguments:?}");
     }
     assert_eq!(stub.runs(), "");
+}
+
+#[test]
+fn only_the_test_files_get_more_threads_and_only_on_macos() {
+    for (system, given, expected) in [
+        ("Darwin", None, ["-", "6"]),
+        ("Darwin", Some("1"), ["1", "1"]),
+        ("Linux", None, ["-", "-"]),
+    ] {
+        let stub = Stub::reporting("threads", &with(("test", "a_new_file")), "none");
+        let log = stub.directory.join("threads");
+        let body = format!("echo {system}\n");
+        publish_fixture_script(&stub.directory.join("uname"), &body).unwrap();
+        // Written by the stand-in for Cargo, next to its list of runs.
+        let mut path = stub.directory.clone().into_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap());
+        for part in PARTS {
+            let output = cargo_part_with(&stub.cargo(), &[part], |command| {
+                command.env("PATH", &path).env_remove("RUST_TEST_THREADS");
+                if let Some(threads) = given {
+                    command.env("RUST_TEST_THREADS", threads);
+                }
+            });
+            assert!(output.status.success(), "{system} {part}");
+        }
+        let seen = fs::read_to_string(&log).unwrap();
+        let threads: Vec<_> = seen.lines().collect();
+        let [units, files] = expected;
+        // git-heavy: files. rest: units, files, documentation.
+        assert_eq!(threads, [files, units, files, units], "{system} {given:?}");
+    }
 }
