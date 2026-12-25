@@ -167,6 +167,10 @@ declared for the host) by running `shdeps prune -y` itself. Set
   yourself.
 - `always`: every `dot update` and `dot pull` prunes.
 
+`--force` concerns the update itself. The prune after it uses what the `Tools`
+stage has just asked, and `shdeps_force` is false in the uninstall hooks that it
+runs. Export `SHDEPS_FORCE=1` to force the prune too.
+
 For example, a plain cron entry of `dot update --cron` prunes on every
 unattended run. `dot init` ignores the variable. Any other value prints a
 warning and reads as `never`, so a misspelled value also turns off the default
