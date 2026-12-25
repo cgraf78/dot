@@ -53,7 +53,8 @@ in_git_heavy() {
   return 1
 }
 
-selected=()
+units=()
+files=()
 found=0
 doctests=0
 while read -r kind name; do
@@ -65,16 +66,16 @@ while read -r kind name; do
       else
         [[ $part == rest ]] || continue
       fi
-      selected+=(--test "$name")
+      files+=(--test "$name")
       ;;
     lib)
       [[ $part == rest ]] || continue
-      selected+=(--lib)
+      units+=(--lib)
       doctests=1
       ;;
     bin)
       [[ $part == rest ]] || continue
-      selected+=(--bin "$name")
+      units+=(--bin "$name")
       ;;
     # Fail rather than leave out what this script does not know how to start.
     *) die "no part runs targets of kind $kind: $name" ;;
@@ -82,7 +83,20 @@ while read -r kind name; do
 done <<<"$targets"
 [[ $found -eq ${#git_heavy[@]} ]] || die 'a file named in git_heavy is not a test of this package'
 
-"$cargo" test --locked "${selected[@]}"
+if [[ ${#units[@]} -gt 0 ]]; then
+  "$cargo" test --locked "${units[@]}"
+fi
+if [[ ${#files[@]} -gt 0 ]]; then
+  # On macOS these tests spend most of their time waiting for processes, so one
+  # per core leaves the cores idle: with twice as many the git-heavy part takes
+  # about 40 percent less time. The unit tests above do use the cores. Linux
+  # keeps Cargo's default; its jobs do not decide how long a pull request waits.
+  threads=${RUST_TEST_THREADS:-}
+  if [[ -z $threads && $(uname -s) == Darwin ]]; then
+    threads=6
+  fi
+  env ${threads:+"RUST_TEST_THREADS=$threads"} "$cargo" test --locked "${files[@]}"
+fi
 # Cargo accepts `--doc` only on its own, and runs it last as well.
 if [[ $doctests -eq 1 ]]; then
   "$cargo" test --locked --doc
