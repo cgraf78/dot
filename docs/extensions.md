@@ -220,6 +220,13 @@ merge() {
 }
 ```
 
+A normal `dot update` drops the output of a merge hook that succeeds, except
+its warnings: each `dot_hook_warn` becomes one line, `warning: NAME: TEXT`, also
+where the hook redirects its own stderr. `--quiet` and `--cron` runs leave these
+lines out, and `--verbose` shows the whole output instead. So warn only about
+something the reader can act on, and use `dot_hook_log` for a state that is
+normal on that machine; otherwise the line comes back with every update.
+
 `dot_json_layer LABEL SOURCE DESTINATION FILTER` treats parser/merge rejection as
 a handled warning and leaves or rebuilds the destination according to the
 documented generated-config recovery policy; allocation or publication failure

@@ -28,4 +28,4 @@ dot_tool_present	COMMAND_OR_PATH	0 present; 1 absent; 2 invalid arguments	checks
 dot_hook_platform_match	FILTER	0 matched; 1 unmatched; 2 invalid arguments	matches the current normalized platform against the generic include/exclude filter grammar
 dot_hook_host_match	FILTER	0 matched; 1 unmatched; 2 invalid arguments	matches the lowercase current host against the generic include/exclude filter grammar
 dot_hook_log	TEXT...	0 success	prints unless quiet mode is active
-dot_hook_warn	TEXT...	0 success	prints a warning to stderr
+dot_hook_warn	TEXT...	0 success	prints a warning to stderr; a normal update shows the warnings of a merge hook that succeeds

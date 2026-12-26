@@ -107,6 +107,12 @@ unset -f merge prepare deactivate doctor 2>/dev/null || true
 # path keeps an extension's own `result` variable out of it.
 _dot_hook_failure_file=$result.failure
 readonly _dot_hook_failure_file
+# Where `_warn` also files a merge hook's warnings, so that an update can show
+# them when the hook succeeds (`merges::warnings_path`). The other phases need
+# no file: pre-sync keeps stderr apart, and nothing reads one for the rest.
+_dot_hook_warnings_file=
+[[ $mode != merge ]] || _dot_hook_warnings_file=$result.warnings
+readonly _dot_hook_warnings_file
 _dot_hook_phase=load
 _dot_hook_failure=()
 _dot_hook_return_note=()
