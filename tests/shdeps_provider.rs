@@ -2076,6 +2076,17 @@ fn spawn_on_pty(mut command: Command) -> (TestSessionChild, File) {
         "openpty failed: {}",
         std::io::Error::last_os_error()
     );
+    // openpty has no close-on-exec variant. Without the flag, a child that a
+    // parallel test starts now inherits the slave, and the master reads no end
+    // of file until that child exits.
+    for fd in [master_fd, slave_fd] {
+        // SAFETY: fcntl only sets a flag on these valid descriptors.
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0,
+            "set PTY close-on-exec failed"
+        );
+    }
     // SAFETY: openpty returned two newly owned descriptors above.
     let master = unsafe { File::from_raw_fd(master_fd) };
     // SAFETY: same ownership transfer for the slave descriptor.
