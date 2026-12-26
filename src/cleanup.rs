@@ -4802,6 +4802,38 @@ pub(crate) fn unpinned_survivors(error: &std::io::Error) -> Option<&UnpinnedSurv
     error.get_ref()?.downcast_ref()
 }
 
+/// Teardown failed because a process outside the session still holds the
+/// lease that the session's programs inherit. It started inside the session
+/// and moved out of it, so nothing here can tell which process it is.
+#[derive(Debug)]
+struct LeaseStillOpen;
+
+impl std::fmt::Display for LeaseStillOpen {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("owned subprocess lease remained open after bounded cleanup")
+    }
+}
+
+impl std::error::Error for LeaseStillOpen {}
+
+/// Why waiting for the end of the lease failed: usually it is still open, but
+/// reading it can also go wrong, which says nothing about a process.
+pub(crate) fn lease_failure(error: &std::io::Error) -> std::io::Error {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        std::io::Error::other(LeaseStillOpen)
+    } else {
+        std::io::Error::other(format!("cannot read the owned subprocess lease: {error}"))
+    }
+}
+
+/// Whether teardown failed because a process that left the session still holds
+/// its lease.
+pub(crate) fn lease_still_open(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<LeaseStillOpen>())
+}
+
 /// Record the reaped leader's status on an unpinned-survivor refusal, so a
 /// caller can tell "the command succeeded but left a helper" from "the
 /// command failed". Any other error passes through untouched.
@@ -4909,13 +4941,16 @@ fn display_process_name(raw: &[u8]) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// Teardown evidence of a session whose caller has no better place for it.
+fn print_teardown_failure(error: &std::io::Error) {
+    eprintln!("{TEARDOWN_FAILURE_PREFIX}: {error:?}");
+}
+
 fn end_after_cleanup(
     cleanup: std::io::Result<std::process::ExitStatus>,
     completed: SessionEnd,
 ) -> SessionEnd {
-    end_after_cleanup_reported(cleanup, completed, &mut |error| {
-        eprintln!("{TEARDOWN_FAILURE_PREFIX}: {error:?}");
-    })
+    end_after_cleanup_reported(cleanup, completed, &mut print_teardown_failure)
 }
 
 fn end_after_cleanup_reported(
@@ -4933,15 +4968,20 @@ fn end_after_cleanup_reported(
     }
 }
 
+#[cfg(test)]
 fn decide_after_cleanup(
     cleanup: std::io::Result<std::process::ExitStatus>,
     deadline: Option<Instant>,
     deferred_error: Option<std::io::Error>,
     completed: impl FnOnce(std::process::ExitStatus) -> SessionEnd,
 ) -> std::io::Result<SessionEnd> {
-    decide_after_cleanup_reported(cleanup, deadline, deferred_error, completed, &mut |error| {
-        eprintln!("{TEARDOWN_FAILURE_PREFIX}: {error:?}");
-    })
+    decide_after_cleanup_reported(
+        cleanup,
+        deadline,
+        deferred_error,
+        completed,
+        &mut print_teardown_failure,
+    )
 }
 
 fn decide_after_cleanup_reported(
@@ -5009,7 +5049,25 @@ pub(crate) fn supervise_session(
     deadline: Option<Instant>,
     tick: impl FnMut(bool) -> std::io::Result<()>,
 ) -> std::io::Result<SessionEnd> {
-    supervise_session_with_completion(command, deadline, tick, || true, LingerPolicy::Strict)
+    supervise_session_reported(command, deadline, tick, &mut print_teardown_failure)
+}
+
+/// [`supervise_session`], with the reason for an incomplete teardown handed to
+/// `report` instead of stderr, for callers that explain it themselves.
+pub(crate) fn supervise_session_reported(
+    command: Command,
+    deadline: Option<Instant>,
+    tick: impl FnMut(bool) -> std::io::Result<()>,
+    report: &mut dyn FnMut(&std::io::Error),
+) -> std::io::Result<SessionEnd> {
+    supervise_session_with_completion(
+        command,
+        deadline,
+        tick,
+        || true,
+        LingerPolicy::Strict,
+        report,
+    )
 }
 
 /// Run one command like [`supervise_session`], but detach lingering
@@ -5020,7 +5078,14 @@ pub(crate) fn supervise_session_detached(
     deadline: Option<Instant>,
     tick: impl FnMut(bool) -> std::io::Result<()>,
 ) -> std::io::Result<SessionEnd> {
-    supervise_session_with_completion(command, deadline, tick, || true, LingerPolicy::Detach)
+    supervise_session_with_completion(
+        command,
+        deadline,
+        tick,
+        || true,
+        LingerPolicy::Detach,
+        &mut print_teardown_failure,
+    )
 }
 
 fn supervise_session_with_completion(
@@ -5029,6 +5094,7 @@ fn supervise_session_with_completion(
     mut tick: impl FnMut(bool) -> std::io::Result<()>,
     mut completion_proven: impl FnMut() -> bool,
     linger: LingerPolicy,
+    report: &mut dyn FnMut(&std::io::Error),
 ) -> std::io::Result<SessionEnd> {
     let mut child = match spawn_owned_session(command)? {
         OwnedLaunch::Live(child) => child,
@@ -5044,41 +5110,55 @@ fn supervise_session_with_completion(
         if let Some(signal) = received_signal() {
             let stopped = child.stop_with_tick_outcome(libc::SIGTERM, false, &mut || tick(false));
             let _ = tick(true);
-            return Ok(end_after_cleanup(
+            return Ok(end_after_cleanup_reported(
                 stopped.status,
                 SessionEnd::Interrupted(signal),
+                report,
             ));
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let stopped = child.stop_with_tick_outcome(libc::SIGTERM, false, &mut || tick(false));
             let deferred_error = stopped.tick_error.or_else(|| tick(true).err());
-            return decide_after_cleanup(stopped.status, deadline, deferred_error, |_| {
-                SessionEnd::TimedOut
-            });
+            return decide_after_cleanup_reported(
+                stopped.status,
+                deadline,
+                deferred_error,
+                |_| SessionEnd::TimedOut,
+                report,
+            );
         }
         if let Err(error) = tick(false) {
             // Preserve graceful process cleanup even when output delivery
             // fails; later ticks can still drain child-facing capture pipes.
             let stopped = child.stop_with_tick_outcome(libc::SIGTERM, false, &mut || tick(false));
             let _ = tick(true);
-            return decide_after_cleanup(stopped.status, deadline, Some(error), |_| {
-                SessionEnd::CleanupIncomplete
-            });
+            return decide_after_cleanup_reported(
+                stopped.status,
+                deadline,
+                Some(error),
+                |_| SessionEnd::CleanupIncomplete,
+                report,
+            );
         }
         if let Some(signal) = received_signal() {
             let stopped = child.stop_with_tick_outcome(libc::SIGTERM, false, &mut || tick(false));
             let _ = tick(true);
-            return Ok(end_after_cleanup(
+            return Ok(end_after_cleanup_reported(
                 stopped.status,
                 SessionEnd::Interrupted(signal),
+                report,
             ));
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let stopped = child.stop_with_tick_outcome(libc::SIGTERM, false, &mut || tick(false));
             let deferred_error = stopped.tick_error.or_else(|| tick(true).err());
-            return decide_after_cleanup(stopped.status, deadline, deferred_error, |_| {
-                SessionEnd::TimedOut
-            });
+            return decide_after_cleanup_reported(
+                stopped.status,
+                deadline,
+                deferred_error,
+                |_| SessionEnd::TimedOut,
+                report,
+            );
         }
         match exited(child.child()) {
             Ok(true) => {
@@ -5130,18 +5210,26 @@ fn supervise_session_with_completion(
                 // nothing to do with it held the end up.
                 let waited = child.lease.waited_for_others;
                 let deadline = deadline.map(|deadline| deadline + waited);
-                return decide_after_cleanup(stopped.status, deadline, deferred_error, |status| {
-                    SessionEnd::Exited(status)
-                });
+                return decide_after_cleanup_reported(
+                    stopped.status,
+                    deadline,
+                    deferred_error,
+                    SessionEnd::Exited,
+                    report,
+                );
             }
             Ok(false) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
                 let stopped =
                     child.stop_with_tick_outcome(libc::SIGTERM, false, &mut || tick(false));
                 let final_tick = tick(true);
                 let deferred_error = stopped.tick_error.or_else(|| final_tick.err());
-                return decide_after_cleanup(stopped.status, deadline, deferred_error, |_| {
-                    SessionEnd::TimedOut
-                });
+                return decide_after_cleanup_reported(
+                    stopped.status,
+                    deadline,
+                    deferred_error,
+                    |_| SessionEnd::TimedOut,
+                    report,
+                );
             }
             // One-millisecond exit polling: short commands dominate
             // supervised sessions, and a coarser quantum here overshoots
@@ -5154,9 +5242,13 @@ fn supervise_session_with_completion(
                 let stopped =
                     child.stop_with_tick_outcome(libc::SIGTERM, false, &mut || tick(false));
                 let _ = tick(true);
-                return decide_after_cleanup(stopped.status, deadline, Some(error), |_| {
-                    SessionEnd::CleanupIncomplete
-                });
+                return decide_after_cleanup_reported(
+                    stopped.status,
+                    deadline,
+                    Some(error),
+                    |_| SessionEnd::CleanupIncomplete,
+                    report,
+                );
             }
         }
     }
@@ -6269,6 +6361,7 @@ fn run_session_output_inner(
                 && stderr_closed.load(std::sync::atomic::Ordering::Acquire)
         },
         linger,
+        &mut print_teardown_failure,
     );
     let end = match end {
         Ok(end) => end,
@@ -7546,10 +7639,8 @@ impl OwnedSession {
         }
         self.child.take();
         let lease = self.lease.await_closed(cleanup_deadline());
-        if result.status.is_ok() && lease.is_err() {
-            result.status = Err(std::io::Error::other(
-                "owned subprocess lease remained open after bounded cleanup",
-            ));
+        if let (Ok(_), Err(error)) = (&result.status, lease) {
+            result.status = Err(lease_failure(&error));
         }
         result
     }
@@ -8457,10 +8548,11 @@ pub(crate) fn stop_owned_sessions(
     let mut results = stop_sessions(&mut children, first_signal);
     let lease_deadline = cleanup_deadline();
     for (session, result) in sessions.iter_mut().zip(&mut results) {
-        if result.is_ok() && session.lease.await_closed(lease_deadline).is_err() {
-            *result = Err(std::io::Error::other(
-                "owned subprocess lease remained open after bounded cleanup",
-            ));
+        if result.is_err() {
+            continue;
+        }
+        if let Err(error) = session.lease.await_closed(lease_deadline) {
+            *result = Err(lease_failure(&error));
         }
     }
     if results.iter().any(std::result::Result::is_err) {

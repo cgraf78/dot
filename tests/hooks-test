@@ -169,7 +169,15 @@ HOOK
 cat >"$extensions/merge-hooks.d/20-later.sh" <<'HOOK'
 merge() { printf 'later\n' >>"$HOME/hook.log"; }
 HOOK
+cat >"$extensions/merge-hooks.d/30-loud.sh" <<'HOOK'
+merge() {
+  printf 'loud %s\n' {1..60}
+  return 1
+}
+HOOK
 chmod 0644 "$extensions/merge-hooks.d"/*.sh
+mkdir -p "$state/dot/hook-output"
+printf 'secret of the last run\n' >"$state/dot/hook-output/10-failing.log"
 set +e
 failing_hook_output=$(run_dot "$home" "$state" update 2>&1)
 failing_hook_status=$?
@@ -179,6 +187,10 @@ assert_eq 1 "$failing_hook_status" \
 assert_contains $'  10-failing output:\n    exited with status 42 at merge-hooks.d/10-failing.sh:3: return 42\n  warning: merge failed' \
   "$failing_hook_output" \
   'silent merge failure names its hook and the return line that stopped it'
+assert_contains $'  30-loud output:\n    loud 1\n    loud 2\n' "$failing_hook_output" \
+  'without a terminal a failed hook shows its whole output'
+assert_eq absent "$(test -e "$state/dot/hook-output" && echo present || echo absent)" \
+  'a run forgets the hook output that the one before kept'
 # Hooks in one batch deliberately run concurrently. Their direct side effects
 # have no declaration-order contract; ordered replay applies to engine-owned
 # result records. Require both exact effects without making scheduler order a
@@ -186,6 +198,22 @@ assert_contains $'  10-failing output:\n    exited with status 42 at merge-hooks
 failing_hook_log=$(LC_ALL=C sort "$home/hook.log")
 assert_eq $'failing\nlater' "$failing_hook_log" \
   'later merge hooks continue after an earlier hook fails'
+if command -v python3 >/dev/null 2>&1; then
+  set +e
+  # A terminal needs a session of its own, which the runner of this suite does
+  # not own, so its marks must not say otherwise.
+  loud_terminal_output=$(env -u DOT_OWNED_SESSION_BOUNDARY_V1 \
+    -u DOT_OWNED_SESSION_CONTROL_FDS_V1 -u DOT_OWNED_SESSION_LEASE_FDS_V1 \
+    HOME="$home" XDG_STATE_HOME="$state" XDG_CONFIG_HOME='' python3 -c '
+import pty, sys
+sys.exit(1 if pty.spawn(sys.argv[1:]) else 0)
+' "$DOT_TEST_ROOT/bin/dot" update </dev/null 2>&1 | tr -d '\r')
+  set -e
+  assert_contains "    ... 41 earlier lines in $state/dot/hook-output/30-loud.log"$'\n    loud 42\n' \
+    "$loud_terminal_output" 'on a terminal a failed hook shows the end of its output'
+  assert_eq $'loud 1\nloud 60' "$(sed -n '1p;60p' "$state/dot/hook-output/30-loud.log")" \
+    'the file named on the terminal holds the whole output'
+fi
 
 # Exercise the real update coordinator, not the run_dot shell helper: `$!`
 # must name dot itself so TERM proves the registered capture owns the exact
