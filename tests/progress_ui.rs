@@ -637,3 +637,24 @@ fn terminal_progress_rows_keep_their_label_and_bar_whole() {
     assert!(!live(48).contains("[#"), "{}", live(48));
     assert!(!live(36).contains("overlay"), "{}", live(36));
 }
+
+#[test]
+fn a_revised_detail_waits_for_the_tick_and_takes_the_longest_text_that_fits() {
+    let full = b"GitHub 3/6, waiting for a-tool-with-a-name";
+    let brief = b"GitHub, waiting for a-tool-with-a-name";
+    let name = b"waiting for a-tool-with-a-name";
+    let old = b"GitHub ===---";
+    for (columns, text) in [(100, full.as_slice()), (72, brief), (64, name), (56, old)] {
+        let mut stage = Stage::begin(Palette::empty(), "5", false, true, false, true)
+            .with_width(RowWidth::Columns(columns));
+        stage.start(b"Tools", None, 0, None);
+        stage.update(old, 0, None);
+        let drawn = stage.revise(full, &[brief, name], 10, None);
+        assert_eq!(drawn, b"", "{columns} columns");
+        let cell = format!("        {} ", String::from_utf8_lossy(text));
+        for second in [11, 700] {
+            let row = String::from_utf8(stage.tick(second)).unwrap();
+            assert!(row.contains(&cell), "{columns} columns: {row:?}");
+        }
+    }
+}

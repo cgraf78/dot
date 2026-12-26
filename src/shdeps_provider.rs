@@ -2620,6 +2620,33 @@ fn handle_event(
                 beat.noted(now);
             }
         }
+        // Nothing finished for a while: say what the update waits for, until
+        // the next phase event brings the bar back. The bar gives way, since
+        // both do not fit. A program may be asking on the terminal right now,
+        // so only the heartbeat draws this: it knows when to keep still. For
+        // the same reason, this event does not end a prompt's pause.
+        b"waiting" => {
+            let done = number(&fields, "done");
+            let total = number(&fields, "total");
+            let label = text(&fields, "label");
+            // Names are mostly `owner/tool`; a long owner would push the tool
+            // out of the row.
+            let name = text(&fields, "name");
+            let name = name.rsplit(|&byte| byte == b'/').next().unwrap_or(name);
+            let waiting = [b"waiting for ", name].concat();
+            let brief = [label, b", ", &waiting].concat();
+            let full = if total > 0 && done >= 0 {
+                let count = format!(" {done}/{total}, ");
+                [label, count.as_bytes(), &waiting].concat()
+            } else {
+                brief.clone()
+            };
+            let [full, brief, waiting] = [full, brief, waiting]
+                .map(|text| crate::progress_ui::sanitize_untrusted_text(&text));
+            let now = crate::update_engine::now_secs();
+            let verbose = inputs.verbose.then_some("1");
+            output.write_all(&stage.revise(&full, &[&brief, &waiting], now, verbose))?;
+        }
         b"warning" | b"detail" | b"hint" => {
             crate::shdeps_ui_render::prompt_resume(session);
             let event = text(&fields, "event");
@@ -3088,6 +3115,11 @@ mod tests {
     }
 
     fn render_event(line: &str) -> Vec<u8> {
+        render_event_and_heartbeat(line).0
+    }
+
+    /// What the event `line` draws, and what the heartbeat after it draws.
+    fn render_event_and_heartbeat(line: &str) -> (Vec<u8>, Vec<u8>) {
         let scratch = dot_test_support::TempDir::new("provider-phase-ingest").expect("scratch");
         let home = scratch.path().join("home");
         let root = scratch.path().to_path_buf();
@@ -3152,7 +3184,8 @@ mod tests {
             &mut beat,
         )
         .expect("phase event renders");
-        output
+        let heartbeat = stage.tick(crate::update_engine::now_secs());
+        (output, heartbeat)
     }
 
     fn render_phase_event(done: i64, total: i64) -> Vec<u8> {
@@ -3223,6 +3256,30 @@ mod tests {
         let phase = render_event(r#"{"event":"phase","label":"Bad\nLabel","done":1,"total":2}"#);
         assert!(phase.windows(9).any(|window| window == b"Bad Label"));
         assert!(!phase.windows(9).any(|window| window == b"Bad\nLabel"));
+    }
+
+    #[test]
+    fn a_waiting_event_names_the_tool_at_the_next_heartbeat() {
+        for (event, row) in [
+            (
+                r#""name":"some-owner/some-tool","done":3,"total":6"#,
+                "GitHub 3/6, waiting for some-tool",
+            ),
+            (
+                r#""name":"some-tool","done":-1,"total":6"#,
+                "GitHub, waiting for some-tool",
+            ),
+            (
+                r#""name":"bad\ntool","done":3,"total":6"#,
+                "GitHub 3/6, waiting for bad tool",
+            ),
+        ] {
+            let event = format!(r#"{{"event":"waiting","label":"GitHub",{event}}}"#);
+            let (drawn, ticked) = render_event_and_heartbeat(&event);
+            assert_eq!(String::from_utf8(drawn).unwrap(), "", "{event}");
+            let ticked = String::from_utf8(ticked).unwrap();
+            assert!(ticked.contains(row), "{ticked:?}");
+        }
     }
 
     #[test]
