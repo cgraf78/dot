@@ -517,6 +517,7 @@ case ${1:-} in
         sleep 0.5
         stty -echo </dev/tty
         printf '[sudo] password again: ' >/dev/tty
+        printf '%s\n' '{"event":"waiting","label":"GitHub","name":"tool","done":1,"total":2}'
         sleep 1.5
         stty echo </dev/tty
         printf 'answered\n' >/dev/tty
@@ -2075,6 +2076,17 @@ fn spawn_on_pty(mut command: Command) -> (TestSessionChild, File) {
         "openpty failed: {}",
         std::io::Error::last_os_error()
     );
+    // openpty has no close-on-exec variant. Without the flag, a child that a
+    // parallel test starts now inherits the slave, and the master reads no end
+    // of file until that child exits.
+    for fd in [master_fd, slave_fd] {
+        // SAFETY: fcntl only sets a flag on these valid descriptors.
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0,
+            "set PTY close-on-exec failed"
+        );
+    }
     // SAFETY: openpty returned two newly owned descriptors above.
     let master = unsafe { File::from_raw_fd(master_fd) };
     // SAFETY: same ownership transfer for the slave descriptor.
@@ -5085,6 +5097,12 @@ fn provider_prompt_row_returns_once_the_password_is_read() {
     assert!(
         !asking.windows(row.len()).any(|window| window == row),
         "redrawn over a later prompt: {:?}",
+        String::from_utf8_lossy(asking)
+    );
+    // Not even by the event that says what the update waits for.
+    assert!(
+        !asking.contains(&0x1b),
+        "drawn over a later prompt: {:?}",
         String::from_utf8_lossy(asking)
     );
 }

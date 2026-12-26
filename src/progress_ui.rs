@@ -1217,6 +1217,28 @@ impl Stage {
         }
     }
 
+    /// [`Stage::update`] for a moment when a child may be asking something on
+    /// the terminal: a live row keeps still and shows the new detail with the
+    /// next [`Stage::tick`]. Where `detail` does not fit, the first of
+    /// `briefs` that does wins, and when none does the old detail stays.
+    pub fn revise(
+        &mut self,
+        detail: &[u8],
+        briefs: &[&[u8]],
+        now_secs: i64,
+        verbose: Option<&str>,
+    ) -> Vec<u8> {
+        if !self.live {
+            return self.update(detail, now_secs, verbose);
+        }
+        // The text stays while the stamp grows: leave room for `999s`.
+        let stamp = elapsed(now_secs, self.started_secs).len().max(4);
+        let unfit = self.detail.clone();
+        let briefs = [briefs, &[&unfit]].concat();
+        self.detail = self.fitting(detail, &briefs, stamp).to_vec();
+        Vec::new()
+    }
+
     /// `_ui_stage_tick`: heartbeat redraw for live callers, silence
     /// otherwise. An empty detail reads `working`, like the shell
     /// default when no stage ever started.
