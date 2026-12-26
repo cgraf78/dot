@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   rust:
-    uses: cgraf78/actions/.github/workflows/rust-ci.yml@74167607985d87fb75644c8d6ba2b22b74b83cd5
+    uses: cgraf78/actions/.github/workflows/rust-ci.yml@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
     with:
       # The pull request already ran macOS on the files that a merge pushes.
       macos-on-main: when-changed
@@ -101,13 +101,14 @@ jobs:
         tar -C .termux-ci -xzf "$archive"
 
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@74167607985d87fb75644c8d6ba2b22b74b83cd5
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
     with:
       # The pull request already ran macOS on the files that a merge pushes.
       macos-on-main: when-changed
       matrix-set: full
       profiles: base,python
       shellcheck-inventory-path: .github/shellcheck-files.txt
+      checkrun: true
       # This job deliberately has no Rust toolchain. Exercise the retained
       # sourceable shell API here; the native-backed full acceptance suite runs
       # in the Rust platform job after Cargo has built `dot`.
@@ -157,7 +158,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: cgraf78/actions/.github/actions/rust-toolchain@74167607985d87fb75644c8d6ba2b22b74b83cd5
+        uses: cgraf78/actions/.github/actions/rust-toolchain@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
 
       - name: Verify performance source provenance
         run: bash tests/provenance-test
@@ -227,4 +228,4 @@ jobs:
           GIT_CONFIG_VALUE_0: main
         with:
           persist-credentials: false
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@74167607985d87fb75644c8d6ba2b22b74b83cd5
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
