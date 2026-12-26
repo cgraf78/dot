@@ -55,7 +55,11 @@ failure, has no return line to name, so its note gives only the last command.
 A failed merge hook shows the note after its output, a failed pre-sync
 extension as a line under its warning, and a failed doctor extension in its
 row. A merge hook that printed nothing, or only its title, also records the
-note as its failure detail.
+note as its failure detail. Of a failed merge hook that printed more than 20
+lines, an update on a terminal shows the last 20 and the path of a file with
+the whole output: `$XDG_STATE_HOME/dot/hook-output/<hook>.log`. The file is
+readable only by its owner, holds no credentials of URLs, and is removed when
+the hooks run again. Without a terminal, the update prints everything.
 
 Each worker runs in its own session, and Dot stops everything left in it
 once the entry point returns. A process that outlives the hook outside its
@@ -73,7 +77,8 @@ hook's session`, which is also the run's recorded failure detail. A hook that
 also failed on its own still reads `failed` and keeps its failure note, with
 the teardown detail after it. On any platform, the same wording also appears
 when teardown cannot prove that every process stopped (`dot could not
-confirm that the hook's processes stopped`), and that run exits 125; on
+confirm that the hook's processes stopped`, or `a program that the hook put in
+the background was left running`), and that run exits 125; on
 Linux and Android, where an escaped process can be stopped, that is the only
 case. Doctor extensions and deactivation hooks
 still report a plain failure. The fix is to make the lingering tool exit

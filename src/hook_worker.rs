@@ -97,6 +97,18 @@ pub(crate) struct IncompleteCleanup {
     survivors: Vec<crate::cleanup::Survivor>,
     /// Survivors past the supervisor's naming cap.
     unnamed: usize,
+    /// Why teardown failed, when no survivor says it.
+    reason: Option<Unexplained>,
+}
+
+/// Why teardown failed without naming a process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Unexplained {
+    /// A program left the hook's session and still holds what only programs
+    /// of that session get.
+    InBackground,
+    /// Whatever else the supervisor reported.
+    Error(String),
 }
 
 /// Leading words of every [`IncompleteCleanup::detail`]. The detail is the
@@ -112,15 +124,24 @@ impl IncompleteCleanup {
             exit,
             survivors,
             unnamed: 0,
+            reason: None,
         }
     }
 
-    /// Teardown failed without saying which process it could not stop.
-    fn unexplained() -> Self {
+    /// Teardown failed without saying which process it could not stop;
+    /// `error` is what it did say, if anything.
+    fn unexplained(error: Option<&std::io::Error>) -> Self {
         Self {
             exit: None,
             survivors: Vec::new(),
             unnamed: 0,
+            reason: error.map(|error| {
+                if crate::cleanup::lease_still_open(error) {
+                    Unexplained::InBackground
+                } else {
+                    Unexplained::Error(error.to_string())
+                }
+            }),
         }
     }
 
@@ -129,6 +150,7 @@ impl IncompleteCleanup {
             exit: refusal.exit.map(status_code),
             survivors: refusal.survivors.clone(),
             unnamed: refusal.unnamed,
+            reason: None,
         }
     }
 
@@ -146,16 +168,23 @@ impl IncompleteCleanup {
         }
         let count = self.survivors.len() + self.unnamed;
         if count == 0 {
-            return match self.exit {
-                Some(code) => format!(
+            // The cause comes first: doctor cuts long details.
+            return match (&self.reason, self.exit) {
+                (Some(Unexplained::InBackground), _) => format!(
+                    "{CLEANUP_INCOMPLETE}: a program that the hook put in the background was left \
+                     running"
+                ),
+                (Some(Unexplained::Error(error)), _) => format!(
+                    "{CLEANUP_INCOMPLETE}: dot could not confirm that the hook's processes \
+                     stopped: {error}"
+                ),
+                (None, Some(code)) => format!(
                     "{CLEANUP_INCOMPLETE}: the hook exited {code}, but dot could not confirm \
                      that its processes stopped"
                 ),
-                None => {
-                    format!(
-                        "{CLEANUP_INCOMPLETE}: dot could not confirm that the hook's processes stopped"
-                    )
-                }
+                (None, None) => format!(
+                    "{CLEANUP_INCOMPLETE}: dot could not confirm that the hook's processes stopped"
+                ),
             };
         }
         let (noun, verb) = if count == 1 {
@@ -354,10 +383,12 @@ impl Worker {
             Some(abort),
             deadline,
         );
+        let timed_out = ended.timed_out;
+        let outcome = ended.without_report(script, &mut std::io::stderr());
         DoctorOutcome {
-            rc: ended.outcome.rc,
-            output: ended.outcome.output,
-            timed_out: ended.timed_out,
+            rc: outcome.rc,
+            output: outcome.output,
+            timed_out,
         }
     }
 
@@ -545,7 +576,7 @@ impl Worker {
             None,
             None,
         )
-        .outcome
+        .without_report(script, &mut std::io::stderr())
     }
 
     /// Launch one worker and supervise it to the end.
@@ -623,6 +654,15 @@ impl Ended {
             timed_out: false,
             cleanup: None,
         }
+    }
+
+    /// The outcome for a caller that shows no teardown report of its own:
+    /// the reason goes to stderr, since the plain failure would hide it.
+    fn without_report(self, script: &Path, err: &mut dyn std::io::Write) -> WorkerOutcome {
+        if let Some(cleanup) = &self.cleanup {
+            let _ = writeln!(err, "dot: {}: {}", script.display(), cleanup.detail());
+        }
+        self.outcome
     }
 }
 
@@ -770,6 +810,9 @@ impl Waited {
 /// stays a plain failure, and the supervisor gives a pending tick error
 /// precedence over an unpinned-survivor refusal. Only the doctor passes
 /// `abort`, and its outcome carries no teardown report.
+///
+/// Why teardown failed travels in the result, so that the caller can say it
+/// next to the hook's name; nothing is printed here.
 fn wait_session(
     command: Command,
     abort: Option<&AtomicBool>,
@@ -781,13 +824,15 @@ fn wait_session(
         }
         _ => Ok(()),
     };
-    match crate::cleanup::supervise_session(command, deadline, tick) {
+    let mut unexplained = IncompleteCleanup::unexplained(None);
+    let mut report = |error: &std::io::Error| {
+        unexplained = IncompleteCleanup::unexplained(Some(error));
+    };
+    match crate::cleanup::supervise_session_reported(command, deadline, tick, &mut report) {
         Ok(crate::cleanup::SessionEnd::Exited(status)) => Waited::Status(status_code(status)),
         Ok(crate::cleanup::SessionEnd::Interrupted(signal)) => Waited::Status(128 + signal),
         Ok(crate::cleanup::SessionEnd::TimedOut) => Waited::TimedOut,
-        Ok(crate::cleanup::SessionEnd::CleanupIncomplete) => {
-            Waited::CleanupIncomplete(IncompleteCleanup::unexplained())
-        }
+        Ok(crate::cleanup::SessionEnd::CleanupIncomplete) => Waited::CleanupIncomplete(unexplained),
         Err(error) => match crate::cleanup::unpinned_survivors(&error) {
             Some(refusal) => Waited::CleanupIncomplete(IncompleteCleanup::from_refusal(refusal)),
             None => Waited::Failed,
@@ -1240,6 +1285,7 @@ mod tests {
             exit,
             survivors,
             unnamed,
+            reason: None,
         }
         .detail()
     }
@@ -1341,8 +1387,90 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_cleanup_detail_says_why_without_a_survivor() {
+        let detail =
+            |error: &std::io::Error| super::IncompleteCleanup::unexplained(Some(error)).detail();
+        assert_eq!(
+            detail(&crate::cleanup::lease_failure(&std::io::Error::from(
+                std::io::ErrorKind::TimedOut
+            ))),
+            "cleanup incomplete: a program that the hook put in the background was left running"
+        );
+        assert_eq!(
+            detail(&crate::cleanup::lease_failure(&std::io::Error::other(
+                "broken"
+            ))),
+            "cleanup incomplete: dot could not confirm that the hook's processes stopped: cannot \
+             read the owned subprocess lease: broken"
+        );
+    }
+
+    /// The program that holds the hook's session open is the test itself: the
+    /// hook sends it the descriptor, which stays open unread in the socket.
+    #[test]
+    fn a_hook_with_a_program_left_in_the_background_says_so() {
+        // The failed teardown marks the whole process, so it needs its own.
+        const HELPER: &str = "DOT_HOOK_LEASE_HELD_HELPER";
+        if std::env::var_os(HELPER).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hook_worker::tests::a_hook_with_a_program_left_in_the_background_says_so",
+                    "--nocapture",
+                ])
+                .env(HELPER, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let scope = TempDir::new("hook-lease-held").expect("fixture");
+        let path = scope.path().join("socket");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("socket");
+        let mut command = std::process::Command::new("python3");
+        command
+            .args([
+                "-c",
+                "import array, os, socket, sys\n\
+                 fds = [int(fd) for fd in os.environ['DOT_OWNED_SESSION_LEASE_FDS_V1'].split(':')]\n\
+                 client = socket.socket(socket.AF_UNIX)\n\
+                 client.connect(sys.argv[1])\n\
+                 client.sendmsg([b'x'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', fds))])\n",
+            ])
+            .arg(&path);
+        let waited = super::wait_session(command, None, None);
+        assert_eq!(super::worker_rc(&waited), 1, "{waited:?}");
+        // The connection waits in the listener and keeps the descriptor open.
+        drop(listener);
+        let cleanup = waited.into_cleanup().expect("a teardown report");
+        assert_eq!(
+            cleanup.detail(),
+            "cleanup incomplete: a program that the hook put in the background was left running"
+        );
+
+        // Callers without a report of their own say it on stderr.
+        let ended = super::Ended {
+            outcome: super::WorkerOutcome {
+                rc: 1,
+                output: b"rows".to_vec(),
+            },
+            timed_out: false,
+            cleanup: Some(cleanup),
+        };
+        let mut err = Vec::new();
+        let outcome = ended.without_report(std::path::Path::new("/hooks/10-a.sh"), &mut err);
+        assert_eq!((outcome.rc, &outcome.output[..]), (1, &b"rows"[..]));
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "dot: /hooks/10-a.sh: cleanup incomplete: a program that the hook put in the \
+             background was left running\n"
+        );
+    }
+
+    #[test]
     fn only_incomplete_cleanup_carries_a_report() {
-        let incomplete = super::Waited::CleanupIncomplete(super::IncompleteCleanup::unexplained());
+        let incomplete =
+            super::Waited::CleanupIncomplete(super::IncompleteCleanup::unexplained(None));
         assert_eq!(super::worker_rc(&incomplete), 1);
         assert!(incomplete.into_cleanup().is_some());
         for waited in [

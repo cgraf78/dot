@@ -287,7 +287,9 @@ hook or Shdeps output, the file is owner-only like the rest of this directory
 and a clean run removes it. Doctor shows a cause only while its header matches
 `update.last-run`, so a cause left by an older run (or next to a stamp written
 by a Dot that does not write this file) never explains a newer run. Beyond
-`update.last-run` and `update.last-failure`, hand-run updates write nothing.
+`update.last-run`, `update.last-failure`, and the whole output of a failed hook
+that printed much (see [extensions](extensions.md)), hand-run updates write
+nothing.
 
 A run is degraded when everything except the `Tools` stage (a dependency, a
 post hook, or an unavailable Shdeps) and/or the `Prune` stage succeeded: the

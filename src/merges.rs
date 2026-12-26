@@ -526,6 +526,9 @@ pub(crate) struct RunInputs<'a> {
     /// Progress bar width for the non-verbose hook detail.
     pub(crate) bar_width: &'a str,
     pub(crate) log: &'a crate::log::Log,
+    /// Whether somebody reads along. A log of the run keeps everything, since
+    /// the machine with the file may be gone when it is read.
+    pub(crate) stderr_terminal: bool,
 }
 
 /// Result of the coordinator. A nonzero status means one or more discovered
@@ -985,6 +988,18 @@ fn run_batch(
     records
 }
 
+/// Lines of a failed hook's output that the update shows. A hook names its
+/// cause near the end, and the failure note and the teardown detail come last.
+const FAILURE_TAIL_LINES: usize = 20;
+
+/// The end of a failed hook's output, and how many lines come before it.
+fn shorten(shown: &[u8]) -> (usize, &[u8]) {
+    let mut lines: Vec<&[u8]> = shown.split_inclusive(|byte| *byte == b'\n').collect();
+    let hidden = lines.len().saturating_sub(FAILURE_TAIL_LINES);
+    let skipped: usize = lines.drain(..hidden).map(<[u8]>::len).sum();
+    (hidden, &shown[skipped..])
+}
+
 fn replay(
     records: Vec<ResultRecord>,
     inputs: &RunInputs<'_>,
@@ -1007,6 +1022,13 @@ fn replay(
             ));
         }
         if !record.has_merge {
+            // Not a merge, so it gets no row, but what it left running keeps
+            // the run from ending well, and nothing else would say so.
+            if let Some(cleanup) = &record.cleanup {
+                let key = record.hook.key.to_string_lossy();
+                let detail = String::from_utf8_lossy(&cleanup.detail);
+                inputs.log.warn(err, &format!("  warning: {key}: {detail}"));
+            }
             continue;
         }
         merged += 1;
@@ -1053,7 +1075,27 @@ fn replay(
                     err,
                     &format!("  {} output:", record.hook.key.to_string_lossy()),
                 );
-                for line in shown.split_inclusive(|byte| *byte == b'\n') {
+                let state_home = inputs.runtime.state_home();
+                let (hidden, tail) = if inputs.stderr_terminal {
+                    shorten(&shown)
+                } else {
+                    (0, &shown[..])
+                };
+                let saved = (hidden > 0)
+                    .then(|| {
+                        crate::update_status::save_hook_output(state_home, &record.hook.key, &shown)
+                    })
+                    .flatten();
+                // Without a file to look into, hiding lines would lose them.
+                let tail = match saved {
+                    Some(path) => {
+                        let _ =
+                            writeln!(err, "    ... {hidden} earlier lines in {}", path.display());
+                        tail
+                    }
+                    None => &shown[..],
+                };
+                for line in tail.split_inclusive(|byte| *byte == b'\n') {
                     let _ = err.write_all(b"    ");
                     let _ = err.write_all(line);
                 }
@@ -1081,6 +1123,7 @@ pub(crate) fn run(
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
 ) -> Outcome {
+    crate::update_status::clear_hook_output(inputs.runtime.state_home());
     let hooks = match discover(inputs) {
         Ok(hooks) => hooks,
         Err(error) => {
@@ -1373,6 +1416,7 @@ mod tests {
             ui_total: Some("1"),
             bar_width: "8",
             log: &log,
+            stderr_terminal: true,
         };
         let record = |key: &str, output: &[u8]| ResultRecord {
             hook: Hook {
@@ -1449,6 +1493,7 @@ mod tests {
             ui_total: Some("1"),
             bar_width: "8",
             log: &log,
+            stderr_terminal: true,
         };
         let failed = |key: &str, output: &[u8], note: &[u8]| ResultRecord {
             hook: Hook {
@@ -1524,6 +1569,156 @@ mod tests {
     }
 
     #[test]
+    fn long_output_of_a_failed_hook_is_shortened_and_kept_whole_in_a_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let numbered = |lines: std::ops::RangeInclusive<usize>| {
+            lines
+                .map(|line| format!("line {line}\n"))
+                .collect::<String>()
+        };
+        let indented = |text: &str| {
+            text.lines()
+                .map(|line| format!("    {line}\n"))
+                .collect::<String>()
+        };
+        // (lines printed by the hook, state folder usable, on a terminal); the
+        // failure note is one more line.
+        let whole = |count| format!("{}    the note\n", indented(&numbered(1..=count)));
+        for (count, usable, terminal) in [
+            (19, true, true),
+            (20, true, true),
+            (300, true, true),
+            (300, false, true),
+            (300, true, false),
+        ] {
+            let scope = TempDir::new("merge-long-output").expect("fixture");
+            let state = scope.path().join("state");
+            if !usable {
+                std::fs::write(&state, "a file, not a folder").expect("fixture");
+            }
+            let env = BTreeMap::from([
+                (OsString::from("HOME"), scope.path().as_os_str().to_owned()),
+                (
+                    OsString::from("XDG_STATE_HOME"),
+                    state.clone().into_os_string(),
+                ),
+                (
+                    OsString::from("DOT_SOURCE_ROOT"),
+                    OsString::from(env!("CARGO_MANIFEST_DIR")),
+                ),
+            ]);
+            let runtime = crate::app::Runtime::from_env(&env, scope.path()).expect("runtime");
+            let palette = crate::progress_ui::Palette::empty();
+            let log = crate::log::Log::new(false, false);
+            let inputs = RunInputs {
+                runtime: &runtime,
+                update_lock_token: None,
+                extension_inputs: crate::extension_trust::Inputs {
+                    euid: 0,
+                    home: String::new(),
+                    extensions_dir: String::new(),
+                    manifest: String::new(),
+                },
+                extensions_enabled: true,
+                overlays: &[],
+                tmp: scope.path(),
+                update_jobs: None,
+                merge_jobs: None,
+                verbose: false,
+                quiet: false,
+                force: false,
+                palette: &palette,
+                multibyte: false,
+                ascii: true,
+                ui_total: Some("1"),
+                bar_width: "8",
+                log: &log,
+                stderr_terminal: terminal,
+            };
+            let record = ResultRecord {
+                hook: Hook {
+                    key: OsString::from("10-long"),
+                    script: std::path::PathBuf::from("10-long.sh"),
+                },
+                rc: 1,
+                output: numbered(1..=count).into_bytes(),
+                note: Some(b"the note".to_vec()),
+                cleanup: None,
+                has_merge: true,
+                elapsed_ms: 7,
+            };
+            let mut err = Vec::new();
+            super::replay(
+                vec![record],
+                &inputs,
+                &mut Vec::new(),
+                &mut err,
+                &mut Vec::new(),
+            );
+
+            let file = state.join("dot/hook-output/10-long.log");
+            let body = if count < super::FAILURE_TAIL_LINES || !usable || !terminal {
+                assert!(!file.exists(), "{count} {usable} {terminal}");
+                whole(count)
+            } else {
+                assert_eq!(
+                    std::fs::read_to_string(&file).expect("saved output"),
+                    format!("{}the note\n", numbered(1..=count))
+                );
+                let mode = file.metadata().expect("saved output").permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+                let hidden = count + 1 - super::FAILURE_TAIL_LINES;
+                format!(
+                    "    ... {hidden} earlier lines in {}\n{}    the note\n",
+                    file.display(),
+                    indented(&numbered(hidden + 1..=count))
+                )
+            };
+            assert_eq!(
+                String::from_utf8(err).expect("UTF-8 output"),
+                format!("  10-long output:\n{body}  warning: merge failed\n"),
+                "{count} {usable} {terminal}"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_hook_output_hides_credentials_and_lasts_until_the_next_run() {
+        use crate::update_status::{clear_hook_output, save_hook_output};
+
+        let scope = TempDir::new("hook-output").expect("fixture");
+        let state = scope.path();
+        let folder = state.join("dot/hook-output");
+        let hook = std::ffi::OsStr::new("10-a");
+        clear_hook_output(state);
+
+        // A link at the place of the file is replaced, not followed.
+        let other = state.join("other");
+        std::fs::write(&other, "untouched").expect("fixture");
+        std::fs::create_dir_all(&folder).expect("fixture");
+        std::os::unix::fs::symlink(&other, folder.join("10-a.log")).expect("fixture");
+        let path = save_hook_output(state, hook, b"https://u:secret@host/x\n\xff").expect("saved");
+        assert_eq!(path, folder.join("10-a.log"));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("saved output"),
+            "https://***@host/x\n\u{fffd}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&other).expect("other file"),
+            "untouched"
+        );
+
+        clear_hook_output(state);
+        assert!(!folder.exists());
+        assert!(other.exists());
+
+        // Output that cannot be kept is not claimed to be.
+        std::fs::create_dir_all(folder.join("10-a.log")).expect("fixture");
+        assert_eq!(save_hook_output(state, hook, b"text"), None);
+    }
+
+    #[test]
     fn incomplete_cleanup_is_reported_apart_from_a_failed_merge() {
         // A hook that succeeded but left a helper in its session is a
         // distinct outcome: its own row word, and a recorded detail that
@@ -1562,6 +1757,7 @@ mod tests {
             ui_total: Some("1"),
             bar_width: "8",
             log: &log,
+            stderr_terminal: true,
         };
         let detail = "cleanup incomplete: the hook exited 0, but pid 42 (helper, parent 1) \
                       was left running in the hook's session";
@@ -1583,6 +1779,9 @@ mod tests {
             has_merge: true,
             elapsed_ms: 7,
         };
+        // A file that ended before it defined a merge has no row.
+        let mut without_merge = record("40-early", b"noise\n", None, detail);
+        without_merge.has_merge = false;
         let mut out = Vec::new();
         let mut err = Vec::new();
         let mut failures = Vec::new();
@@ -1593,13 +1792,14 @@ mod tests {
                 // A hook that failed on its own still says `failed` and
                 // keeps the line that stopped it, ahead of the teardown.
                 record("30-ssh", b"", Some(note), failed_detail),
+                without_merge,
             ],
             &inputs,
             &mut out,
             &mut err,
             &mut failures,
         );
-        assert_eq!(counts, (3, 3));
+        assert_eq!(counts, (3, 4));
         assert!(out.is_empty());
         assert_eq!(
             String::from_utf8(err).unwrap(),
@@ -1614,7 +1814,8 @@ mod tests {
                  \x20 30-ssh output:\n\
                  \x20   {note}\n\
                  \x20   {failed_detail}\n\
-                 \x20 warning: merge failed\n"
+                 \x20 warning: merge failed\n\
+                 \x20 warning: 40-early: {detail}\n"
             )
         );
         assert_eq!(
@@ -1623,6 +1824,7 @@ mod tests {
                 ("10-git".to_string(), detail.to_string()),
                 ("20-ignore".to_string(), detail.to_string()),
                 ("30-ssh".to_string(), note.to_string()),
+                ("40-early".to_string(), detail.to_string()),
             ]
         );
     }
@@ -1829,6 +2031,7 @@ mod tests {
             ui_total: Some("1"),
             bar_width: "8",
             log: &log,
+            stderr_terminal: true,
         };
         let record = |key: &str, output: &[u8]| ResultRecord {
             hook: Hook {
@@ -1935,6 +2138,7 @@ mod tests {
             ui_total: Some("1"),
             bar_width: "8",
             log: &log,
+            stderr_terminal: true,
         };
 
         let outcome = run(&inputs, &mut stage, &mut out, &mut err);

@@ -733,6 +733,46 @@ pub fn record_failed_run(
 /// treats a torn or empty body as missing, which only ever errs toward
 /// the older (warning) answer for one doctor run.
 fn write_stamp(path: &Path, body: &str) {
+    let _ = write_private(path, body.as_bytes());
+}
+
+/// Holds the whole output of the hooks that failed in the last run.
+fn hook_output_dir(state_home: &Path) -> PathBuf {
+    dot_dir(state_home).join("hook-output")
+}
+
+/// Forget the hook output of the run before. What a hook printed can be
+/// private, and once a hook works again, or fails in another way, its old
+/// output only misleads.
+pub(crate) fn clear_hook_output(state_home: &Path) {
+    let _ = std::fs::remove_dir_all(hook_output_dir(state_home));
+}
+
+/// Keep the whole output of a failed hook, of which the update shows only the
+/// end, until the next run, and return its path. It is owner-only like the
+/// rest of this directory, and without the credentials of URLs. `None` when it
+/// could not be written completely; then nothing is left of it.
+pub(crate) fn save_hook_output(
+    state_home: &Path,
+    hook: &std::ffi::OsStr,
+    output: &[u8],
+) -> Option<PathBuf> {
+    let mut name = hook.to_os_string();
+    name.push(".log");
+    let path = hook_output_dir(state_home).join(name);
+    // Whatever is there is no file of this run, and a link must not be followed.
+    let _ = std::fs::remove_file(&path);
+    let output = crate::redact::credentials(&String::from_utf8_lossy(output));
+    let written = write_private(&path, output.as_bytes());
+    if written.is_none() {
+        let _ = std::fs::remove_file(&path);
+    }
+    written.map(|()| path)
+}
+
+/// Truncate and write one owner-only file, creating its directory. `None`
+/// when any of it failed.
+fn write_private(path: &Path, body: &[u8]) -> Option<()> {
     use std::io::Write as _;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
@@ -746,11 +786,9 @@ fn write_stamp(path: &Path, body: &str) {
         .truncate(true)
         .mode(0o600)
         .custom_flags(libc::O_NONBLOCK);
-    let Some(mut file) = open_state_file(&options, path) else {
-        return;
-    };
+    let mut file = open_state_file(&options, path)?;
     let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-    let _ = file.write_all(body.as_bytes());
+    file.write_all(body).ok()
 }
 
 /// Read one stamp body capped at [`STAMP_MAX_BYTES`], or `None` when

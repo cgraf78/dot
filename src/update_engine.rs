@@ -2810,6 +2810,7 @@ fn finalize(
                         ui_total: Some(stage_total(inputs)),
                         bar_width: inputs.bar_width,
                         log: inputs.log,
+                        stderr_terminal: std::io::IsTerminal::is_terminal(&std::io::stderr()),
                     },
                     stage,
                     io.out,
