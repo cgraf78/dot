@@ -242,10 +242,13 @@ Every `dot update --cron` run records its outcome under
 `${XDG_STATE_HOME:-~/.local/state}/dot/` for `dot doctor`:
 
 - `update.log` gets one line per run: `<epoch> <outcome> <stage>[ <detail>]`.
-  The outcome is `ok`, `degraded`, `fail`, or `skip` (unresolved local edits;
-  the detail lists them). A `degraded` or `fail` line names up to five failing
-  items as `<stage>:<name>`, one per stage first, for example `1790000000
-  degraded update tools:watchexec/watchexec` or `1790000000 fail update
+  The outcome is `ok`, `degraded`, `fail`, or `skip`. A skipped run did nothing:
+  `skip dirty` lists the unresolved local edits, and `skip busy` says what held
+  the lock, for example `1790000000 skip busy a test, doctor, or fetch is
+  running`. A `skip busy` run writes only this line and prints nothing.
+  A `degraded` or `fail` line names up to five failing items as
+  `<stage>:<name>`, one per stage first, for example `1790000000 degraded
+  update tools:watchexec/watchexec` or `1790000000 fail update
   repos:overlays`, so a failure stays traceable after a later run replaces or
   removes `update.last-failure`. A repository that failed to pull is followed by
   the cause in parentheses, in the words of Git or Dot: `1790000000 fail update
@@ -260,16 +263,16 @@ Every `dot update --cron` run records its outcome under
   whose profile lifecycle commit did not fail, followed by the failing stages
   when that run was degraded (for example `1790000000 prune`).
 
-Every update run, with or without `--cron` (including `dot init`
-convergence), also overwrites `update.last-run` with
+Every update run that gets the lock, with or without `--cron` (including `dot
+init` convergence), also overwrites `update.last-run` with
 `<epoch> <outcome> <trigger>[ <stages>]`: the same `ok`, `degraded`, or `fail`
 classification (or `skip` for a cron run skipped for local edits), the
 trigger `cron`, `manual`, or `init`, and the failing stages of a degraded run
 (for example `1790000000 degraded manual tools`). Interrupted runs leave it
 unchanged.
 
-Every run that does not succeed (any trigger, including a cron skip) also
-overwrites `update.last-failure` with its cause. The first line repeats the
+Every such run that does not succeed (any trigger, including a cron run skipped
+for local edits) also overwrites `update.last-failure` with its cause. The first line repeats the
 run's `<epoch> <outcome> <trigger>` from `update.last-run`; each further line
 is `item<TAB><stage><TAB><name><TAB><detail>`: a failed Shdeps item and its
 detail, a merge-hook key and the last line of its output, a pre-sync

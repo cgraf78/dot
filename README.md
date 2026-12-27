@@ -140,8 +140,9 @@ through one per-account lock keyed by the canonical `$HOME`, never by
 `XDG_STATE_HOME`: inspections run beside each other, a mutation runs beside
 nothing else, and a refused run exits 75 without doing anything (`dot update
 --cron` refuses silently, so a scheduled run that loses to a test or a manual
-update is simply skipped). `dot test` suites each get private per-suite XDG
-roots and never inherit the update lock token.
+update is skipped and leaves only a `skip busy` line in `update.log`). `dot
+test` suites each get private per-suite XDG roots and never inherit the update
+lock token.
 
 `dot doctor` runs built-in health checks plus configured `doctor.d` extensions
 (`dot doctor --help` lists its environment knobs).

@@ -808,7 +808,11 @@ pub fn acquire(
         if !cron {
             log.warn(warn_sink, &message);
         }
-        Error::LockBusy { message }
+        // Only `update` and `init` take this lock.
+        Error::LockBusy {
+            message,
+            holder: LockHolder::Mutation,
+        }
     };
     for _ in 0..ACQUIRE_ATTEMPTS {
         match std::fs::create_dir(&lock_dir) {
@@ -912,6 +916,15 @@ pub enum OperationMode {
     Exclusive,
 }
 
+/// What kind of operation holds a lock that refused another one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LockHolder {
+    /// One or more of `test`, `doctor`, and `fetch`.
+    Inspection,
+    /// One `update`, `init`, or `push`.
+    Mutation,
+}
+
 /// Operation lock file for a HOME: `<home>/.local/state/dot/operation.lock`.
 ///
 /// The path deliberately ignores `XDG_STATE_HOME`. The lock guards the
@@ -985,6 +998,28 @@ fn record_operation_holder(file: &std::fs::File) {
     let _ = file.set_len(0);
     let _ = file.seek(std::io::SeekFrom::Start(0));
     let _ = writeln!(file, "pid\t{}", std::process::id());
+}
+
+/// What kind of operation holds the lock that just refused `file` in
+/// `mode`. Inspections leave no record, but only they let a second shared
+/// lock in, so taking one tells them from a mutation. It is given back at
+/// once; a mutation starting in that instant waits out its grace period.
+fn refusing_holder(file: &std::fs::File, mode: OperationMode) -> LockHolder {
+    use std::os::unix::io::AsRawFd as _;
+
+    // Inspections never refuse each other.
+    if mode == OperationMode::Shared {
+        return LockHolder::Mutation;
+    }
+    // SAFETY: `file` owns a valid descriptor for both calls, and flock only
+    // changes the advisory lock associated with it.
+    unsafe {
+        if libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 {
+            return LockHolder::Mutation;
+        }
+        libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+    }
+    LockHolder::Inspection
 }
 
 /// The mkdir update lock a previous release may still hold, judged from
@@ -1111,12 +1146,13 @@ fn acquire_operation_attempt(
         });
     }
 
-    let busy = |message: String, log: &Log, warn_sink: &mut dyn std::io::Write| {
-        if !quiet {
-            log.warn(warn_sink, &message);
-        }
-        Error::LockBusy { message }
-    };
+    let busy =
+        |message: String, holder: LockHolder, log: &Log, warn_sink: &mut dyn std::io::Write| {
+            if !quiet {
+                log.warn(warn_sink, &message);
+            }
+            Error::LockBusy { message, holder }
+        };
     let operation = match mode {
         OperationMode::Shared => libc::LOCK_SH,
         OperationMode::Exclusive => libc::LOCK_EX,
@@ -1169,11 +1205,15 @@ fn acquire_operation_attempt(
             std::thread::sleep(Duration::from_millis(5));
             continue;
         }
-        let message = match operation_holder(&file) {
+        let holder = refusing_holder(&file, mode);
+        // The record is a mutation's. Beside inspections it is the leftover
+        // of a killed one and would name the wrong process.
+        let pid = operation_holder(&file).filter(|_| holder == LockHolder::Mutation);
+        let message = match pid {
             Some(pid) => format!("  warning: another dot operation is already running (pid {pid})"),
             None => "  warning: another dot operation is already running".to_string(),
         };
-        return Err(busy(message, log, warn_sink));
+        return Err(busy(message, holder, log, warn_sink));
     }
 
     // The flock is ours; a previous release holding only the mkdir lock
@@ -1184,7 +1224,7 @@ fn acquire_operation_attempt(
             Some(pid) => format!("  warning: dot update already running (pid {pid})"),
             None => "  warning: dot update lock is initializing".to_string(),
         };
-        return Err(busy(message, log, warn_sink));
+        return Err(busy(message, LockHolder::Mutation, log, warn_sink));
     }
 
     if mode == OperationMode::Exclusive {
@@ -1470,7 +1510,7 @@ mod tests {
         let log = test_log();
         let mut warnings = Vec::new();
         match acquire(scratch.path(), false, &log, None, &mut warnings) {
-            Err(Error::LockBusy { message }) => {
+            Err(Error::LockBusy { message, .. }) => {
                 assert!(message.contains("initializing"), "{message:?}");
             }
             other => panic!("expected busy, got {other:?}"),

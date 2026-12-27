@@ -460,17 +460,17 @@ pub(crate) fn run_with_runtime(
                         &mut stderr,
                     ) {
                         Ok(guard) => Some(guard),
-                        Err(crate::errors::Error::LockBusy { .. }) => {
-                            // A release continuation refused here never
-                            // reaches `update_run`, which records the
-                            // failed run when the mkdir lock refuses it;
-                            // record it here so the run keeps its outcome.
+                        Err(error @ crate::errors::Error::LockBusy { .. }) => {
+                            // An update refused here never reaches
+                            // `update_run`, which records the run when the
+                            // mkdir lock refuses it; record it here so the
+                            // run keeps its outcome.
                             if selected == Command::Update {
-                                crate::update_engine::record_continuation_failure(
+                                crate::update_engine::record_refused_run(
                                     crate::update_engine::is_continuation(runtime),
                                     &rest,
                                     runtime.state_home(),
-                                    "the updated dot could not re-enter the update lock",
+                                    &error,
                                 );
                             }
                             return crate::update_lock::EXIT_LOCK_BUSY;

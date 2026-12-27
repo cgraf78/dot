@@ -32,6 +32,8 @@ pub enum Error {
         /// The already-emitted warning, e.g. `  warning: dot update
         /// already running (pid 123)` (two-space `_warn` indent).
         message: String,
+        /// What holds the lock, for records that must not parse `message`.
+        holder: crate::update_lock::LockHolder,
     },
     /// Config rejection with the exact shell diagnostic text (without
     /// the `dot: config: ` prefix, which the Display impl adds so every
@@ -60,7 +62,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Usage { message } => write!(f, "{message}"),
-            Error::LockBusy { message } => write!(f, "{message}"),
+            Error::LockBusy { message, .. } => write!(f, "{message}"),
             Error::Config { message } => write!(f, "dot: config: {message}"),
             Error::Io { context, source } => write!(f, "{context}: {source}"),
             Error::Command { command, status } => match status {

@@ -100,14 +100,14 @@ fn live_contention_is_busy_75_with_exact_warning_and_cron_silence() {
     );
     let mut warnings = Vec::new();
     match update_lock::acquire(state.path(), false, &log(), None, &mut warnings) {
-        Err(Error::LockBusy { message }) => assert_eq!(message, expected),
+        Err(Error::LockBusy { message, .. }) => assert_eq!(message, expected),
         other => panic!("expected busy, got {other:?}"),
     }
     assert_eq!(warnings, format!("{expected}\n").as_bytes());
     assert_eq!(update_lock::EXIT_LOCK_BUSY, 75);
     let mut cron = Vec::new();
     match update_lock::acquire(state.path(), true, &log(), None, &mut cron) {
-        Err(Error::LockBusy { message }) => assert_eq!(message, expected),
+        Err(Error::LockBusy { message, .. }) => assert_eq!(message, expected),
         other => panic!("expected cron busy, got {other:?}"),
     }
     assert!(cron.is_empty());
@@ -145,7 +145,7 @@ fn fresh_empty_lock_is_initializing_but_aged_empty_lock_is_reclaimed() {
     assert!(update_lock::is_initializing(&fresh_lock));
     let mut warnings = Vec::new();
     match update_lock::acquire(fresh.path(), false, &log(), None, &mut warnings) {
-        Err(Error::LockBusy { message }) => {
+        Err(Error::LockBusy { message, .. }) => {
             assert_eq!(message, "  warning: dot update lock is initializing")
         }
         other => panic!("expected initializing, got {other:?}"),
@@ -251,7 +251,7 @@ fn operation_lock_shares_inspections_and_excludes_mutations() {
         None,
         &mut warnings,
     ) {
-        Err(Error::LockBusy { message }) => {
+        Err(Error::LockBusy { message, .. }) => {
             assert!(message.contains("already running"), "{message}");
         }
         other => panic!("expected busy, got {other:?}"),
@@ -330,7 +330,7 @@ fn operation_lock_respects_a_previous_releases_update_lock() {
             None,
             &mut warnings,
         ) {
-            Err(Error::LockBusy { message }) => assert_eq!(
+            Err(Error::LockBusy { message, .. }) => assert_eq!(
                 message,
                 format!(
                     "  warning: dot update already running (pid {})",
@@ -448,6 +448,69 @@ fn operation_lock_stress_shared_overlap_and_exclusive_exclusion() {
     }
 }
 
+/// The lines of the cron log without their epochs.
+fn cron_log(state: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(dot::update_status::update_log_path(state))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let (epoch, rest) = line.split_once(' ').expect("epoch and outcome");
+            epoch.parse::<i64>().expect("epoch");
+            rest.to_string()
+        })
+        .collect()
+}
+
+/// The holder of a refusal, and the line it gives the reader.
+fn refusal(home: &std::path::Path, state: &std::path::Path) -> (update_lock::LockHolder, String) {
+    match operation(home, state, update_lock::OperationMode::Exclusive, true) {
+        Err(Error::LockBusy { holder, message }) => (holder, message),
+        other => panic!("expected busy, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_refusal_tells_inspections_from_a_mutation() {
+    use update_lock::LockHolder::{Inspection, Mutation};
+    use update_lock::OperationMode::{Exclusive, Shared};
+    let home = TempDir::new("op-holder-home").unwrap();
+    let state = TempDir::new("op-holder-state").unwrap();
+    let mutation = operation(home.path(), state.path(), Exclusive, false).unwrap();
+    let (holder, message) = refusal(home.path(), state.path());
+    assert_eq!(holder, Mutation);
+    assert!(message.ends_with(&format!("(pid {})", std::process::id())));
+    assert!(matches!(
+        operation(home.path(), state.path(), Shared, true),
+        Err(Error::LockBusy {
+            holder: Mutation,
+            ..
+        })
+    ));
+    drop(mutation);
+    // A killed mutation leaves its record; the inspections that hold the lock
+    // now must not be reported under that process.
+    std::fs::write(
+        update_lock::operation_lock_path(home.path()),
+        "pid\t42424242\n",
+    )
+    .unwrap();
+    let first = operation(home.path(), state.path(), Shared, false).unwrap();
+    let second = operation(home.path(), state.path(), Shared, false).unwrap();
+    for _ in 0..2 {
+        let (holder, message) = refusal(home.path(), state.path());
+        assert_eq!(holder, Inspection);
+        assert_eq!(
+            message,
+            "  warning: another dot operation is already running"
+        );
+    }
+    // Asking took nothing away from the holders and left nothing behind.
+    drop(first);
+    assert_eq!(refusal(home.path(), state.path()).0, Inspection);
+    drop(second);
+    operation(home.path(), state.path(), Exclusive, false).unwrap();
+}
+
 /// CLI-level refusal: a held operation lock turns the opposite kind of
 /// command away with exit 75 before it reads configuration or
 /// repositories, and cron update refusal is silent.
@@ -488,6 +551,11 @@ fn cli_commands_refuse_the_opposite_operation_kind_with_75() {
     let cron = run(&["update", "--cron"]);
     assert_eq!(cron.status.code(), Some(75));
     assert!(cron.stdout.is_empty() && cron.stderr.is_empty(), "{cron:?}");
+    // Only the scheduled run leaves a line, not the hand-run one above.
+    assert_eq!(
+        cron_log(state.path()),
+        ["skip busy another update, init, or push is running"]
+    );
     // An XDG override does not bypass the HOME-keyed lock.
     let bypass = Command::new(env!("CARGO_BIN_EXE_dot"))
         .args(["doctor"])
@@ -510,11 +578,109 @@ fn cli_commands_refuse_the_opposite_operation_kind_with_75() {
     let cron = run(&["update", "--cron"]);
     assert_eq!(cron.status.code(), Some(75));
     assert!(cron.stdout.is_empty() && cron.stderr.is_empty(), "{cron:?}");
+    assert_eq!(
+        cron_log(state.path())[1..],
+        ["skip busy a test, doctor, or fetch is running"]
+    );
+    // The run did nothing, so nothing speaks of it as the last run.
+    for stamp in [
+        dot::update_status::last_run_path(state.path()),
+        dot::update_status::last_failure_path(state.path()),
+        dot::update_status::last_success_path(state.path()),
+        dot::update_status::last_converged_path(state.path()),
+    ] {
+        assert!(!stamp.exists(), "{}", stamp.display());
+    }
     for args in [vec!["doctor"], vec!["fetch"]] {
         let output = run(&args);
         assert_ne!(output.status.code(), Some(75), "{args:?}: {output:?}");
     }
     drop(inspection);
+}
+
+/// The lock of an older release refuses a scheduled run too, and a release
+/// continuation that is refused failed: it is not a skip.
+#[test]
+fn cron_refusals_by_the_update_lock_are_recorded() {
+    let home = TempDir::new("op-cron-home").unwrap();
+    let state = TempDir::new("op-cron-state").unwrap();
+    let run = |continuation: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dot"));
+        command
+            .args(["update", "--force", "--cron"])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home.path())
+            .env("XDG_STATE_HOME", state.path())
+            .stdin(std::process::Stdio::null());
+        if continuation {
+            command.env("DOT_REEXEC_ONCE", "1");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(75), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    };
+    let guard = update_lock::acquire(state.path(), false, &log(), None, &mut Vec::new()).unwrap();
+    run(false);
+    assert_eq!(
+        cron_log(state.path()),
+        ["skip busy another update, init, or push is running"]
+    );
+    run(true);
+    let lines = cron_log(state.path());
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[1].starts_with("fail update"), "{lines:?}");
+    drop(guard);
+}
+
+/// The older lock can also refuse an update that already holds the operation
+/// lock: a record in it that nobody can read, written moments ago, may belong
+/// to a live run. That refusal leaves its line too.
+#[test]
+fn a_cron_refusal_after_the_operation_lock_is_recorded() {
+    let home = TempDir::new("op-late-home").unwrap();
+    let state = TempDir::new("op-late-state").unwrap();
+    let lock = update_lock::lock_path(state.path());
+    std::fs::create_dir_all(&lock).unwrap();
+    let record = update_lock::owner_file(&lock);
+    std::fs::write(&record, "garbage\n").unwrap();
+    // A time in the future counts as recent however slow this machine is.
+    std::fs::File::options()
+        .write(true)
+        .open(&record)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+        .unwrap();
+    // An old directory is not one that a run is just setting up, which the
+    // operation lock would refuse first.
+    std::fs::File::open(&lock)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    drop(
+        operation(
+            home.path(),
+            state.path(),
+            update_lock::OperationMode::Exclusive,
+            true,
+        )
+        .unwrap(),
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_dot"))
+        .args(["update", "--cron"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", home.path())
+        .env("XDG_STATE_HOME", state.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(75), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(
+        cron_log(state.path()),
+        ["skip busy another update, init, or push is running"]
+    );
 }
 
 /// Crash robustness: a holder killed with SIGKILL releases the flock
