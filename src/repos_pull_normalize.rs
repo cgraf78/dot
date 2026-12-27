@@ -7,10 +7,11 @@
 //! object id. Raw `diff` captures stay in memory — the shell's
 //! scratch files are an unobservable implementation detail.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::Path;
 
+use crate::digest::ObjectFormat;
 use crate::repos_base::run_git;
 use crate::repos_pull_queries::terminated_records;
 use crate::{repos_overlays, temp};
@@ -180,33 +181,88 @@ fn is_snapshot_identity(identity: &str) -> bool {
         && ino.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// Committed object type behind [`commit_path_type`].
+/// What a directory of the pulled commit was in the commit before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommitPathType {
-    /// A file payload.
-    Blob,
-    /// A directory.
-    Tree,
-    /// No such path at this commit (rc 0 with `missing`).
-    Missing,
+pub enum DirBefore {
+    /// The same path was a directory.
+    Dir,
+    /// The path was a file or did not exist.
+    New,
+    /// The path was a submodule, whose content this repository did not record.
+    Submodule,
 }
 
-/// `_repo_commit_path_type`: the object type of `relative` at
-/// `commit`. `None` is any other failure (rc 1).
-pub fn commit_path_type(
-    prefix: &[OsString],
-    commit: &str,
-    relative: &str,
-) -> Option<CommitPathType> {
-    let spec = format!("{commit}:{relative}");
-    let oid = match command_text(prefix, &["rev-parse", "--verify", &spec]) {
-        Some(oid) => oid,
-        None => return Some(CommitPathType::Missing),
-    };
-    match command_text(prefix, &["cat-file", "-t", &oid]).as_deref() {
-        Some("blob") => Some(CommitPathType::Blob),
-        Some("tree") => Some(CommitPathType::Tree),
-        _ => None,
+/// Every directory of `after` that holds a change since `before`, read with a
+/// single Git call.
+///
+/// An update checks each directory above each file it changed. Asking Git about
+/// them one at a time cost four processes per directory and file, during which
+/// the checkout had moved but its new files were not linked yet.
+#[derive(Debug)]
+pub struct UpdatedDirs {
+    entries: HashMap<Vec<u8>, DirBefore>,
+}
+
+impl UpdatedDirs {
+    /// Read the directories, or `None` when Git cannot compare the commits or
+    /// answers in another form than expected.
+    pub fn read(prefix: &[OsString], before: &str, after: &str) -> Option<Self> {
+        const DIR: &str = "040000";
+        const SUBMODULE: &str = "160000";
+        let args = [
+            "diff-tree",
+            "-r",
+            "-t",
+            // A setting of the repository can hide a submodule that is gone.
+            "--ignore-submodules=none",
+            "--raw",
+            "--no-renames",
+            "-z",
+            before,
+            after,
+            "--",
+        ];
+        let listing = match run_git(prefix, &args) {
+            Some(output) if output.status.success() => output.stdout,
+            _ => return None,
+        };
+        let records = terminated_records(&listing);
+        if records.len() % 2 != 0 {
+            return None;
+        }
+        let mut entries = HashMap::new();
+        let mut submodules = Vec::new();
+        for pair in records.chunks_exact(2) {
+            // `:<old mode> <new mode> <old object> <new object> <status>`
+            let header = std::str::from_utf8(pair[0]).ok()?.strip_prefix(':')?;
+            let mut modes = header.split(' ');
+            let (old_mode, new_mode) = (modes.next()?, modes.next()?);
+            // A path that changed its type can come as two records, one that
+            // removes the old entry and one that adds the new.
+            if old_mode == SUBMODULE {
+                submodules.push(pair[1]);
+            }
+            if new_mode == DIR {
+                let was = if old_mode == DIR {
+                    DirBefore::Dir
+                } else {
+                    DirBefore::New
+                };
+                entries.insert(pair[1].to_vec(), was);
+            }
+        }
+        for path in submodules {
+            if let Some(was) = entries.get_mut(path) {
+                *was = DirBefore::Submodule;
+            }
+        }
+        Some(Self { entries })
+    }
+
+    /// What the directory `relative` was before, or `None` when it is not a
+    /// directory of the pulled commit that holds a change.
+    pub fn before(&self, relative: &str) -> Option<DirBefore> {
+        self.entries.get(relative.as_bytes()).copied()
     }
 }
 
@@ -214,12 +270,9 @@ pub fn commit_path_type(
 /// `relative` must be a plain directory whose `after` tree entry is
 /// a tree; parents absent from `before` must either match the
 /// snapshot or take a umask ceiling under `mask`.
-#[allow(clippy::too_many_arguments)]
 pub fn normalize_updated_path_parents(
-    prefix: &[OsString],
     root: &str,
-    before: &str,
-    after: &str,
+    dirs: &UpdatedDirs,
     relative: &str,
     snapshot: &str,
     mask: u32,
@@ -240,14 +293,10 @@ pub fn normalize_updated_path_parents(
         if !is_plain_dir(path) {
             return false;
         }
-        match commit_path_type(prefix, after, &relative_parent) {
-            Some(CommitPathType::Tree) => {}
-            _ => return false,
-        }
-        match commit_path_type(prefix, before, &relative_parent) {
-            Some(CommitPathType::Tree) => continue,
-            None => return false,
-            _ => {}
+        match dirs.before(&relative_parent) {
+            Some(DirBefore::Dir) => continue,
+            Some(DirBefore::New) => {}
+            Some(DirBefore::Submodule) | None => return false,
         }
         let identity = match identity_of(path) {
             Some(identity) => identity,
@@ -273,14 +322,12 @@ pub fn normalize_updated_path_parents(
 /// its path for base checkouts.
 #[allow(clippy::too_many_arguments)]
 pub fn normalize_updated_path(
-    prefix: &[OsString],
     root: &str,
     kind: &str,
     relative: &str,
     mode: &str,
     oid: &str,
-    before: &str,
-    after: &str,
+    dirs: &UpdatedDirs,
     snapshot: &str,
     home: &str,
     overlays: &[String],
@@ -289,7 +336,7 @@ pub fn normalize_updated_path(
     if !repos_overlays::init_safe_relative_path(relative) {
         return false;
     }
-    if !normalize_updated_path_parents(prefix, root, before, after, relative, snapshot, mask) {
+    if !normalize_updated_path_parents(root, dirs, relative, snapshot, mask) {
         return false;
     }
     if mode == "120000" {
@@ -311,12 +358,12 @@ pub fn normalize_updated_path(
         Some(identity) => identity,
         None => return false,
     };
-    match command_text(
-        prefix,
-        &["hash-object", "--no-filters", "--", &target_string(&target)],
-    ) {
-        Some(current) if current == oid => {}
-        _ => return false,
+    let Some(format) = ObjectFormat::of(oid) else {
+        return false;
+    };
+    let is_unchanged = || format.file_blob_id(&target).is_ok_and(|id| id == oid);
+    if !is_unchanged() {
+        return false;
     }
     let ceiling = if mode == "100755" { 0o777 } else { 0o666 };
     if temp::apply_umask_ceiling(&target, Some(ceiling), mask).is_err() {
@@ -325,15 +372,7 @@ pub fn normalize_updated_path(
     if identity_of(&target).as_deref() != Some(identity.as_str()) {
         return false;
     }
-    matches!(
-        command_text(prefix, &["hash-object", "--no-filters", "--", &target_string(&target)]),
-        Some(current) if current == oid
-    )
-}
-
-/// Lossy path text for git argv, like the shell's unquoted expansion.
-fn target_string(target: &Path) -> String {
-    target.to_string_lossy().into_owned()
+    is_unchanged()
 }
 
 /// `_repo_normalize_updated_paths`: validate the whole
@@ -389,6 +428,9 @@ pub fn normalize_updated_paths(
     if records.len() % 2 != 0 {
         return false;
     }
+    let Some(dirs) = UpdatedDirs::read(prefix, before, after) else {
+        return false;
+    };
     for pair in records.chunks_exact(2) {
         let header = String::from_utf8_lossy(pair[0]);
         let relative = String::from_utf8_lossy(pair[1]);
@@ -418,8 +460,7 @@ pub fn normalize_updated_paths(
             return false;
         }
         if !normalize_updated_path(
-            prefix, root, kind, &relative, new_mode, new_oid, before, after, snapshot, home,
-            overlays, mask,
+            root, kind, &relative, new_mode, new_oid, &dirs, snapshot, home, overlays, mask,
         ) {
             return false;
         }
