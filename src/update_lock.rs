@@ -1041,6 +1041,29 @@ pub fn acquire_operation(
     prior_token: Option<&str>,
     warn_sink: &mut dyn std::io::Write,
 ) -> Result<OperationGuard> {
+    acquire_operation_attempt(
+        home,
+        legacy_state,
+        mode,
+        quiet,
+        log,
+        prior_token,
+        warn_sink,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_operation_attempt(
+    home: &Path,
+    legacy_state: &Path,
+    mode: OperationMode,
+    quiet: bool,
+    log: &Log,
+    prior_token: Option<&str>,
+    warn_sink: &mut dyn std::io::Write,
+    attempt: u32,
+) -> Result<OperationGuard> {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::os::unix::io::AsRawFd as _;
@@ -1166,6 +1189,37 @@ pub fn acquire_operation(
 
     if mode == OperationMode::Exclusive {
         record_operation_holder(&file);
+    }
+    // The lock is the inode, not the name: if the file was unlinked or
+    // replaced while it was being taken, this descriptor locks an
+    // orphan nobody else will open, and the next run would lock the
+    // replacement beside us. Reopen the live name instead. Bounded:
+    // a name that keeps being replaced is an error, not a spin.
+    let live = std::fs::symlink_metadata(&path).is_ok_and(|meta| {
+        meta.dev() == file.metadata().map(|m| m.dev()).unwrap_or(0)
+            && meta.ino() == file.metadata().map(|m| m.ino()).unwrap_or(0)
+    });
+    if !live {
+        drop(file);
+        if attempt >= 10 {
+            return Err(Error::Io {
+                context: "operation lock file keeps being replaced",
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    path.display().to_string(),
+                ),
+            });
+        }
+        return acquire_operation_attempt(
+            home,
+            legacy_state,
+            mode,
+            quiet,
+            log,
+            prior_token,
+            warn_sink,
+            attempt + 1,
+        );
     }
     Ok(OperationGuard {
         file: Some(file),

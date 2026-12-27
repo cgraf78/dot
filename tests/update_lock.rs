@@ -516,3 +516,90 @@ fn cli_commands_refuse_the_opposite_operation_kind_with_75() {
     }
     drop(inspection);
 }
+
+/// Crash robustness: a holder killed with SIGKILL releases the flock
+/// with its descriptor, and a killed waiter leaves nothing behind.
+#[test]
+fn operation_lock_survives_killed_holder_and_waiter() {
+    use update_lock::OperationMode::{Exclusive, Shared};
+    // Child mode: hold or contend, publish readiness, then sleep.
+    if let Ok(spec) = std::env::var("DOT_OP_LOCK_CHILD") {
+        let mut parts = spec.split('|');
+        let (home, state, mode, ready) = (
+            parts.next().unwrap().to_owned(),
+            parts.next().unwrap().to_owned(),
+            parts.next().unwrap().to_owned(),
+            parts.next().unwrap().to_owned(),
+        );
+        let mode = if mode == "exclusive" {
+            Exclusive
+        } else {
+            Shared
+        };
+        let _guard = operation(
+            std::path::Path::new(&home),
+            std::path::Path::new(&state),
+            mode,
+            true,
+        );
+        std::fs::write(&ready, b"ready").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        return;
+    }
+    let home = TempDir::new("op-kill-home").unwrap();
+    let state = TempDir::new("op-kill-state").unwrap();
+    let spawn_child = |mode: &str, ready: &std::path::Path| {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "operation_lock_survives_killed_holder_and_waiter",
+                "--nocapture",
+            ])
+            .env(
+                "DOT_OP_LOCK_CHILD",
+                format!(
+                    "{}|{}|{mode}|{}",
+                    home.path().display(),
+                    state.path().display(),
+                    ready.display()
+                ),
+            )
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let wait_ready = |ready: &std::path::Path| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready.exists() {
+            assert!(std::time::Instant::now() < deadline, "child never ready");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    // Holder killed -9: the next operation proceeds, no stale reclaim.
+    let ready = home.path().join("holder-ready");
+    let mut holder = spawn_child("exclusive", &ready);
+    wait_ready(&ready);
+    assert!(matches!(
+        operation(home.path(), state.path(), Shared, true),
+        Err(Error::LockBusy { .. })
+    ));
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    operation(home.path(), state.path(), Shared, true).unwrap();
+    // Waiter killed -9 while contending: holder unaffected, and the
+    // lock is clean once the holder releases.
+    let guard = operation(home.path(), state.path(), Exclusive, true).unwrap();
+    let ready = home.path().join("waiter-ready");
+    let mut waiter = spawn_child("exclusive", &ready);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    waiter.kill().unwrap();
+    waiter.wait().unwrap();
+    assert!(matches!(
+        operation(home.path(), state.path(), Shared, true),
+        Err(Error::LockBusy { .. })
+    ));
+    drop(guard);
+    operation(home.path(), state.path(), Exclusive, true).unwrap();
+}
