@@ -79,8 +79,9 @@ expected_digest=${BASH_REMATCH[1]}
 command -v curl >/dev/null 2>&1 || die 'curl is required'
 
 # Three attempts can consume at most about 95 seconds: retry-max-time may begin
-# one final 30-second transfer after its 65-second retry window. The request
-# therefore remains well below the workflow's five-minute cap.
+# one final 30-second transfer after its 65-second retry window. Waiting out a
+# refusal (below) adds at most about 70 seconds. The request therefore remains
+# well below the workflow's five-minute cap.
 curl_args=(
   --fail
   --silent
@@ -96,12 +97,41 @@ curl_args=(
   --speed-time 15
 )
 
+# Fetch install.sh into $installer and leave the HTTP status of the answer in
+# $http_status (000 without an answer). Extra arguments override curl_args.
+fetch_installer() {
+  http_status=$(curl "${curl_args[@]}" "$@" --write-out '%{http_code}' \
+    --output "$installer" "$installer_url")
+}
+
+# Whether GitHub itself asks to come back later. `dot` applies the same rule
+# to its own download of this file (is_refusal in src/shdeps_provider.rs).
+is_refused() {
+  [[ $http_status == 429 || $http_status == 5[0-9][0-9] ]]
+}
+
+# Try again after growing pauses for about a minute, as long as GitHub refuses.
+# A missing revision or network does not get better by waiting.
+wait_out_refusal() {
+  local give_up=$((SECONDS + 60)) pause
+  is_refused || return 1
+  printf 'shdeps-lock: GitHub answered HTTP %s; trying again for up to 60s\n' \
+    "$http_status" >&2
+  for pause in 5 10 15 20; do
+    ((SECONDS + pause < give_up)) || return 1
+    sleep "$pause"
+    ! fetch_installer --retry 0 --max-time 10 || return 0
+    is_refused || return 1
+  done
+  return 1
+}
+
 tmpdir=${TMPDIR:-/tmp}
 installer=$(mktemp "$tmpdir/dot-shdeps-install.XXXXXXXX") ||
   die 'could not create a temporary installer file'
 trap 'rm -f -- "$installer"' EXIT
 installer_url="https://raw.githubusercontent.com/cgraf78/shdeps/$revision/install.sh"
-if ! curl "${curl_args[@]}" --output "$installer" "$installer_url"; then
+if ! fetch_installer && ! wait_out_refusal; then
   die "revision or install.sh is not available from cgraf78/shdeps: $revision"
 fi
 

@@ -116,7 +116,9 @@ To introduce a config key:
 `pinned` runs only the Shdeps installer Dot reviewed. A development checkout at
 `${SHDEPS_GIT_DEV_DIR:-$HOME/git}/shdeps` is selected only when its revision and
 installer digest match `support/shdeps.lock`; otherwise Dot uses a matching
-managed install or downloads the installer from the locked revision. The lock
+managed install or downloads the installer from the locked revision. When GitHub
+refuses that download as overloaded (HTTP 429 or 5xx), Dot says so and keeps
+trying for up to a minute; other failures end after three quick tries. The lock
 pins that installer, not the Shdeps release it installs, and each release brings
 its own installer. `dot doctor` therefore accepts a managed install whose
 installer differs from the lock, and checks its binary and ABI.
