@@ -215,6 +215,93 @@ sys.exit(1 if pty.spawn(sys.argv[1:]) else 0)
     'the file named on the terminal holds the whole output'
 fi
 
+# A successful hook's warnings show in a normal update, one line each and in
+# the order given, whatever the hook did with its own stderr. The rest of its
+# output stays hidden, and a failed hook's warning is not said twice.
+rm -f "$extensions/merge-hooks.d"/*.sh
+cat >"$extensions/merge-hooks.d/10-warns.sh" <<'HOOK'
+merge() {
+  dot_hook_log 'only a log line'
+  printf 'only on stderr\n' >&2
+  dot_hook_warn '    warning: first'
+  (dot_hook_warn 'from a subshell')
+  dot_hook_warn 'silenced' 2>/dev/null
+  dot_hook_warn $'two\nlines' and words
+  dot_hook_warn ''
+}
+HOOK
+cat >"$extensions/merge-hooks.d/20-calm.sh" <<'HOOK'
+merge() { dot_hook_log 'calm'; }
+HOOK
+cat >"$extensions/merge-hooks.d/25-unfiled.sh" <<'HOOK'
+merge() {
+  # A folder in place of the file: the warning cannot be filed.
+  mkdir "$_dot_hook_warnings_file" || return 0
+  dot_hook_warn 'lost'
+  printf 'went on\n' >"$HOME/unfiled"
+}
+HOOK
+cat >"$extensions/merge-hooks.d/30-last.serial.sh" <<'HOOK'
+merge() { dot_hook_warn 'last'; }
+HOOK
+chmod 0644 "$extensions/merge-hooks.d"/*.sh
+set +e
+warning_errors=$(run_dot "$home" "$state" update 2>&1 >"$home/warning.out")
+warning_status=$?
+set -e
+assert_eq 0 "$warning_status" 'a warning does not fail the update'
+assert_eq "  warning: 10-warns: first
+  warning: 10-warns: from a subshell
+  warning: 10-warns: silenced
+  warning: 10-warns: two lines and words
+  warning: 30-last: last" "$warning_errors" \
+  'a normal update shows the warnings of successful hooks and nothing else'
+assert_contains '4 configs merged' "$(<"$home/warning.out")" \
+  'hooks that warn count as merged'
+[[ $(<"$home/warning.out") != *'log line'* ]] ||
+  fail 'a normal update shows the log lines of successful hooks'
+assert_eq 'went on' "$(cat "$home/unfiled")" \
+  'a warning that cannot be filed does not stop its hook'
+for quiet_flag in --quiet --cron; do
+  quiet_output=$(run_dot "$home" "$state" update "$quiet_flag" 2>&1)
+  assert_eq '' "$quiet_output" "update $quiet_flag leaves the warnings out"
+done
+verbose_output=$(run_dot "$home" "$state" update --verbose 2>&1)
+assert_contains 'only a log line' "$verbose_output" \
+  'a verbose update shows the whole output of a hook'
+assert_eq 1 "$(grep -c 'from a subshell' <<<"$verbose_output")" \
+  'a verbose update shows each warning once'
+
+if command -v jq >/dev/null 2>&1; then
+  # Dot's own helpers warn through the same function as the hooks.
+  rm -f "$extensions/merge-hooks.d"/*.sh
+  printf '{"a": 1}\n' >"$home/layer.json"
+  printf 'not json\n' >"$home/settings.json"
+  cat >"$extensions/merge-hooks.d/10-layer.sh" <<'HOOK'
+merge() {
+  dot_json_layer Example "$HOME/layer.json" "$HOME/settings.json" '.[0] * .[1]'
+}
+HOOK
+  chmod 0644 "$extensions/merge-hooks.d"/*.sh
+  layer_output=$(run_dot "$home" "$state" update 2>&1)
+  assert_contains "  warning: 10-layer: corrupt $home/settings.json" \
+    "$layer_output" 'a warning from a public helper shows as well'
+fi
+
+rm -f "$extensions/merge-hooks.d"/*.sh
+cat >"$extensions/merge-hooks.d/10-gives-up.sh" <<'HOOK'
+merge() {
+  dot_hook_warn 'cannot go on'
+  return 1
+}
+HOOK
+chmod 0644 "$extensions/merge-hooks.d"/*.sh
+set +e
+gives_up_output=$(run_dot "$home" "$state" update 2>&1)
+set -e
+assert_eq 1 "$(grep -c '^ .*cannot go on' <<<"$gives_up_output")" \
+  "a failed hook's warning shows once, in its output"
+
 # Exercise the real update coordinator, not the run_dot shell helper: `$!`
 # must name dot itself so TERM proves the registered capture owns the exact
 # fresh-Bash worker rather than an intermediate wrapper. The TERM-ignoring

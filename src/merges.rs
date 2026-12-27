@@ -657,6 +657,9 @@ struct ResultRecord {
     /// Set when the hook's session could not be torn down.
     cleanup: Option<Teardown>,
     has_merge: bool,
+    /// What the hook warned about, one cleaned line per warning. Shown only
+    /// for a hook that succeeded; the output of a failed one has them too.
+    warnings: Vec<String>,
     elapsed_ms: i64,
 }
 
@@ -775,6 +778,7 @@ fn run_one(
             note: None,
             cleanup: None,
             has_merge: false,
+            warnings: Vec::new(),
             elapsed_ms: 0,
         };
     }
@@ -816,6 +820,7 @@ fn run_one(
     let (note, cleanup) = worker_reports(rc, cleanup.as_ref(), || {
         crate::doctor_orchestrator::FailureNote::read(&result)
     });
+    let warnings = read_warnings(&result);
     let _ = std::fs::remove_dir_all(&temporary);
     ResultRecord {
         hook,
@@ -824,7 +829,51 @@ fn run_one(
         note,
         cleanup,
         has_merge,
+        warnings,
         elapsed_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+    }
+}
+
+/// Where the worker files a merge hook's warnings: next to the result file
+/// (`worker.sh` derives the same path as `$result.warnings`).
+fn warnings_path(result: &Path) -> PathBuf {
+    let mut path = result.as_os_str().to_os_string();
+    path.push(".warnings");
+    PathBuf::from(path)
+}
+
+/// Bound on the warnings read from one hook. It only stops a runaway hook, so
+/// it is far above what a hook that means to be read would write.
+const WARNINGS_MAX_BYTES: u64 = 64 * 1024;
+
+/// Longest warning line. It has room for a path or a checksum in a sentence.
+const WARNING_MAX_BYTES: usize = 400;
+
+/// The warnings a worker filed for `result`, in the order it gave them.
+fn read_warnings(result: &Path) -> Vec<String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    // No file is the normal case: the hook had nothing to warn about.
+    let read = std::fs::File::open(warnings_path(result))
+        .and_then(|file| file.take(WARNINGS_MAX_BYTES).read_to_end(&mut bytes));
+    if read.is_err() {
+        return Vec::new();
+    }
+    bytes
+        .split(|byte| *byte == b'\n')
+        .map(warning_line)
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// One warning as a single line, without the `warning:` that many hooks write
+/// themselves, because the update puts its own in front.
+fn warning_line(text: &[u8]) -> String {
+    let text = crate::redact::credentials(&String::from_utf8_lossy(text));
+    let line = crate::update_status::clean_field(&text, WARNING_MAX_BYTES);
+    match line.strip_prefix("warning:") {
+        Some(rest) => rest.trim_start().to_string(),
+        None => line,
     }
 }
 
@@ -897,6 +946,7 @@ fn wait_for_worker(
                     note: None,
                     cleanup: None,
                     has_merge: false,
+                    warnings: Vec::new(),
                     elapsed_ms: 0,
                 };
             }
@@ -1108,6 +1158,15 @@ fn replay(
                         record.hook.key.to_string_lossy()
                     ),
                 );
+            }
+        } else if !inputs.quiet {
+            // The hook did its work, but it warned for somebody to read, and
+            // the rest of its output is dropped here.
+            let key = record.hook.key.to_string_lossy();
+            for warning in &record.warnings {
+                inputs
+                    .log
+                    .warn(err, &format!("  warning: {key}: {warning}"));
             }
         }
     }
@@ -1428,6 +1487,7 @@ mod tests {
             note: None,
             cleanup: None,
             has_merge: true,
+            warnings: Vec::new(),
             elapsed_ms: 7,
         };
         let mut out = Vec::new();
@@ -1505,6 +1565,7 @@ mod tests {
             note: Some(note.to_vec()),
             cleanup: None,
             has_merge: true,
+            warnings: Vec::new(),
             elapsed_ms: 7,
         };
         let mut out = Vec::new();
@@ -1646,6 +1707,7 @@ mod tests {
                 note: Some(b"the note".to_vec()),
                 cleanup: None,
                 has_merge: true,
+                warnings: Vec::new(),
                 elapsed_ms: 7,
             };
             let mut err = Vec::new();
@@ -1777,6 +1839,7 @@ mod tests {
                 hook_failed: note.is_some(),
             }),
             has_merge: true,
+            warnings: Vec::new(),
             elapsed_ms: 7,
         };
         // A file that ended before it defined a merge has no row.
@@ -1899,6 +1962,7 @@ mod tests {
                 hook_failed: true,
             }),
             has_merge: true,
+            warnings: Vec::new(),
             elapsed_ms: 7,
         };
         assert_eq!(record(b"Git\n").failure_detail(), detail);
@@ -2043,6 +2107,7 @@ mod tests {
             note: None,
             cleanup: None,
             has_merge: true,
+            warnings: Vec::new(),
             elapsed_ms: 7,
         };
         let mut out = Vec::new();
@@ -2067,6 +2132,41 @@ mod tests {
              \x20 ok       tmux                         7ms\n\
              \x20   warning: tmux merge skipped: HOME is not the account home\n"
         );
+    }
+
+    #[test]
+    fn warnings_are_read_as_clean_single_lines() {
+        let scope = TempDir::new("merge-warnings").expect("fixture");
+        let result = scope.path().join("001.has_merge");
+        assert!(super::read_warnings(&result).is_empty(), "no file");
+
+        let file = super::warnings_path(&result);
+        std::fs::write(
+            &file,
+            b"    warning: \x1b[33mcolored\x1b[0m\n\n  warning:\ntwo\t  words\n\
+              https://user:secret@host/x \xff\ncut off",
+        )
+        .expect("warnings");
+        assert_eq!(
+            super::read_warnings(&result),
+            [
+                "colored",
+                "two words",
+                "https://***@host/x \u{fffd}",
+                "cut off"
+            ],
+        );
+
+        // A long line is cut, and what a runaway hook wrote past the bound is
+        // not read.
+        let bound = usize::try_from(super::WARNINGS_MAX_BYTES).expect("bound");
+        let mut long = vec![b'x'; bound];
+        long.extend_from_slice(b"\npast the bound\n");
+        std::fs::write(&file, long).expect("long warning");
+        let lines = super::read_warnings(&result);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].len(), super::WARNING_MAX_BYTES);
+        assert!(lines[0].ends_with('…'));
     }
 
     #[test]
@@ -2188,6 +2288,7 @@ mod tests {
                     note: None,
                     cleanup: None,
                     has_merge: true,
+                    warnings: Vec::new(),
                     elapsed_ms: 7,
                 });
             });

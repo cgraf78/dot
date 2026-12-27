@@ -46,6 +46,17 @@ _log_dim() {
 }
 
 # Warning message (yellow, always prints to stderr).
+#
+# A merge hook's stdout and stderr reach the coordinator as one stream, which
+# a normal update drops when the hook succeeds. The worker therefore names a
+# file that also takes each warning as one line. Bash writes a text in pieces
+# that end at each newline, so newlines become spaces first: a single piece
+# stays whole when subshells warn at once. A failed append must not fail the
+# hook.
 _warn() {
   echo "${_C_YELLOW}$*${_C_RESET}" >&2
+  [[ -n "${_dot_hook_warnings_file:-}" ]] || return 0
+  local text="$*"
+  text=${text//$'\n'/ }
+  printf '%s\n' "$text" 2>/dev/null >>"$_dot_hook_warnings_file" || :
 }
