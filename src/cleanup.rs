@@ -151,6 +151,109 @@ pub fn entry_stdio_open(descriptor: i32) -> bool {
     (0..=2).contains(&descriptor) && mask & (1 << descriptor) != 0
 }
 
+/// Keeps programs from being started while a descriptor is not marked
+/// close-on-exec yet.
+///
+/// A program inherits every descriptor that is open and unmarked when it is
+/// forked. macOS cannot create a socket pair, a pipe or a terminal pair marked:
+/// that takes a second call, and another thread can fork in between. Its program
+/// then has the descriptor for life. If that is the lease of a session, Dot
+/// waits for the program although it has nothing to do with the session, and
+/// reports a command that has ended as one that left something running.
+///
+/// Whoever creates such descriptors or forks takes the pass first. Forks exclude
+/// each other too, since the standard library makes a pipe of its own for each.
+pub(crate) struct ForkGate {
+    taken: Mutex<bool>,
+    freed: std::sync::Condvar,
+}
+
+/// The right to create descriptors or to fork, given back when it is dropped.
+/// Unlike a mutex guard, another thread may do that.
+pub(crate) struct ForkPass(&'static ForkGate);
+
+static FORK_GATE: ForkGate = ForkGate::new();
+
+impl ForkGate {
+    const fn new() -> Self {
+        Self {
+            taken: Mutex::new(false),
+            freed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn enter(&'static self) -> ForkPass {
+        let taken = self.taken.lock().unwrap_or_else(|error| error.into_inner());
+        let mut taken = self
+            .freed
+            .wait_while(taken, |taken| *taken)
+            .unwrap_or_else(|error| error.into_inner());
+        *taken = true;
+        ForkPass(self)
+    }
+
+    /// [`Self::enter`] for a caller with a deadline: `None` once it is over.
+    fn enter_until(&'static self, deadline: Instant) -> Option<ForkPass> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let taken = self.taken.lock().unwrap_or_else(|error| error.into_inner());
+        let (mut taken, _) = self
+            .freed
+            .wait_timeout_while(taken, left, |taken| *taken)
+            .unwrap_or_else(|error| error.into_inner());
+        if *taken {
+            return None;
+        }
+        *taken = true;
+        Some(ForkPass(self))
+    }
+}
+
+impl Drop for ForkPass {
+    fn drop(&mut self) {
+        let mut taken = self
+            .0
+            .taken
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *taken = false;
+        self.0.freed.notify_one();
+    }
+}
+
+/// Whether this kernel can only mark a descriptor after it has created it.
+const MARKS_LATE: bool = !cfg!(any(target_os = "linux", target_os = "android"));
+
+/// The pass of [`FORK_GATE`], or nothing where no one needs it. Hold it only
+/// from the creation of a descriptor to its mark, or for a fork.
+pub(crate) fn fork_pass() -> Option<ForkPass> {
+    MARKS_LATE.then(|| FORK_GATE.enter())
+}
+
+/// The pass of a launch, which covers the fork and not all of `spawn`: that
+/// returns only when the program runs, and one that starts slowly must not hold
+/// up the others. The thread that hears from the child gives the pass back, and
+/// it does so before anything else. If the child never came to be, the
+/// launching thread does.
+///
+/// The child enters its working directory before it reports, so one on a network
+/// volume that does not answer holds up every launch, not only its own.
+#[derive(Clone, Default)]
+struct LaunchPass(std::sync::Arc<Mutex<Option<ForkPass>>>);
+
+impl LaunchPass {
+    fn take(&self) {
+        let pass = fork_pass();
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = pass;
+    }
+
+    fn give_back(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
+}
+
 /// Create an internal socket pair that cannot alias stdin, stdout, or stderr.
 ///
 /// `socketpair(2)` returns the lowest available descriptors. A caller that
@@ -162,7 +265,9 @@ pub(crate) fn internal_stream_pair() -> std::io::Result<(
     std::os::unix::net::UnixStream,
     std::os::unix::net::UnixStream,
 )> {
+    let pass = fork_pass();
     let (left, right) = std::os::unix::net::UnixStream::pair()?;
+    drop(pass);
     use std::os::fd::{FromRawFd as _, IntoRawFd as _};
     let left = normalize_internal_fd(left.into_raw_fd())?;
     let right = normalize_internal_fd(right.into_raw_fd())?;
@@ -178,7 +283,9 @@ fn internal_datagram_pair() -> std::io::Result<(
     std::os::unix::net::UnixDatagram,
 )> {
     use std::os::fd::{FromRawFd as _, IntoRawFd as _};
+    let pass = fork_pass();
     let (left, right) = std::os::unix::net::UnixDatagram::pair()?;
+    drop(pass);
     // Keep default buffer sizes: a large buffer queues bulk stdout flood
     // ahead of stderr diagnostics and the finish record, starving them
     // behind a blocked sink (head-of-line blocking). Small buffers keep
@@ -3178,7 +3285,8 @@ pub(crate) fn isolate(command: &mut Command) {
 
 /// Per-thread launch barrier. A handled signal delivered to the spawning
 /// thread remains pending until the child session has both exec'd and been
-/// registered as owned. No process-global mutex is held, so parallel suite
+/// registered as owned. No process-global mutex is held meanwhile (where forks
+/// exclude each other, [`ForkGate`] covers the fork alone), so parallel suite
 /// launches remain concurrent.
 struct BlockedLaunchSignals {
     previous: libc::sigset_t,
@@ -4615,6 +4723,10 @@ fn snapshot(mut command: Command, deadline: Instant) -> Option<Vec<u8>> {
     let fork_registration = STATUS_CHILD_FORK_REGISTRATION
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    let pass = match MARKS_LATE.then(|| FORK_GATE.enter_until(deadline)) {
+        Some(None) => return None,
+        pass => pass.flatten(),
+    };
     let mut child = match command
         .stdin(Stdio::null())
         .stdout(Stdio::from(std::os::fd::OwnedFd::from(writer)))
@@ -4624,6 +4736,7 @@ fn snapshot(mut command: Command, deadline: Instant) -> Option<Vec<u8>> {
         Ok(child) => child,
         Err(_) => return None,
     };
+    drop(pass);
     let _registration = StatusChildRegistration::new(child.id());
     drop(fork_registration);
     drop(launch);
@@ -5867,6 +5980,7 @@ fn forward_terminal() -> Option<(ForwardReader, Stdio)> {
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };
     // SAFETY: TIOCGWINSZ only fills the zeroed winsize it is handed.
     let sized = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ as _, &mut size) } == 0;
+    let pass = fork_pass();
     let (master, slave) = terminal_pair()?;
     // Move both above the standard descriptors (one closed at entry must not
     // be reused) with close-on-exec set in the same step.
@@ -5877,7 +5991,9 @@ fn forward_terminal() -> Option<(ForwardReader, Stdio)> {
         unsafe { libc::close(fd) };
         (lifted >= 0).then_some(lifted)
     };
-    let (master, slave) = match (lift(master), lift(slave)) {
+    let (master, slave) = (lift(master), lift(slave));
+    drop(pass);
+    let (master, slave) = match (master, slave) {
         (Some(master), Some(slave)) => (master, slave),
         (master, slave) => {
             for fd in [master, slave].into_iter().flatten() {
@@ -6498,6 +6614,8 @@ fn spawn_owned_child_authorized(
         });
     }
     let registrar_mask = blocked.previous();
+    let pass = LaunchPass::default();
+    let forked = pass.clone();
     let registrar = std::thread::spawn(
         move || -> std::io::Result<LaunchDecision<StatusChildRegistration>> {
             let error = unsafe {
@@ -6508,7 +6626,9 @@ fn spawn_owned_child_authorized(
                 return Err(std::io::Error::from_raw_os_error(error));
             }
             let mut bytes = [0u8; std::mem::size_of::<u32>()];
-            if let Err(error) = ready_parent.read_exact(&mut bytes) {
+            let heard = ready_parent.read_exact(&mut bytes);
+            forked.give_back();
+            if let Err(error) = heard {
                 let _ = authorize_parent.write_all(&[0]);
                 return Err(error);
             }
@@ -6531,7 +6651,7 @@ fn spawn_owned_child_authorized(
             })
         },
     );
-    let spawned = spawn_with_eagain_retry(&mut command);
+    let spawned = spawn_with_eagain_retry(&mut command, &pass);
     drop(command);
     drop(ready_child);
     drop(authorize_child);
@@ -7671,12 +7791,19 @@ fn spawn_retryable(error: &std::io::Error) -> bool {
 /// single handshake and each attempt is independent. Only
 /// resource-pressure retries; every other spawn error (missing
 /// binary, denied exec) fails immediately like before.
+///
+/// Each attempt has the fork pass for itself, so the others can go on while
+/// this one waits for resources.
 fn spawn_with_eagain_retry(
     command: &mut std::process::Command,
+    pass: &LaunchPass,
 ) -> std::io::Result<std::process::Child> {
     let mut eagain_retries = 0;
     loop {
-        match command.spawn() {
+        pass.take();
+        let spawned = command.spawn();
+        pass.give_back();
+        match spawned {
             Err(error) if spawn_retryable(&error) && eagain_retries < SPAWN_EAGAIN_RETRIES => {
                 eagain_retries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -7810,7 +7937,8 @@ fn abandoned_launch_error(registrar: std::io::Error, child: &mut Child) -> std::
 /// Atomically authorize, launch, and register an isolated child session.
 /// A pre-latched signal returns `None`; a signal pending on the spawning thread
 /// is released only after the child and its transitive ownership marker are
-/// retained. The barrier is thread-local and never serializes parallel spawns.
+/// retained. The barrier is thread-local and never serializes parallel starts;
+/// only the forks themselves exclude each other where [`ForkGate`] is needed.
 pub(crate) fn spawn_owned_session(
     mut command: Command,
 ) -> std::io::Result<OwnedLaunch<OwnedSession>> {
@@ -7890,6 +8018,8 @@ pub(crate) fn spawn_owned_session(
     let boundary = lease.boundary.clone();
     let boundary_control = lease.control_state.clone();
     let registrar_mask = blocked.previous();
+    let pass = LaunchPass::default();
+    let forked = pass.clone();
     let registrar = std::thread::spawn(move || -> std::io::Result<LaunchDecision<u64>> {
         let mut registered = None;
         let result = (|| {
@@ -7903,7 +8033,9 @@ pub(crate) fn spawn_owned_session(
                 return Err(std::io::Error::from_raw_os_error(error));
             }
             let mut bytes = [0u8; std::mem::size_of::<u32>()];
-            ready_parent.read_exact(&mut bytes)?;
+            let heard = ready_parent.read_exact(&mut bytes);
+            forked.give_back();
+            heard?;
             let pid = u32::from_ne_bytes(bytes);
             let mut signal = received_signal();
             if signal.is_none() {
@@ -7932,7 +8064,7 @@ pub(crate) fn spawn_owned_session(
         }
         result
     });
-    let spawned = spawn_with_eagain_retry(&mut command);
+    let spawned = spawn_with_eagain_retry(&mut command, &pass);
     drop(command);
     drop(ready_child);
     drop(authorize_child);
@@ -18605,18 +18737,24 @@ time.sleep(60)
     }
 
     /// Run the test `name` again in a process of its own, because it adopts
-    /// orphans and claims every child. False in that process.
-    #[cfg(target_os = "linux")]
+    /// orphans, claims every child, or looks at all descriptors. False in that
+    /// process.
     fn ran_apart(name: &str) -> bool {
         const HELPER: &str = "DOT_ORPHAN_REAP_HELPER";
         if std::env::var_os(HELPER).is_some() {
             return false;
         }
-        let output = Command::new(std::env::current_exe().unwrap())
+        // It runs for seconds, beside tests whose leases it must not inherit.
+        let pass = fork_pass();
+        let helper = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("cleanup::tests::{name}"), "--nocapture"])
             .env(HELPER, "1")
-            .output()
-            .unwrap();
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        drop(pass);
+        let output = helper.unwrap().wait_with_output().unwrap();
         assert!(
             output.status.success(),
             "{:?}:\n{}",
@@ -19268,6 +19406,157 @@ time.sleep(60)
         assert_eq!(resolve_entry_stdio_mask(captured), captured);
         let closed = ENTRY_STDIO_INITIALIZED;
         assert_eq!(resolve_entry_stdio_mask(closed), closed);
+    }
+
+    /// The lease of a session tells whether its programs have ended, so no
+    /// program of another launch may have a copy. Where making a descriptor and
+    /// marking it close-on-exec are two steps, a launch in between passed it on,
+    /// and a hook was blamed for a program of its neighbour.
+    #[test]
+    fn a_program_gets_no_descriptor_of_a_launch_beside_it() {
+        if ran_apart("a_program_gets_no_descriptor_of_a_launch_beside_it") {
+            return;
+        }
+        const THREADS: usize = 6;
+        const LAUNCHES: usize = 40;
+        let scope = dot_test_support::TempDir::new("launch-descriptors").unwrap();
+        let descriptors = |name: String| {
+            let list = scope.path().join(name);
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", "exec ls /dev/fd >\"$1\"", "sh"])
+                .arg(&list);
+            let end = supervise_session(command, None, |_| Ok(()));
+            assert!(
+                matches!(end, Ok(SessionEnd::Exited(status)) if status.success()),
+                "{end:?}"
+            );
+            std::fs::read_to_string(list).unwrap().lines().count()
+        };
+        let alone = descriptors("alone".into());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let more: Vec<usize> = std::thread::scope(|threads| {
+            // Launches make such pairs too. More of them at the same time show
+            // in seconds what a real update meets once in many days.
+            for _ in 0..2 {
+                threads.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        drop(internal_stream_pair().unwrap());
+                        drop(internal_datagram_pair().unwrap());
+                    }
+                });
+            }
+            let launches: Vec<_> = (0..THREADS)
+                .map(|thread| {
+                    threads.spawn(move || {
+                        (0..LAUNCHES)
+                            .map(|launch| descriptors(format!("{thread}-{launch}")))
+                            .filter(|count| *count != alone)
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let more = launches.into_iter().map(|thread| thread.join());
+            let more: Vec<_> = more.collect();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            more.into_iter().flat_map(|found| found.unwrap()).collect()
+        });
+        assert!(
+            more.is_empty(),
+            "{} of {} programs had other descriptors than the {alone} of one alone: {more:?}",
+            more.len(),
+            THREADS * LAUNCHES
+        );
+    }
+
+    #[test]
+    fn a_fork_pass_is_held_by_one_and_can_be_given_back_by_another_thread() {
+        static GATE: ForkGate = ForkGate::new();
+        let first = GATE.enter();
+        let (sender, entered) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            threads.spawn(move || {
+                let _second = GATE.enter();
+                sender.send(()).unwrap();
+            });
+            // It can only be seen not to have entered yet.
+            let early = entered.recv_timeout(Duration::from_millis(50));
+            assert!(early.is_err(), "two had the pass at once");
+            threads.spawn(move || drop(first));
+            entered.recv_timeout(Duration::from_secs(20)).unwrap();
+        });
+        // Who has a deadline does not wait beyond it, nor take what is not free.
+        let pass = GATE.enter();
+        let soon = Instant::now() + Duration::from_millis(20);
+        assert!(GATE.enter_until(soon).is_none());
+        drop(pass);
+        assert!(GATE.enter_until(Instant::now()).is_some());
+        // A panic with the pass does not lock the others out.
+        let panicked = std::thread::spawn(|| {
+            let _pass = GATE.enter();
+            panic!("with the pass");
+        });
+        assert!(panicked.join().is_err());
+        drop(GATE.enter());
+    }
+
+    /// A launch that fails gives the pass back, and one that is tried again has
+    /// to give it back in between, or it waits for itself.
+    ///
+    /// Like the other tests of launches with [`ForkGate`], this can only fail
+    /// where descriptors are marked late, so macOS decides.
+    #[test]
+    fn a_failed_launch_gives_the_fork_pass_back() {
+        use std::os::unix::process::CommandExt as _;
+        fn out_of_resources() -> Command {
+            let mut command = Command::new("true");
+            // SAFETY: the callback only returns an error.
+            unsafe {
+                command.pre_exec(|| Err(std::io::Error::from_raw_os_error(libc::EAGAIN)));
+            }
+            command
+        }
+        let _signals = Signals::install().unwrap();
+        let (sender, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let launches = [
+                command_failing_before_handshake as fn() -> Command,
+                || Command::new("/unavailable/dot-launch-pass"),
+                out_of_resources,
+            ];
+            for launch in launches {
+                assert!(spawn_owned_session(launch()).is_err());
+                assert!(spawn_owned_child(launch()).is_err());
+            }
+            sender.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(60))
+            .expect("a failed launch hangs or did not fail");
+        let limit = Instant::now() + Duration::from_secs(20);
+        assert!(
+            FORK_GATE.enter_until(limit).is_some(),
+            "the pass was not given back"
+        );
+    }
+
+    /// The pass is free as soon as the child exists. A program that starts
+    /// slowly would hold up every other one otherwise.
+    #[test]
+    fn a_launch_gives_the_fork_pass_back_before_its_program_runs() {
+        let _signals = Signals::install().unwrap();
+        // The launch asks this before it lets the child run its program.
+        let launch = spawn_owned_child_authorized(Command::new("true"), |_| {
+            let limit = Instant::now() + Duration::from_secs(20);
+            match FORK_GATE.enter_until(limit) {
+                Some(_) => Ok(()),
+                None => Err(std::io::Error::other("the pass is still taken")),
+            }
+        });
+        match launch {
+            Ok(OwnedLaunch::Live(child)) => drop(child),
+            Ok(OwnedLaunch::Cancelled(signal)) => panic!("cancelled by {signal}"),
+            Err(error) => panic!("{error}"),
+        }
     }
 
     #[test]
