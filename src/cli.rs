@@ -425,6 +425,13 @@ pub(crate) fn run_with_runtime(
                 }
                 _ => None,
             };
+            // An update with no absolute HOME has always refused
+            // silently with exit 1 (the XDG resolver's error row); the
+            // HOME-keyed lock cannot be taken either, so keep that
+            // exact contract instead of naming the lock.
+            if selected == Command::Update && operation.is_some() && !runtime.home().is_absolute() {
+                return EXIT_ERROR;
+            }
             let _operation_guard = match operation {
                 Some(mode) => {
                     let quiet =
