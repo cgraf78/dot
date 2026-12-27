@@ -136,6 +136,29 @@ pub(crate) fn record_continuation_failure(
     );
 }
 
+/// Record an update that `error` kept from its lock, so that it never reached
+/// the engine. A release continuation is the second half of a run and failed
+/// ([`record_continuation_failure`]). A scheduled run that found the lock held
+/// is only skipped: one line in the cron log, since it stays silent otherwise.
+pub(crate) fn record_refused_run(
+    continuation: bool,
+    args: &[OsString],
+    state_home: &Path,
+    error: &crate::errors::Error,
+) {
+    record_continuation_failure(
+        continuation,
+        args,
+        state_home,
+        "the updated dot could not re-enter the update lock",
+    );
+    if let crate::errors::Error::LockBusy { holder, .. } = error {
+        if !continuation && !cancelled() && parse_flags(args).0.cron {
+            crate::update_status::record_busy_skip(state_home, now_secs(), *holder);
+        }
+    }
+}
+
 /// Whether a release root may hand the rest of a run off to a new binary:
 /// only `dot update` itself, and only from the binary entry point, which
 /// owns the process image and runs the handoff. `dot init` converges inside

@@ -7,10 +7,12 @@
 //! - `update.log`: one outcome line per cron run, appended:
 //!   `<epoch> <outcome> <stage>[ <detail>]` with `outcome` one of
 //!   `ok`, `degraded`, `fail`, or `skip`. `skip` lines carry the
-//!   capped dirty file list as their detail; `ok`/`degraded`/`fail`
-//!   lines name the `update` stage, and `degraded` and `fail` lines
-//!   add what failed ([`Failures::degraded_detail`],
-//!   [`Failures::log_detail`], e.g. `tools:wezterm`). A
+//!   capped dirty file list as their detail (stage `dirty`), or say what
+//!   held the lock (stage `busy`; that run did nothing, so it changes no
+//!   other file here); `ok`/`degraded`/`fail` lines name the `update`
+//!   stage, and `degraded` and `fail` lines add what failed
+//!   ([`Failures::degraded_detail`], [`Failures::log_detail`], e.g.
+//!   `tools:wezterm`). A
 //!   development checkout's provider re-exec performs two engine runs
 //!   in one process, so one cron invocation can append two lines (both
 //!   carry the continuation's classification). A packaged release hands
@@ -90,7 +92,8 @@ pub const OUTCOME_DEGRADED: &str = "degraded";
 /// See [`OUTCOME_OK`].
 pub const OUTCOME_FAIL: &str = "fail";
 /// A cron run skipped because local edits were unresolved (the cron log
-/// records it with the `dirty` stage and the file list).
+/// records it with the `dirty` stage and the file list) or because another
+/// operation held the lock (the `busy` stage, see [`record_busy_skip`]).
 pub const OUTCOME_SKIP: &str = "skip";
 
 /// What started an update run, persisted in `update.last-run`.
@@ -146,6 +149,9 @@ pub const STAGE_DIRTY: &str = "dirty";
 pub const STAGE_UPDATE: &str = "update";
 /// See [`STAGE_REPOS`].
 pub const STAGE_PROVIDER: &str = "provider";
+/// The stage of a `skip busy` cron log line ([`record_busy_skip`]), the only
+/// place it appears: such a run records no failure.
+pub const STAGE_BUSY: &str = "busy";
 
 /// Largest cause of a failed pull in an `update.log` line.
 const LOG_REASON_MAX_BYTES: usize = 120;
@@ -591,6 +597,18 @@ pub fn append_outcome(state_home: &Path, now: i64, outcome: &str, stage: &str, d
     };
     let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     let _ = file.write_all(line.as_bytes());
+}
+
+/// Append the outcome line of a cron run that found the lock held by
+/// `holder`. Only the log: the run did nothing, so what the stamps say about
+/// the last real run stays true. On a host whose every scheduled run is refused
+/// they grow old, which `dot doctor` reports.
+pub fn record_busy_skip(state_home: &Path, now: i64, holder: crate::update_lock::LockHolder) {
+    let detail = match holder {
+        crate::update_lock::LockHolder::Inspection => "a test, doctor, or fetch is running",
+        crate::update_lock::LockHolder::Mutation => "another update, init, or push is running",
+    };
+    append_outcome(state_home, now, OUTCOME_SKIP, STAGE_BUSY, detail);
 }
 
 /// Overwrite the last-success stamp with `now` (epoch seconds).

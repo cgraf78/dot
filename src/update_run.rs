@@ -93,14 +93,14 @@ pub fn run(
         .and_then(|value| value.to_str())
         .filter(|value| !value.is_empty());
     let acquired = update_lock::acquire(&state, is_cron(request.args), &log, prior, stderr);
-    if acquired.is_err() {
-        // A release continuation that cannot re-enter the lock its first
-        // half held never reaches the engine; the run still needs its outcome.
-        crate::update_engine::record_continuation_failure(
+    if let Err(error) = &acquired {
+        // The engine records the outcome of a run, and this one never
+        // reaches it.
+        crate::update_engine::record_refused_run(
             crate::update_engine::is_continuation(runtime),
             request.args,
             &state,
-            "the updated dot could not re-enter the update lock",
+            error,
         );
     }
     let guard = match acquired {
