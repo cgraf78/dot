@@ -3523,8 +3523,16 @@ fn should_skip(root: ClientRoot, relative: &Path) -> bool {
     // cause), not converged state: they differ between any two runs, a
     // failed run writes the cause and a clean one removes it, and a baseline
     // engine older than either never writes it.
+    // The operation lock is per-account coordination state keyed by
+    // HOME, present after any command and empty between runs; a
+    // baseline engine older than it never creates it.
+    if matches!(root, ClientRoot::Home) && relative == Path::new(".local/state/dot/operation.lock")
+    {
+        return true;
+    }
     if matches!(root, ClientRoot::State)
-        && (relative == Path::new("dot/bash-v1")
+        && (relative == Path::new("dot/operation.lock")
+            || relative == Path::new("dot/bash-v1")
             || relative == Path::new("dot/update.last-run")
             || relative == Path::new("dot/update.last-failure")
             || relative == Path::new("shdeps/shdeps.self-update.stamp")

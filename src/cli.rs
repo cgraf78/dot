@@ -399,6 +399,101 @@ pub(crate) fn run_with_runtime(
                     }
                 }
             }
+            // One operation lock per account, taken before configuration
+            // or repository state is read: mutations (`update`, `init`,
+            // `push`) hold it exclusively, inspections (`test`, `doctor`,
+            // `fetch`) shared, so an inspection never reads a tree a
+            // mutation is pulling or relinking and a mutation never
+            // starts under an inspection. Refusal is fail-fast exit 75,
+            // silent for `update --cron` exactly like the update lock it
+            // precedes. Help and read-only probes take no lock.
+            let help_arg = rest.iter().any(|arg| arg == "-h" || arg == "--help");
+            let raw_args: Vec<Vec<u8>> = rest.iter().map(argv_bytes).collect();
+            let operation = if selected == Command::Update {
+                let refs: Vec<&[u8]> = raw_args.iter().map(Vec::as_slice).collect();
+                (!crate::update::help_requested(&refs))
+                    .then_some(crate::update_lock::OperationMode::Exclusive)
+            } else if selected == Command::Init {
+                init_needs_lock(&raw_args).then_some(crate::update_lock::OperationMode::Exclusive)
+            } else if selected == Command::Push && !help_arg {
+                Some(crate::update_lock::OperationMode::Exclusive)
+            } else if matches!(selected, Command::Fetch | Command::Doctor | Command::Test)
+                && !help_arg
+            {
+                Some(crate::update_lock::OperationMode::Shared)
+            } else {
+                None
+            };
+            // An update with no absolute HOME cannot take the HOME-keyed
+            // lock. When configuration still resolves through an
+            // absolute XDG root, that refusal has always been a silent
+            // exit 1 from the state resolver; when it does not, the
+            // startup config diagnostic owns the error, so fall through
+            // to it without a lock.
+            let operation = if selected == Command::Update
+                && operation.is_some()
+                && !runtime.home().is_absolute()
+            {
+                if runtime.config_home().is_absolute() {
+                    return EXIT_ERROR;
+                }
+                None
+            } else {
+                operation
+            };
+            let _operation_guard = match operation {
+                Some(mode) => {
+                    let quiet =
+                        selected == Command::Update && rest.iter().any(|arg| arg == "--cron");
+                    let prior = runtime
+                        .value("DOT_UPDATE_LOCK_TOKEN")
+                        .and_then(OsStr::to_str)
+                        .filter(|value| !value.is_empty());
+                    let log = crate::log::Log::new(false, false);
+                    match crate::update_lock::acquire_operation(
+                        runtime.home(),
+                        runtime.state_home(),
+                        mode,
+                        quiet,
+                        &log,
+                        prior,
+                        &mut stderr,
+                    ) {
+                        Ok(guard) => Some(guard),
+                        Err(crate::errors::Error::LockBusy { .. }) => {
+                            // A release continuation refused here never
+                            // reaches `update_run`, which records the
+                            // failed run when the mkdir lock refuses it;
+                            // record it here so the run keeps its outcome.
+                            if selected == Command::Update {
+                                crate::update_engine::record_continuation_failure(
+                                    crate::update_engine::is_continuation(runtime),
+                                    &rest,
+                                    runtime.state_home(),
+                                    "the updated dot could not re-enter the update lock",
+                                );
+                            }
+                            return crate::update_lock::EXIT_LOCK_BUSY;
+                        }
+                        Err(error) => {
+                            // An inspection whose lock cannot even be
+                            // opened (a blocked state directory, a
+                            // filesystem without flock) still runs:
+                            // doctor and test are the tools for a
+                            // broken account, and a mutation in that
+                            // state fails closed on its own lock.
+                            // Mutations never fail open.
+                            if mode == crate::update_lock::OperationMode::Shared {
+                                None
+                            } else {
+                                let _ = writeln!(stderr, "dot: {error}");
+                                return EXIT_ERROR;
+                            }
+                        }
+                    }
+                }
+                None => None,
+            };
             let config = match crate::startup::check(runtime) {
                 Ok(config) => config,
                 Err(failure) => {

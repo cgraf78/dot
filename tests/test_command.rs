@@ -1000,3 +1000,30 @@ fn seal(path: &std::path::Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
+
+#[test]
+fn native_suites_get_per_suite_xdg_roots_and_no_lock_token() {
+    let f = Fixture::new();
+    f.suite(
+        "isolation",
+        "[[ ! -v DOT_UPDATE_LOCK_TOKEN ]] || exit 31\n\
+         [[ ! -v DOT_REEXEC_ONCE && ! -v DOT_UPDATE_WARNED ]] || exit 32\n\
+         for root in \"$XDG_CACHE_HOME\" \"$XDG_STATE_HOME\" \"$XDG_CONFIG_HOME\" \"$XDG_DATA_HOME\" \"$XDG_RUNTIME_DIR\"; do\n\
+           [[ $root == \"$TMPDIR\"/* && -d $root ]] || exit 33\n\
+         done\n\
+         [[ $XDG_CONFIG_HOME != \"$XDG_DATA_HOME\" && $XDG_STATE_HOME != \"$XDG_RUNTIME_DIR\" ]] || exit 34\n\
+         printf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\"",
+    );
+    let output = fixture::finish(
+        f.command(&[])
+            .env("DOT_UPDATE_LOCK_TOKEN", "caller-claim")
+            .env("DOT_REEXEC_ONCE", "1")
+            .env("DOT_UPDATE_WARNED", "caller")
+            .env("XDG_CONFIG_HOME", "/nonexistent/caller-config")
+            .env("XDG_DATA_HOME", "/nonexistent/caller-data")
+            .env("XDG_RUNTIME_DIR", "/nonexistent/caller-runtime")
+            .spawn()
+            .unwrap(),
+    );
+    success(&output);
+}

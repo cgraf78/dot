@@ -1,4 +1,17 @@
-//! Process-wide `dot update` serialization.
+//! Process-wide operation serialization for one account.
+//!
+//! Two layers cooperate. The operation lock is an `flock` on
+//! `<canonical HOME>/.local/state/dot/operation.lock`: mutating commands
+//! (`update`, `init`, `push`) hold it exclusively and inspecting commands
+//! (`test`, `doctor`, `fetch`) hold it shared, so inspections run beside
+//! each other but never beside a mutation. Keying it by the canonical
+//! HOME, never by `XDG_STATE_HOME`, means an XDG override cannot split
+//! one account into two lock namespaces, and the kernel releases it when
+//! a holder dies, so there is no stale state to reclaim. The older
+//! mkdir update lock below stays as the cross-version contract: a
+//! previous release still holding it (including across the release
+//! handoff exec, when the flock is briefly dropped) blocks every
+//! operation here, and its owner record carries the handoff token.
 //!
 //! Uses `mkdir` atomicity, an owner record,
 //! (`pid\t…/start\t…/token\t…`), lock/owner path resolution,
@@ -613,8 +626,17 @@ fn holds_only_lock_files(lock_dir: &Path) -> bool {
 fn take(lock_dir: &Path, start: &str) -> Result<Option<LockGuard>> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(lock_dir, std::fs::Permissions::from_mode(0o700));
+        // Tighten through a no-follow directory descriptor, never by
+        // name: a lock directory swapped for a symlink after it was
+        // judged must not redirect the chmod onto its target.
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        if let Ok(dir) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(lock_dir)
+        {
+            let _ = dir.set_permissions(std::fs::Permissions::from_mode(0o700));
+        }
     }
     Ok(write_owner(lock_dir, start)?.map(|token| LockGuard {
         lock_dir: lock_dir.to_path_buf(),
@@ -875,6 +897,335 @@ pub fn acquire(
         }
     }
     Err(busy(running()))
+}
+
+/// Operation lock file name under the dot state dir.
+pub const OPERATION_LOCK_NAME: &str = "operation.lock";
+
+/// How an operation holds the account lock: inspections share it with
+/// each other, mutations exclude every other operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OperationMode {
+    /// `test`, `doctor`, and `fetch`: run beside other inspections.
+    Shared,
+    /// `update`, `init`, and `push`: run beside nothing else.
+    Exclusive,
+}
+
+/// Operation lock file for a HOME: `<home>/.local/state/dot/operation.lock`.
+///
+/// The path deliberately ignores `XDG_STATE_HOME`. The lock guards the
+/// account's repositories and links, which live under HOME; keying it by
+/// an overridable state root let two runs of one account take different
+/// locks by exporting different values.
+pub fn operation_lock_path(home: &Path) -> PathBuf {
+    home.join(".local")
+        .join("state")
+        .join(DOT_DIR_NAME)
+        .join(OPERATION_LOCK_NAME)
+}
+
+/// An acquired operation lock. Dropping it closes the descriptor, which
+/// is what releases the `flock`; the file itself stays, because unlinking
+/// it would let a waiter lock a fresh inode beside a holder of the old.
+#[derive(Debug)]
+pub struct OperationGuard {
+    // Held only so dropping the guard closes it and releases the flock;
+    // `None` for a re-entered claim the outer guard owns.
+    #[allow(dead_code)]
+    file: Option<std::fs::File>,
+    path: PathBuf,
+    mode: OperationMode,
+}
+
+impl Drop for OperationGuard {
+    /// Clear the holder record so a later refusal never names this
+    /// process for a lock shared holders now hold. The flock itself
+    /// releases when the descriptor closes after this runs.
+    fn drop(&mut self) {
+        if self.mode == OperationMode::Exclusive {
+            if let Some(file) = &self.file {
+                if operation_holder(file) == Some(std::process::id()) {
+                    let _ = file.set_len(0);
+                }
+            }
+        }
+    }
+}
+
+impl OperationGuard {
+    /// Lock file this guard holds.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Mode this guard holds the lock in.
+    pub fn mode(&self) -> OperationMode {
+        self.mode
+    }
+}
+
+/// Holder record an exclusive operation leaves in the lock file so a
+/// refused run can name the process it is waiting on. Shared holders
+/// never write it; a record naming a dead process is simply stale.
+fn operation_holder(file: &std::fs::File) -> Option<u32> {
+    use std::os::unix::fs::FileExt as _;
+    let mut buf = [0u8; 128];
+    let read = file.read_at(&mut buf, 0).ok()?;
+    let text = std::str::from_utf8(&buf[..read]).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("pid\t"))
+        .and_then(|pid| pid.parse().ok())
+        .filter(|pid| *pid != 0)
+}
+
+fn record_operation_holder(file: &std::fs::File) {
+    use std::io::{Seek as _, Write as _};
+    let mut file = file;
+    let _ = file.set_len(0);
+    let _ = file.seek(std::io::SeekFrom::Start(0));
+    let _ = writeln!(file, "pid\t{}", std::process::id());
+}
+
+/// The mkdir update lock a previous release may still hold, judged from
+/// the state roots it could have used. `Some(pid)` when a live owner (or
+/// a half-initialized directory) blocks this operation; a stale record
+/// blocks nothing, exactly as the update lock's own reclaim treats it.
+fn legacy_blocker(
+    home_state: &Path,
+    legacy_state: &Path,
+    prior_token: Option<&str>,
+) -> Option<Option<u32>> {
+    let mut candidates = vec![lock_path(legacy_state)];
+    let home_lock = lock_path(home_state);
+    if !candidates.contains(&home_lock) {
+        candidates.push(home_lock);
+    }
+    for lock_dir in candidates {
+        match read_owner(&lock_dir) {
+            Some(owner) => {
+                // Our own claim, re-entered across the release handoff
+                // or a nested in-process run, blocks nothing.
+                if owner.pid == std::process::id()
+                    && prior_token.is_some_and(|token| token == owner.token)
+                {
+                    continue;
+                }
+                if owner_activity(&owner) != OwnerActivity::Stale {
+                    return Some(Some(owner.pid));
+                }
+            }
+            None => {
+                if lock_dir.is_dir() && !lock_dir.is_symlink() && is_initializing(&lock_dir) {
+                    return Some(None);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Acquire the account operation lock for `home` in `mode`, fail-fast.
+///
+/// `legacy_state` is the resolved XDG state home, consulted only for a
+/// previous release's mkdir update lock. `quiet` suppresses the busy
+/// warning (cron). `prior_token` is the handoff claim this process may
+/// already hold. Refusal is [`Error::LockBusy`], already warned unless
+/// quiet; the caller maps it to exit 75.
+pub fn acquire_operation(
+    home: &Path,
+    legacy_state: &Path,
+    mode: OperationMode,
+    quiet: bool,
+    log: &Log,
+    prior_token: Option<&str>,
+    warn_sink: &mut dyn std::io::Write,
+) -> Result<OperationGuard> {
+    acquire_operation_attempt(
+        home,
+        legacy_state,
+        mode,
+        quiet,
+        log,
+        prior_token,
+        warn_sink,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_operation_attempt(
+    home: &Path,
+    legacy_state: &Path,
+    mode: OperationMode,
+    quiet: bool,
+    log: &Log,
+    prior_token: Option<&str>,
+    warn_sink: &mut dyn std::io::Write,
+    attempt: u32,
+) -> Result<OperationGuard> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::unix::io::AsRawFd as _;
+
+    let unsafe_home = |context: &'static str| Error::Io {
+        context,
+        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, home.display().to_string()),
+    };
+    if !home.is_absolute() || home.as_os_str().as_bytes().is_empty() {
+        return Err(unsafe_home("operation lock needs an absolute HOME"));
+    }
+    // Canonicalize so aliased spellings of one HOME (a symlinked home
+    // directory, `..` components) share one lock file. A HOME that does
+    // not exist yet keeps its spelling; creating the state tree below
+    // is what the update lock has always done for a fresh account.
+    let canonical = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let home_state = canonical.join(".local").join("state");
+    secure_parent(&home_state)?;
+    let path = operation_lock_path(&canonical);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|source| Error::Io {
+            context: "operation lock could not open its file",
+            source,
+        })?;
+    let meta = file.metadata().map_err(|source| Error::Io {
+        context: "operation lock could not inspect its file",
+        source,
+    })?;
+    if !meta.is_file()
+        || meta.uid() != crate::temp::current_uid().unwrap_or(u32::MAX)
+        || meta.nlink() != 1
+    {
+        return Err(Error::Io {
+            context: "operation lock file is unsafe",
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                path.display().to_string(),
+            ),
+        });
+    }
+
+    let busy = |message: String, log: &Log, warn_sink: &mut dyn std::io::Write| {
+        if !quiet {
+            log.warn(warn_sink, &message);
+        }
+        Error::LockBusy { message }
+    };
+    let operation = match mode {
+        OperationMode::Shared => libc::LOCK_SH,
+        OperationMode::Exclusive => libc::LOCK_EX,
+    };
+    // Refusal is fail-fast after a short grace: a holder that forks a
+    // child duplicates the lock descriptor until exec closes it, so a
+    // run starting in the microseconds after the holder released can
+    // still see the lock taken. A handoff continuation re-acquiring the
+    // exclusive lock its first half dropped at exec waits longer: an
+    // inspection that grabbed the shared lock in that gap refuses
+    // itself on the mkdir owner below and drops it at once, and the
+    // continuation must not fail a half-finished update over it.
+    let reentering = mode == OperationMode::Exclusive
+        && prior_token.is_some_and(|token| {
+            [lock_path(legacy_state), lock_path(&home_state)]
+                .iter()
+                .filter_map(|dir| read_owner(dir))
+                .any(|owner| owner.pid == std::process::id() && owner.token == token)
+        });
+    let deadline = Instant::now()
+        + if reentering {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(250)
+        };
+    loop {
+        // SAFETY: `file` owns a valid descriptor for the call, and flock
+        // only associates the requested advisory lock with it.
+        if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            return Err(Error::Io {
+                context: "operation lock could not be taken",
+                source: error,
+            });
+        }
+        if reentering && operation_holder(&file) == Some(std::process::id()) {
+            // This process already holds it (a nested in-process run):
+            // the outer guard owns the descriptor, this one owns
+            // nothing and releases nothing.
+            return Ok(OperationGuard {
+                file: None,
+                path,
+                mode,
+            });
+        }
+        if Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let message = match operation_holder(&file) {
+            Some(pid) => format!("  warning: another dot operation is already running (pid {pid})"),
+            None => "  warning: another dot operation is already running".to_string(),
+        };
+        return Err(busy(message, log, warn_sink));
+    }
+
+    // The flock is ours; a previous release holding only the mkdir lock
+    // (or this run's own first half, across the handoff exec) must
+    // still block an inspection and a push, which take no mkdir lock.
+    if let Some(blocker) = legacy_blocker(&home_state, legacy_state, prior_token) {
+        let message = match blocker {
+            Some(pid) => format!("  warning: dot update already running (pid {pid})"),
+            None => "  warning: dot update lock is initializing".to_string(),
+        };
+        return Err(busy(message, log, warn_sink));
+    }
+
+    if mode == OperationMode::Exclusive {
+        record_operation_holder(&file);
+    }
+    // The lock is the inode, not the name: if the file was unlinked or
+    // replaced while it was being taken, this descriptor locks an
+    // orphan nobody else will open, and the next run would lock the
+    // replacement beside us. Reopen the live name instead. Bounded:
+    // a name that keeps being replaced is an error, not a spin.
+    let live = std::fs::symlink_metadata(&path).is_ok_and(|meta| {
+        meta.dev() == file.metadata().map(|m| m.dev()).unwrap_or(0)
+            && meta.ino() == file.metadata().map(|m| m.ino()).unwrap_or(0)
+    });
+    if !live {
+        drop(file);
+        if attempt >= 10 {
+            return Err(Error::Io {
+                context: "operation lock file keeps being replaced",
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    path.display().to_string(),
+                ),
+            });
+        }
+        return acquire_operation_attempt(
+            home,
+            legacy_state,
+            mode,
+            quiet,
+            log,
+            prior_token,
+            warn_sink,
+            attempt + 1,
+        );
+    }
+    Ok(OperationGuard {
+        file: Some(file),
+        path,
+        mode,
+    })
 }
 
 #[cfg(test)]

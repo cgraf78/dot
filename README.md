@@ -134,6 +134,15 @@ Only the versioned modules under `lib/dot/public` are sourceable APIs. They are
 the shell boundary for user-authored hooks, not an alternate implementation of
 the engine. See [library.md](docs/library.md).
 
+Commands that mutate the account (`dot update`, `dot init`, `dot push`) and
+commands that inspect it (`dot test`, `dot doctor`, `dot fetch`) coordinate
+through one per-account lock keyed by the canonical `$HOME`, never by
+`XDG_STATE_HOME`: inspections run beside each other, a mutation runs beside
+nothing else, and a refused run exits 75 without doing anything (`dot update
+--cron` refuses silently, so a scheduled run that loses to a test or a manual
+update is simply skipped). `dot test` suites each get private per-suite XDG
+roots and never inherit the update lock token.
+
 `dot doctor` runs built-in health checks plus configured `doctor.d` extensions
 (`dot doctor --help` lists its environment knobs).
 `dot test` runs trusted executable test extensions from the configured `tests`
