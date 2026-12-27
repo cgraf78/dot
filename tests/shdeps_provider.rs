@@ -1156,6 +1156,78 @@ cp "$DOT_TEST_PROVIDER_DIR/install.sh" "$out"
         std::env::join_paths(paths).expect("escaped curl PATH")
     }
 
+    /// A curl that gives the next of `DOT_TEST_CURL_ANSWERS` at every call and
+    /// the last one from then on: an HTTP status, `000` for a proxy that
+    /// refuses the connection, `corrupt` for a wrong file, or `stall`.
+    fn answering_curl_path(&self) -> std::ffi::OsString {
+        let bin = self.home.join("answering-curl-bin");
+        std::fs::create_dir_all(&bin).expect("answering curl bin");
+        write_exec(
+            &bin.join("curl"),
+            br#"#!/bin/sh
+printf 'attempt\n' >>"$DOT_TEST_CURL_RECORD"
+call=$(($(wc -l <"$DOT_TEST_CURL_RECORD")))
+out='' format='' variable='%{http_code}'
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    -o) out=$2; shift 2 ;;
+    --write-out) format=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+set -- $DOT_TEST_CURL_ANSWERS
+while [ "$call" -gt 1 ] && [ "$#" -gt 1 ]; do shift; call=$((call - 1)); done
+answer=$1
+case $answer in
+  stall) exec sleep 30 ;;
+  corrupt) printf 'not the installer\n' >"$out"; answer=200 ;;
+  200) cp "$DOT_TEST_PROVIDER_DIR/install.sh" "$out" ;;
+esac
+printf '%s' "${format%"$variable"}$answer"
+case $answer in
+  200) ;;
+  000) echo 'curl: (56) CONNECT tunnel failed, response 503' >&2; exit 56 ;;
+  *) echo "curl: (22) The requested URL returned error: $answer" >&2; exit 22 ;;
+esac
+"#,
+        );
+        let current = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin];
+        paths.extend(std::env::split_paths(&current));
+        std::env::join_paths(paths).expect("answering curl PATH")
+    }
+
+    /// An update that has to download the installer from `answering_curl_path`.
+    fn answered_download(&self, answers: &str) -> Command {
+        let tmp = self.home.join("tmp");
+        std::fs::create_dir(&tmp).expect("temporary directory");
+        let mut command = self.command();
+        command
+            .env("TMPDIR", &tmp)
+            .env_remove("SHDEPS_LIB")
+            .env("SHDEPS_DIR", self.home.join("missing-managed"))
+            .env("SHDEPS_GIT_DEV_DIR", self.home.join("missing-dev"))
+            .env("PATH", self.answering_curl_path())
+            .env("DOT_TEST_CURL_RECORD", self.home.join("curl-record"))
+            .env("DOT_TEST_CURL_ANSWERS", answers)
+            .env("_DOT_SHDEPS_DOWNLOAD_RETRY_DELAY_SECONDS", "0");
+        command
+    }
+
+    /// Downloads that `answered_download` tried so far.
+    fn download_tries(&self) -> usize {
+        std::fs::read_to_string(self.home.join("curl-record"))
+            .map_or(0, |record| record.lines().count())
+    }
+
+    fn assert_no_download_temporaries(&self, name: &str) {
+        let left: Vec<_> = std::fs::read_dir(self.home.join("tmp"))
+            .expect("temporary directory")
+            .map(|entry| entry.expect("temporary entry").file_name())
+            .collect();
+        assert!(left.is_empty(), "{name} left {left:?}");
+    }
+
     /// Finite writer whose inherited lease stays open until its post-exit
     /// output is drained. Waiting for ESRCH gates the flood on Dot reaping the
     /// provider, so live-output draining cannot accidentally satisfy the test.
@@ -6137,6 +6209,139 @@ fn failed_reviewed_download_preserves_each_attempt_diagnostic() {
         UNAVAILABLE,
         b"curl diagnostic\ncurl diagnostic\ncurl diagnostic\n  warning: Shdeps bootstrap download failed\n  warning: failed to fetch the reviewed Shdeps bootstrap\n",
     );
+}
+
+#[test]
+fn download_failures_that_waiting_cannot_cure_end_after_three_tries() {
+    let refused = |status: &str| format!("curl: (22) The requested URL returned error: {status}\n");
+    let unreachable = "curl: (56) CONNECT tunnel failed, response 503\n".to_owned();
+    for (name, answers, patience, diagnostics) in [
+        ("missing", "404", None, refused("404").repeat(3)),
+        ("forbidden", "403", None, refused("403").repeat(3)),
+        ("unreachable", "000", None, unreachable.repeat(3)),
+        (
+            "refused-then-missing",
+            "503 503 404",
+            None,
+            refused("503").repeat(2) + &refused("404"),
+        ),
+        (
+            "refused-then-unreachable",
+            "429 503 000",
+            None,
+            refused("429") + &refused("503") + &unreachable,
+        ),
+        ("no-patience", "503", Some("0"), refused("503").repeat(3)),
+    ] {
+        let fixture = Fixture::new(&format!("shdeps-provider-download-{name}"));
+        let mut command = fixture.answered_download(answers);
+        if let Some(patience) = patience {
+            command.env("_DOT_SHDEPS_DOWNLOAD_PATIENCE_SECONDS", patience);
+        }
+        let output = command.output().expect("failed download update");
+        let expected = diagnostics
+            + "  warning: Shdeps bootstrap download failed\n  warning: failed to fetch the reviewed Shdeps bootstrap\n";
+        assert_cli(&output, 1, UNAVAILABLE, expected.as_bytes());
+        assert_eq!(fixture.download_tries(), 3, "{name}");
+        fixture.assert_no_download_temporaries(name);
+    }
+}
+
+#[test]
+fn refused_downloads_are_tried_again_after_a_pause() {
+    const FAILED: &str = "  warning: Shdeps bootstrap download failed\n";
+    const DIGEST: &str =
+        "  warning: downloaded Shdeps bootstrap did not match the release digest\n";
+    // Name, answers, extra seconds, exit code, expected tries, last warning.
+    // The pauses are real, so the scenarios wait side by side.
+    let scenarios = [
+        ("recovers", "503 503 503 200", 12, 0, 4..=4, None),
+        ("limited", "429 429 429 200", 12, 0, 4..=4, None),
+        ("lasts", "503", 12, 1, 4..=5, Some(FAILED)),
+        ("vanishes", "503 503 503 404", 12, 1, 4..=4, Some(FAILED)),
+        ("corrupt", "503 503 503 corrupt", 12, 1, 4..=4, Some(DIGEST)),
+        // Running out of the extra time must not abort the whole update.
+        ("stalls", "503 503 503 stall", 12, 1, 4..=4, Some(FAILED)),
+    ];
+    std::thread::scope(|scope| {
+        for (name, answers, patience, status, tries, warning) in scenarios {
+            scope.spawn(move || {
+                let fixture = Fixture::new(&format!("shdeps-provider-refused-{name}"));
+                let started = std::time::Instant::now();
+                let output = fixture
+                    .answered_download(answers)
+                    .env(
+                        "_DOT_SHDEPS_DOWNLOAD_PATIENCE_SECONDS",
+                        patience.to_string(),
+                    )
+                    .output()
+                    .expect("refused download update");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(output.status.code(), Some(status), "{name}: {stderr}");
+                let notice = format!(
+                    "  warning: GitHub answered HTTP {}; trying again for up to {patience}s\n",
+                    &answers[..3]
+                );
+                assert_eq!(stderr.matches(&notice).count(), 1, "{name}: {stderr}");
+                assert_eq!(
+                    stderr.matches("trying again").count(),
+                    1,
+                    "{name}: {stderr}"
+                );
+                assert!(!stderr.contains("timed out"), "{name}: {stderr}");
+                if let Some(warning) = warning {
+                    assert!(stderr.contains(warning), "{name}: {stderr}");
+                    assert_eq!(normalize_elapsed(&output.stdout), UNAVAILABLE, "{name}");
+                }
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(!stdout.contains("dot-http-status"), "{name}: {stdout}");
+                assert!(
+                    tries.contains(&fixture.download_tries()),
+                    "{name}: {} tries",
+                    fixture.download_tries()
+                );
+                assert!(
+                    started.elapsed() >= std::time::Duration::from_secs(5),
+                    "{name} did not pause"
+                );
+                assert_eq!(
+                    fixture.home.join("provider-record").exists(),
+                    status == 0,
+                    "{name}: provider run"
+                );
+                fixture.assert_no_download_temporaries(name);
+            });
+        }
+    });
+}
+
+#[test]
+fn signal_cancels_the_pause_after_a_refused_download() {
+    let fixture = Fixture::new("shdeps-provider-signal-refused");
+    let stderr_path = fixture.home.join("refused-stderr");
+    let mut command = fixture.answered_download("503");
+    command.stderr(Stdio::from(
+        std::fs::File::create(&stderr_path).expect("stderr file"),
+    ));
+    let mut child = spawn_test_session(command);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let read_stderr = || std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    while !read_stderr().contains("GitHub answered HTTP 503; trying again for up to 60s\n") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Dot did not announce its wait: {}",
+            read_stderr()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // The retained, unreaped child keeps this positive PID from being reused.
+    assert_eq!(unsafe { libc::kill(child.id(), libc::SIGINT) }, 0);
+    let completed = child.wait_bounded(std::time::Duration::from_secs(4));
+    assert!(completed, "Dot did not promptly cancel the pause");
+    let output = child.reap_with_output().expect("cancelled download output");
+    assert_eq!(output.status.code(), Some(130), "{}", read_stderr());
+    assert_eq!(fixture.download_tries(), 3);
+    fixture.assert_no_download_temporaries("cancellation");
 }
 
 /// An update command with `DOT_SHDEPS_PRUNE` set (`None` leaves it unset to

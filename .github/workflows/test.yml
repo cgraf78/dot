@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   rust:
-    uses: cgraf78/actions/.github/workflows/rust-ci.yml@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
+    uses: cgraf78/actions/.github/workflows/rust-ci.yml@2127461d453dbe61bd911ff8daf77fe9feeb9e95
     with:
       # The pull request already ran macOS on the files that a merge pushes.
       macos-on-main: when-changed
@@ -101,7 +101,7 @@ jobs:
         tar -C .termux-ci -xzf "$archive"
 
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@2127461d453dbe61bd911ff8daf77fe9feeb9e95
     with:
       # The pull request already ran macOS on the files that a merge pushes.
       macos-on-main: when-changed
@@ -119,7 +119,8 @@ jobs:
   shdeps-lock:
     name: Verify Shdeps lock
     runs-on: ubuntu-24.04
-    # The raw installer fetch has a roughly 95-second inner maximum. Keep the
+    # The raw installer fetch has a roughly 95-second inner maximum, and about
+    # 70 seconds more while GitHub answers that it is overloaded. Keep the
     # singleton job bounded while leaving ample checkout and runner margin.
     timeout-minutes: 5
     steps:
@@ -158,7 +159,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: cgraf78/actions/.github/actions/rust-toolchain@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
+        uses: cgraf78/actions/.github/actions/rust-toolchain@2127461d453dbe61bd911ff8daf77fe9feeb9e95
 
       - name: Verify performance source provenance
         run: bash tests/provenance-test
@@ -228,4 +229,4 @@ jobs:
           GIT_CONFIG_VALUE_0: main
         with:
           persist-credentials: false
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@2127461d453dbe61bd911ff8daf77fe9feeb9e95

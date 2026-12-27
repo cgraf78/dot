@@ -140,6 +140,17 @@ const PROVIDER_RUN_EVENT_LIMIT: usize = 4096;
 const PROVIDER_SNAPSHOT_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 const PROVIDER_OUTPUT_LIMIT_ERROR: &str = "Shdeps provider output exceeded its safety limit";
 const PROVIDER_DOWNLOAD_TIMEOUT_SECONDS: u64 = 35;
+/// Tries that every failed download gets, whatever its cause.
+const PROVIDER_DOWNLOAD_TRIES: u32 = 3;
+/// Extra time for a server that refuses the download (see [`RefusalWait`]).
+/// `_DOT_SHDEPS_DOWNLOAD_PATIENCE_SECONDS` replaces it, so that CI can wait
+/// longer than a user at a prompt should have to; 0 turns the wait off.
+const PROVIDER_DOWNLOAD_PATIENCE_SECONDS: u64 = 60;
+const PROVIDER_DOWNLOAD_PATIENCE_LIMIT_SECONDS: u64 = 600;
+/// Introduces the HTTP status that curl's `--write-out` appends to its
+/// otherwise empty stdout; [`HttpStatusFilter`] takes it out again.
+const HTTP_STATUS_MARKER: &str = "dot-http-status:";
+const HTTP_STATUS_DIGITS: usize = 3;
 const OWNED_SUBPROCESS_CANCELLATION_CAPABILITY: &str = "owned-subprocess-cancellation-v1";
 const PROMPT_FIFO_READER_BEFORE_EVENT_CAPABILITY: &str = "prompt-fifo-reader-before-event-v1";
 
@@ -1075,6 +1086,115 @@ enum DownloadFailure {
     Digest,
 }
 
+/// Relays curl's stdout and keeps back the HTTP status at its very end.
+///
+/// The status comes from `--write-out` rather than from curl's messages, which
+/// are display text, or its exit code, which does not name the status. It is
+/// `000` when no server answered, also when a proxy refused the connection.
+struct HttpStatusFilter<'a> {
+    output: &'a mut dyn std::io::Write,
+    tail: Vec<u8>,
+}
+
+impl<'a> HttpStatusFilter<'a> {
+    const TAIL_BYTES: usize = HTTP_STATUS_MARKER.len() + HTTP_STATUS_DIGITS;
+
+    fn new(output: &'a mut dyn std::io::Write) -> Self {
+        Self {
+            output,
+            tail: Vec::new(),
+        }
+    }
+
+    /// Return the status after curl has exited. A tail that is not a status
+    /// belongs to the output, so it is relayed like the rest.
+    fn finish(self) -> std::io::Result<Option<u16>> {
+        let status = self
+            .tail
+            .strip_prefix(HTTP_STATUS_MARKER.as_bytes())
+            .filter(|digits| {
+                digits.len() == HTTP_STATUS_DIGITS && digits.iter().all(u8::is_ascii_digit)
+            })
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| digits.parse().ok());
+        if status.is_none() {
+            self.output.write_all(&self.tail)?;
+        }
+        Ok(status)
+    }
+}
+
+impl std::io::Write for HttpStatusFilter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.tail.extend_from_slice(bytes);
+        let relayed = self.tail.len().saturating_sub(Self::TAIL_BYTES);
+        if relayed > 0 {
+            self.output.write_all(&self.tail[..relayed])?;
+            self.tail.drain(..relayed);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.output.flush()
+    }
+}
+
+/// Whether the server itself asks to come back later: too many requests, or a
+/// fault on its side. Such answers often last longer than the quick tries,
+/// while a missing file or network does not get better by waiting.
+fn is_refusal(status: u16) -> bool {
+    status == 429 || (500..=599).contains(&status)
+}
+
+/// Length of the wait for a refusing server; `configured` is empty when unset.
+fn refusal_patience(configured: &str) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        configured
+            .parse::<u64>()
+            .unwrap_or(PROVIDER_DOWNLOAD_PATIENCE_SECONDS)
+            .min(PROVIDER_DOWNLOAD_PATIENCE_LIMIT_SECONDS),
+    )
+}
+
+/// One bounded window, opened when the quick tries ended in a refusal, in
+/// which the download is tried again after growing pauses.
+#[derive(Clone, Copy)]
+struct RefusalWait {
+    patience: std::time::Duration,
+    /// End of the window, for the transfers in it as well as the pauses.
+    deadline: std::time::Instant,
+    pauses: u32,
+}
+
+impl RefusalWait {
+    fn new(now: std::time::Instant, patience: std::time::Duration) -> Self {
+        Self {
+            patience,
+            deadline: now + patience,
+            pauses: 0,
+        }
+    }
+
+    /// The next pause, cut so that the try after it still has time, or `None`
+    /// once the window has no room for another try.
+    fn next_pause(&mut self, now: std::time::Instant) -> Option<std::time::Duration> {
+        const STEP: std::time::Duration = std::time::Duration::from_secs(5);
+        const LONGEST: std::time::Duration = std::time::Duration::from_secs(30);
+        const LAST_TRY: std::time::Duration = std::time::Duration::from_secs(10);
+
+        let room = self
+            .deadline
+            .saturating_duration_since(now)
+            .saturating_sub(LAST_TRY.min(self.patience / 6));
+        if room.is_zero() {
+            return None;
+        }
+        self.pauses += 1;
+        Some((STEP * self.pauses).min(LONGEST).min(room))
+    }
+}
+
 fn download_installer(
     inputs: &Inputs<'_>,
     preparation_stdout: &mut dyn std::io::Write,
@@ -1120,10 +1240,22 @@ fn download_installer(
         .ok()
         .filter(|seconds| *seconds > 0)
         .unwrap_or(PROVIDER_DOWNLOAD_TIMEOUT_SECONDS);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_seconds);
+    let patience = refusal_patience(value(
+        inputs.runtime,
+        "_DOT_SHDEPS_DOWNLOAD_PATIENCE_SECONDS",
+    ));
+    let mut deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_seconds);
+    let mut refusal_wait: Option<RefusalWait> = None;
+    // Running out of the ordinary time aborts the update. Running out of the
+    // extra time must not: the refusal that opened it only skips the provider.
+    let expired = |refusal_wait: Option<RefusalWait>| match refusal_wait {
+        Some(_) => EnsureFailure::Download(DownloadFailure::Transport),
+        None => EnsureFailure::DownloadTimeout(timeout_seconds),
+    };
     let mut remaining_bytes = PROVIDER_CAPTURE_LIMIT_BYTES;
     let mut succeeded = false;
-    for attempt in 0..3 {
+    let mut tries = 0;
+    loop {
         let mut stdout = match CaptureStream::new() {
             Ok(capture) => capture,
             Err(_) => {
@@ -1165,6 +1297,8 @@ fn download_installer(
                 "15",
                 "-fsSL",
             ])
+            .arg("--write-out")
+            .arg(format!("{HTTP_STATUS_MARKER}%{{http_code}}"))
             .arg(&url)
             .arg("-o")
             .arg(&temporary)
@@ -1174,22 +1308,25 @@ fn download_installer(
             .stdin(Stdio::null())
             .stdout(stdout_writer)
             .stderr(stderr_writer);
+        let mut status_filter = HttpStatusFilter::new(preparation_stdout);
         let (supervised, sink_error) = supervise_relayed_capture(
             command,
             deadline,
             &mut stdout,
             &mut stderr,
-            preparation_stdout,
+            &mut status_filter,
             preparation_stderr,
             &mut remaining_bytes,
         );
-        if let Some(failure) = classify_download_deadline(
+        if classify_download_deadline(
             &supervised,
             std::time::Instant::now() >= deadline,
             timeout_seconds,
-        ) {
+        )
+        .is_some()
+        {
             let _ = std::fs::remove_file(&temporary);
-            return Err(failure);
+            return Err(expired(refusal_wait));
         }
         if sink_error
             .as_ref()
@@ -1205,11 +1342,7 @@ fn download_installer(
         // shadow the limit diagnostic with a silent output failure. Fall
         // through to the supervised outcome below, mirroring the update
         // path's intentional-abort excuse.
-        match supervised {
-            Ok(crate::cleanup::SessionEnd::Exited(status)) if status.success() => {
-                succeeded = true;
-                break;
-            }
+        let refusal = match supervised {
             Ok(crate::cleanup::SessionEnd::Interrupted(signal)) => {
                 let _ = std::fs::remove_file(&temporary);
                 return Err(EnsureFailure::Interrupted(signal));
@@ -1238,7 +1371,17 @@ fn download_installer(
                 let _ = std::fs::remove_file(&temporary);
                 return Err(EnsureFailure::Output);
             }
-            Ok(crate::cleanup::SessionEnd::Exited(_)) => {}
+            Ok(crate::cleanup::SessionEnd::Exited(exit)) => {
+                let Ok(answer) = status_filter.finish() else {
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(EnsureFailure::Output);
+                };
+                if exit.success() {
+                    succeeded = true;
+                    break;
+                }
+                answer.filter(|status| is_refusal(*status))
+            }
             Err(error) => {
                 if is_provider_output_limit(&error) {
                     let _ = preparation_stderr.write_all(PROVIDER_OUTPUT_LIMIT_ERROR.as_bytes());
@@ -1255,26 +1398,49 @@ fn download_installer(
                 let _ = std::fs::remove_file(&temporary);
                 return Err(EnsureFailure::Output);
             }
-        }
-        if attempt < 2 {
-            let now = std::time::Instant::now();
+        };
+        tries += 1;
+        let now = std::time::Instant::now();
+        let delay = if tries < PROVIDER_DOWNLOAD_TRIES {
             if now >= deadline {
                 let _ = std::fs::remove_file(&temporary);
-                return Err(EnsureFailure::DownloadTimeout(timeout_seconds));
+                return Err(expired(refusal_wait));
             }
             let delay = value(inputs.runtime, "_DOT_SHDEPS_DOWNLOAD_RETRY_DELAY_SECONDS")
                 .parse::<u64>()
                 .unwrap_or(1);
-            let delay =
-                std::time::Duration::from_secs(delay).min(deadline.saturating_duration_since(now));
-            if let Some(signal) = interruptible_delay(delay) {
-                let _ = std::fs::remove_file(&temporary);
-                return Err(EnsureFailure::Interrupted(signal));
+            std::time::Duration::from_secs(delay).min(deadline.saturating_duration_since(now))
+        } else {
+            let Some(status) = refusal else { break };
+            let opened = refusal_wait.is_none();
+            let wait = refusal_wait.get_or_insert_with(|| RefusalWait::new(now, patience));
+            deadline = wait.deadline;
+            let Some(pause) = wait.next_pause(now) else {
+                break;
+            };
+            if opened {
+                let line = crate::progress_ui::warn_line(
+                    inputs.palette,
+                    format!(
+                        "  warning: GitHub answered HTTP {status}; trying again for up to {}s",
+                        patience.as_secs()
+                    )
+                    .as_bytes(),
+                );
+                if preparation_stderr.write_all(&line).is_err() {
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(EnsureFailure::Output);
+                }
             }
-            if std::time::Instant::now() >= deadline {
-                let _ = std::fs::remove_file(&temporary);
-                return Err(EnsureFailure::DownloadTimeout(timeout_seconds));
-            }
+            pause
+        };
+        if let Some(signal) = interruptible_delay(delay) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(EnsureFailure::Interrupted(signal));
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(expired(refusal_wait));
         }
     }
     if !succeeded {
@@ -3380,6 +3546,127 @@ mod tests {
         assert_eq!(outcome.status, 0);
         let heartbeats = output.iter().filter(|byte| **byte == 0x1b).count();
         assert!(heartbeats >= 1, "quiet 0.3s provider drew no heartbeat");
+    }
+
+    /// Pauses of a wait whose tries each take `answer`, up to its end.
+    fn refusal_pauses(patience: u64, answer: std::time::Duration) -> Vec<u64> {
+        let start = std::time::Instant::now();
+        let mut now = start;
+        let mut wait = super::RefusalWait::new(now, std::time::Duration::from_secs(patience));
+        let mut pauses = Vec::new();
+        while let Some(pause) = wait.next_pause(now) {
+            pauses.push(pause.as_secs());
+            now += pause;
+            assert!(now < wait.deadline, "no time left for a try");
+            now += answer;
+        }
+        pauses
+    }
+
+    #[test]
+    fn refusal_pauses_grow_and_leave_time_for_the_last_try() {
+        use std::time::Duration;
+
+        assert_eq!(refusal_pauses(60, Duration::ZERO), [5, 10, 15, 20]);
+        assert_eq!(
+            refusal_pauses(180, Duration::ZERO),
+            [5, 10, 15, 20, 25, 30, 30, 30, 5]
+        );
+    }
+
+    #[test]
+    fn slow_refusals_share_the_window_with_the_pauses() {
+        assert_eq!(
+            refusal_pauses(60, std::time::Duration::from_secs(12)),
+            [5, 10, 11]
+        );
+    }
+
+    #[test]
+    fn patience_is_a_minute_unless_configured_and_never_unbounded() {
+        for (configured, seconds) in [
+            ("", 60),
+            ("soon", 60),
+            ("-1", 60),
+            ("0", 0),
+            ("240", 240),
+            ("601", 600),
+            ("18446744073709551615", 600),
+        ] {
+            assert_eq!(
+                super::refusal_patience(configured).as_secs(),
+                seconds,
+                "{configured:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_patience_never_waits_for_a_refusal() {
+        assert!(refusal_pauses(0, std::time::Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn only_overload_and_server_faults_are_refusals() {
+        for status in [429, 500, 502, 503, 504, 599] {
+            assert!(super::is_refusal(status), "{status}");
+        }
+        for status in [0, 200, 302, 401, 403, 404, 408, 410, 499, 600] {
+            assert!(!super::is_refusal(status), "{status}");
+        }
+    }
+
+    /// Feed `chunks` through the filter; return its status and what it relayed.
+    fn filter_status(chunks: &[&[u8]]) -> (Option<u16>, Vec<u8>) {
+        let mut relayed = Vec::new();
+        let mut filter = super::HttpStatusFilter::new(&mut relayed);
+        for chunk in chunks {
+            filter.write_all(chunk).expect("filter chunk");
+        }
+        let status = filter.finish().expect("filter tail");
+        (status, relayed)
+    }
+
+    #[test]
+    fn http_status_is_read_and_removed_however_it_is_split() {
+        let answer = b"dot-http-status:503";
+        for split in 0..=answer.len() {
+            assert_eq!(
+                filter_status(&[&answer[..split], &answer[split..]]),
+                (Some(503), Vec::new()),
+                "split at {split}"
+            );
+        }
+        assert_eq!(
+            filter_status(&[b"dot-http-status:000"]),
+            (Some(0), Vec::new())
+        );
+    }
+
+    #[test]
+    fn output_before_the_http_status_is_relayed_unchanged() {
+        let flood = vec![b'x'; 100_000];
+        assert_eq!(
+            filter_status(&[&flood, b"\ndot-http-status:200 dot-", b"http-status:429"]),
+            (
+                Some(429),
+                [flood.as_slice(), b"\ndot-http-status:200 "].concat()
+            )
+        );
+    }
+
+    #[test]
+    fn output_without_an_http_status_is_relayed_whole() {
+        for output in [
+            b"".as_slice(),
+            b"short",
+            b"dot-http-status:",
+            b"dot-http-status:5x3",
+            b"dot-http-status:503\n",
+            b"a longer line than the status itself\n",
+        ] {
+            assert_eq!(filter_status(&[output]), (None, output.to_vec()));
+        }
     }
 
     #[test]
