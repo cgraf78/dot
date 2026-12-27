@@ -795,6 +795,27 @@ pub(crate) fn environment(
     }
     path = std::env::join_paths(paths).map_err(|_| (2, "dot test: invalid PATH".into()))?;
     let child_home = if provider { host } else { source };
+    // The per-suite XDG roots named below must exist: tools that require
+    // a runtime directory fail on a missing one where an unset variable
+    // would have fallen back cleanly.
+    for name in [
+        "xdg-cache",
+        "xdg-state",
+        "xdg-config",
+        "xdg-data",
+        "xdg-runtime",
+    ] {
+        match fs::create_dir(temporary.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => {
+                return Err((
+                    2,
+                    "dot test: could not configure per-suite XDG roots".into(),
+                ));
+            }
+        }
+    }
     let mut env = runtime.env().clone();
     // Suite interpreters start before their helpers can isolate fixtures. Keep
     // caller startup files from rewriting the runner's PATH or touching HOME;
@@ -803,6 +824,12 @@ pub(crate) fn environment(
     env.remove(OsStr::new("ENV"));
     env.remove(OsStr::new("DOT_CLIENT_GIT_DIR"));
     env.remove(OsStr::new("DOT_TEST_TIMEOUT_EXPIRED_FILE"));
+    // The update lock claim and its handoff markers belong to the run
+    // that minted them. A suite inheriting the token could present it
+    // to a nested `dot` as if it held the account lock itself.
+    for key in crate::update_engine::CONTINUATION_ENV {
+        env.remove(OsStr::new(key));
+    }
     for key in LIVE_SESSION_VARIABLES {
         env.remove(OsStr::new(key));
     }
@@ -830,6 +857,21 @@ pub(crate) fn environment(
         (
             "XDG_STATE_HOME",
             temporary.join("xdg-state").into_os_string(),
+        ),
+        // Every XDG root is per-suite, not just cache and state: suites
+        // run in parallel against the real HOME, so an inherited or
+        // HOME-derived config/data/runtime root is shared mutable state
+        // between suites and with the account's live tools. A suite
+        // that needs the installed configuration reads it through HOME
+        // or DOT_TEST_SOURCE_HOME explicitly.
+        (
+            "XDG_CONFIG_HOME",
+            temporary.join("xdg-config").into_os_string(),
+        ),
+        ("XDG_DATA_HOME", temporary.join("xdg-data").into_os_string()),
+        (
+            "XDG_RUNTIME_DIR",
+            temporary.join("xdg-runtime").into_os_string(),
         ),
         ("DOT_TEST", "1".into()),
         (

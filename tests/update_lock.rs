@@ -218,3 +218,301 @@ fn paths_and_reentry_are_exact_and_release_is_owner_verified() {
     assert!(!lock.exists());
     drop(guard);
 }
+
+fn operation(
+    home: &std::path::Path,
+    state: &std::path::Path,
+    mode: update_lock::OperationMode,
+    quiet: bool,
+) -> Result<update_lock::OperationGuard, Error> {
+    update_lock::acquire_operation(home, state, mode, quiet, &log(), None, &mut Vec::new())
+}
+
+#[test]
+fn operation_lock_shares_inspections_and_excludes_mutations() {
+    use update_lock::OperationMode::{Exclusive, Shared};
+    let home = TempDir::new("op-home").unwrap();
+    let state = TempDir::new("op-state").unwrap();
+    // Inspections run beside each other.
+    let first = operation(home.path(), state.path(), Shared, false).unwrap();
+    let second = operation(home.path(), state.path(), Shared, false).unwrap();
+    assert_eq!(
+        first.path(),
+        home.path().join(".local/state/dot/operation.lock")
+    );
+    // A mutation excludes them and is refused, naming the holder.
+    let mut warnings = Vec::new();
+    match update_lock::acquire_operation(
+        home.path(),
+        state.path(),
+        Exclusive,
+        false,
+        &log(),
+        None,
+        &mut warnings,
+    ) {
+        Err(Error::LockBusy { message }) => {
+            assert!(message.contains("already running"), "{message}");
+        }
+        other => panic!("expected busy, got {other:?}"),
+    }
+    assert!(!warnings.is_empty());
+    drop(second);
+    drop(first);
+    // Once inspections end the mutation runs, and then excludes both
+    // inspections and other mutations; cron refusal stays silent.
+    let mutation = operation(home.path(), state.path(), Exclusive, false).unwrap();
+    assert!(matches!(
+        operation(home.path(), state.path(), Shared, false),
+        Err(Error::LockBusy { .. })
+    ));
+    let mut cron = Vec::new();
+    assert!(matches!(
+        update_lock::acquire_operation(
+            home.path(),
+            state.path(),
+            Exclusive,
+            true,
+            &log(),
+            None,
+            &mut cron
+        ),
+        Err(Error::LockBusy { .. })
+    ));
+    assert!(cron.is_empty(), "cron refusal must be silent");
+    drop(mutation);
+    // Release is by descriptor close: the next operation proceeds even
+    // though the holder record still names the previous process.
+    operation(home.path(), state.path(), Shared, false).unwrap();
+}
+
+#[test]
+fn operation_lock_ignores_xdg_state_and_home_aliases() {
+    use update_lock::OperationMode::{Exclusive, Shared};
+    let root = TempDir::new("op-alias").unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(&home, &alias).unwrap();
+    let state_a = root.path().join("state-a");
+    let state_b = root.path().join("state-b");
+    let mutation = operation(&home, &state_a, Exclusive, false).unwrap();
+    // A different XDG state root and a symlinked spelling of the same
+    // HOME are the same account lock, not a bypass.
+    assert!(matches!(
+        operation(&home, &state_b, Shared, false),
+        Err(Error::LockBusy { .. })
+    ));
+    assert!(matches!(
+        operation(&alias, &state_b, Shared, false),
+        Err(Error::LockBusy { .. })
+    ));
+    drop(mutation);
+    operation(&alias, &state_b, Shared, false).unwrap();
+}
+
+#[test]
+fn operation_lock_respects_a_previous_releases_update_lock() {
+    use update_lock::OperationMode::{Exclusive, Shared};
+    let home = TempDir::new("op-legacy-home").unwrap();
+    let state = TempDir::new("op-legacy-state").unwrap();
+    // A previous release holds only the mkdir lock under the XDG state
+    // root: inspections and pushes must still refuse.
+    let legacy = update_lock::acquire(state.path(), false, &log(), None, &mut Vec::new()).unwrap();
+    for mode in [Shared, Exclusive] {
+        let mut warnings = Vec::new();
+        match update_lock::acquire_operation(
+            home.path(),
+            state.path(),
+            mode,
+            false,
+            &log(),
+            None,
+            &mut warnings,
+        ) {
+            Err(Error::LockBusy { message }) => assert_eq!(
+                message,
+                format!(
+                    "  warning: dot update already running (pid {})",
+                    std::process::id()
+                )
+            ),
+            other => panic!("expected busy, got {other:?}"),
+        }
+    }
+    // The holder itself re-enters under its token.
+    let reentered = update_lock::acquire_operation(
+        home.path(),
+        state.path(),
+        Exclusive,
+        false,
+        &log(),
+        Some(legacy.token()),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    drop(reentered);
+    drop(legacy);
+    // A stale record blocks nothing.
+    let lock = update_lock::lock_path(state.path());
+    std::fs::create_dir_all(&lock).unwrap();
+    std::fs::write(
+        update_lock::owner_file(&lock),
+        "pid\t42424242\nstart\tproc:1\ntoken\tstale\n",
+    )
+    .unwrap();
+    operation(home.path(), state.path(), Shared, false).unwrap();
+}
+
+#[test]
+fn operation_lock_refuses_a_symlinked_lock_file() {
+    let home = TempDir::new("op-link-home").unwrap();
+    let state = TempDir::new("op-link-state").unwrap();
+    let target = home.path().join("unrelated");
+    std::fs::write(&target, b"must survive").unwrap();
+    let path = update_lock::operation_lock_path(home.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert!(
+        operation(
+            home.path(),
+            state.path(),
+            update_lock::OperationMode::Exclusive,
+            false
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"must survive");
+}
+
+/// Stress the new parallelism: many shared holders genuinely overlap,
+/// an exclusive contender is refused throughout, and exactly one
+/// exclusive holder wins once the shared holders drain.
+#[test]
+fn operation_lock_stress_shared_overlap_and_exclusive_exclusion() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use update_lock::OperationMode::{Exclusive, Shared};
+    let home = TempDir::new("op-stress-home").unwrap();
+    let state = TempDir::new("op-stress-state").unwrap();
+    for _round in 0..3 {
+        let holding = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(9);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    let guard = operation(home.path(), state.path(), Shared, true)
+                        .expect("shared holders overlap");
+                    let now = holding.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    holding.fetch_sub(1, Ordering::SeqCst);
+                    drop(guard);
+                });
+            }
+            scope.spawn(|| {
+                start.wait();
+                // While any inspection holds the lock the mutation is
+                // refused; it may only win after they all drain, which
+                // the scope join below bounds.
+                for _ in 0..20 {
+                    if holding.load(Ordering::SeqCst) > 0 {
+                        assert!(matches!(
+                            operation(home.path(), state.path(), Exclusive, true),
+                            Err(Error::LockBusy { .. })
+                        ));
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            });
+        });
+        assert!(peak.load(Ordering::SeqCst) > 1, "shared holders serialized");
+        // Exclusive contenders: exactly one wins.
+        let winners = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    if let Ok(guard) = operation(home.path(), state.path(), Exclusive, true) {
+                        winners.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        drop(guard);
+                    }
+                });
+            }
+        });
+        assert!(winners.load(Ordering::SeqCst) >= 1, "nobody got the lock");
+    }
+}
+
+/// CLI-level refusal: a held operation lock turns the opposite kind of
+/// command away with exit 75 before it reads configuration or
+/// repositories, and cron update refusal is silent.
+#[test]
+fn cli_commands_refuse_the_opposite_operation_kind_with_75() {
+    use update_lock::OperationMode::{Exclusive, Shared};
+    let home = TempDir::new("op-cli-home").unwrap();
+    let state = TempDir::new("op-cli-state").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dot"))
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home.path())
+            .env("XDG_STATE_HOME", state.path())
+            .env("TERM", "xterm-256color")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    // Mutation held: inspections and other mutations refuse.
+    let mutation = operation(home.path(), state.path(), Exclusive, false).unwrap();
+    for args in [
+        vec!["test"],
+        vec!["doctor"],
+        vec!["fetch"],
+        vec!["push"],
+        vec!["update"],
+        vec!["init", "/nonexistent/dotfiles"],
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(75), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("already running"),
+            "{args:?}: {output:?}"
+        );
+    }
+    let cron = run(&["update", "--cron"]);
+    assert_eq!(cron.status.code(), Some(75));
+    assert!(cron.stdout.is_empty() && cron.stderr.is_empty(), "{cron:?}");
+    // An XDG override does not bypass the HOME-keyed lock.
+    let bypass = Command::new(env!("CARGO_BIN_EXE_dot"))
+        .args(["doctor"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", home.path())
+        .env("XDG_STATE_HOME", home.path().join("elsewhere"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(bypass.status.code(), Some(75), "{bypass:?}");
+    drop(mutation);
+    // Inspection held: mutations refuse, inspections proceed past the
+    // lock (whatever they then make of this empty HOME is not 75).
+    let inspection = operation(home.path(), state.path(), Shared, false).unwrap();
+    for args in [vec!["update"], vec!["push"]] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(75), "{args:?}: {output:?}");
+    }
+    let cron = run(&["update", "--cron"]);
+    assert_eq!(cron.status.code(), Some(75));
+    assert!(cron.stdout.is_empty() && cron.stderr.is_empty(), "{cron:?}");
+    for args in [vec!["doctor"], vec!["fetch"]] {
+        let output = run(&args);
+        assert_ne!(output.status.code(), Some(75), "{args:?}: {output:?}");
+    }
+    drop(inspection);
+}

@@ -399,6 +399,62 @@ pub(crate) fn run_with_runtime(
                     }
                 }
             }
+            // One operation lock per account, taken before configuration
+            // or repository state is read: mutations (`update`, `init`,
+            // `push`) hold it exclusively, inspections (`test`, `doctor`,
+            // `fetch`) shared, so an inspection never reads a tree a
+            // mutation is pulling or relinking and a mutation never
+            // starts under an inspection. Refusal is fail-fast exit 75,
+            // silent for `update --cron` exactly like the update lock it
+            // precedes. Help and read-only probes take no lock.
+            let help_arg = rest.iter().any(|arg| arg == "-h" || arg == "--help");
+            let operation = match selected {
+                Command::Update => {
+                    let raw: Vec<Vec<u8>> = rest.iter().map(argv_bytes).collect();
+                    let refs: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
+                    (!crate::update::help_requested(&refs))
+                        .then_some(crate::update_lock::OperationMode::Exclusive)
+                }
+                Command::Init => {
+                    let raw: Vec<Vec<u8>> = rest.iter().map(argv_bytes).collect();
+                    init_needs_lock(&raw).then_some(crate::update_lock::OperationMode::Exclusive)
+                }
+                Command::Push if !help_arg => Some(crate::update_lock::OperationMode::Exclusive),
+                Command::Fetch | Command::Doctor | Command::Test if !help_arg => {
+                    Some(crate::update_lock::OperationMode::Shared)
+                }
+                _ => None,
+            };
+            let _operation_guard = match operation {
+                Some(mode) => {
+                    let quiet =
+                        selected == Command::Update && rest.iter().any(|arg| arg == "--cron");
+                    let prior = runtime
+                        .value("DOT_UPDATE_LOCK_TOKEN")
+                        .and_then(OsStr::to_str)
+                        .filter(|value| !value.is_empty());
+                    let log = crate::log::Log::new(false, false);
+                    match crate::update_lock::acquire_operation(
+                        runtime.home(),
+                        runtime.state_home(),
+                        mode,
+                        quiet,
+                        &log,
+                        prior,
+                        &mut stderr,
+                    ) {
+                        Ok(guard) => Some(guard),
+                        Err(crate::errors::Error::LockBusy { .. }) => {
+                            return crate::update_lock::EXIT_LOCK_BUSY;
+                        }
+                        Err(error) => {
+                            let _ = writeln!(stderr, "dot: {error}");
+                            return EXIT_ERROR;
+                        }
+                    }
+                }
+                None => None,
+            };
             let config = match crate::startup::check(runtime) {
                 Ok(config) => config,
                 Err(failure) => {
