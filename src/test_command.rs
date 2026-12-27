@@ -59,12 +59,31 @@ pub(crate) struct Bypassed {
     pub(crate) overlay: bool,
 }
 
+/// What discovery found at a suite's path. Client suites are validated
+/// during discovery and refuse the whole run when unsafe, so they are
+/// always `Ready`. The provider suite is only judged when selected: a
+/// plain client run must not fail because the provider corpus beside
+/// the binary is absent or untrusted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Discovery {
+    /// Present and trusted at discovery; revalidated at launch.
+    Ready,
+    /// No file at the suite path. A release installation ships no
+    /// provider corpus (`tests/run` exists only in a checkout), so the
+    /// selected provider suite skips instead of failing as if it had
+    /// changed after discovery.
+    Absent,
+    /// Present but not trusted at discovery.
+    Unsafe,
+}
+
 pub(crate) struct Suite {
     pub(crate) name: String,
     pub(crate) path: PathBuf,
     pub(crate) source: Source,
     /// Whether the suite's header asks to start early in a parallel run.
     pub(crate) early: bool,
+    pub(crate) discovery: Discovery,
 }
 
 pub(crate) struct Context<'a> {
@@ -210,12 +229,19 @@ fn prepare<'a>(
     };
     let mut suites = Vec::new();
     if override_dir.is_none() {
-        suites.push(Suite {
+        let mut suite = Suite {
             name: "dot".into(),
             path: runtime.source_root().join("tests/run"),
             source: Source::Provider,
             early: false,
-        });
+            discovery: Discovery::Ready,
+        };
+        suite.discovery = match fs::symlink_metadata(&suite.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Discovery::Absent,
+            Ok(_) if valid(&context, &suite) => Discovery::Ready,
+            _ => Discovery::Unsafe,
+        };
+        suites.push(suite);
     }
     if fs::symlink_metadata(&tests).is_ok() {
         let extension = override_dir.is_none() && context.source_home == home;
@@ -271,6 +297,7 @@ fn prepare<'a>(
                 path,
                 source,
                 early: false,
+                discovery: Discovery::Ready,
             };
             if !valid(&context, &suite) {
                 return Err((
@@ -915,15 +942,19 @@ pub(crate) fn environment(
     ] {
         env.insert(key.into(), value);
     }
-    if source != host {
-        for (key, suffix) in [
-            ("MISE_DATA_DIR", ".local/share/mise"),
-            ("MISE_STATE_DIR", ".local/state/mise"),
-            ("MISE_CACHE_DIR", ".cache/mise"),
-        ] {
-            env.entry(key.into())
-                .or_insert_with(|| host.join(suffix).into_os_string());
-        }
+    // Mise shims on PATH resolve installed tools through mise's own
+    // roots, which default under the XDG roots isolated above. Pin
+    // them to the host account's mise directories — in every run, not
+    // only from a worktree — or every shimmed tool reads as not
+    // installed. A caller's explicit MISE_* root still wins.
+    for (key, suffix) in [
+        ("MISE_DATA_DIR", ".local/share/mise"),
+        ("MISE_CONFIG_DIR", ".config/mise"),
+        ("MISE_STATE_DIR", ".local/state/mise"),
+        ("MISE_CACHE_DIR", ".cache/mise"),
+    ] {
+        env.entry(key.into())
+            .or_insert_with(|| host.join(suffix).into_os_string());
     }
     if suite.source == Source::Provider {
         env.insert(
@@ -991,6 +1022,7 @@ mod tests {
             path: link,
             source: Source::Extension,
             early: false,
+            discovery: super::Discovery::Ready,
         }];
         let env: BTreeMap<OsString, OsString> = std::env::vars_os()
             .filter(|(key, _)| key == "PATH")

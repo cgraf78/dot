@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::app::Streams;
-use crate::test_command::{Context, Options, Suite, environment, label, valid};
+use crate::test_command::{Context, Discovery, Options, Suite, environment, label, valid};
 use crate::test_durations::Durations;
 use crate::test_suites::{SuiteClassification, classify_suite, format_summary, suite_timeout};
 
@@ -235,6 +235,26 @@ fn start(
         offset: 0,
         status: None,
     };
+    // A suite discovery already found absent or untrusted keeps that
+    // verdict: absent is a skip (a release installation ships no
+    // provider corpus), untrusted is a failure naming the real cause.
+    // Neither changed after discovery, and neither may run.
+    match suite.discovery {
+        Discovery::Absent => {
+            writeln!(
+                worker.result,
+                "skip\tprovider suite is not included in this installation"
+            )?;
+            worker.status = Some(0);
+            return Ok(worker);
+        }
+        Discovery::Unsafe => {
+            writeln!(writer, "dot: unsafe test suite: {}", suite.path.display())?;
+            worker.status = Some(126);
+            return Ok(worker);
+        }
+        Discovery::Ready => {}
+    }
     // Revalidation occurs at launch, after queued predecessors have run. The
     // trust predicate is shared with discovery rather than copied here.
     if !valid(context, suite) {

@@ -398,7 +398,9 @@ Test extensions are executable `tests/*-test` programs. By default, `dot test`
 runs those client suites in parallel. The provider-owned `dot` suite remains
 available through `dot test dot`, or alongside client suites in an unfiltered
 run when `DOT_TEST_INCLUDE_PROVIDER=1`; exact and prefix filters otherwise
-select a subset. Started from a linked worktree of the base repository, it runs
+select a subset. A release installation ships no provider corpus, so there the
+selected provider suite skips with that reason; it runs from a checkout.
+Started from a linked worktree of the base repository, it runs
 that worktree's suites. A separate clone of the base repository and any
 checkout of an overlay are not picked up: started from one whose suites do not
 run, it says so before the first suite and after the result. An overlay
