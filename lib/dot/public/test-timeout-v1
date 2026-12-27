@@ -12,7 +12,7 @@ exec 9>&-
 # Exec the interpreter by its resolved path. With PATH unset, sh still finds
 # python3 on its built-in search path, but CPython cannot repeat that search
 # for a bare argv[0] and leaves sys.executable empty, so the helpers it
-# relaunches from sys.executable fail and every run exits 126. On a miss, or
+# relaunches from sys.executable fail and so does every launch. On a miss, or
 # when a dash/ash `command -v` reports a non-executable match that `exec`
 # would have skipped, fall back to the bare name so sh's own search and its
 # "not found" (127) diagnostic still apply.
@@ -188,7 +188,13 @@ LAUNCH_PROTOCOL_BYTES = 4
 LAUNCH_CONFIG_MAGIC = b"DTC1"
 MAX_LAUNCH_CONFIG_BYTES = 4 * 1024 * 1024
 MAX_LAUNCH_CONFIG_ITEMS = 65536
-LAUNCH_PROTOCOL_TIMEOUT_SECONDS = 5
+# Guards the launch against a hang; it is no measure of a healthy one. The
+# budget covers the start of a second interpreter and of the output relays,
+# which takes seconds where a loaded host checks every program it starts.
+LAUNCH_PROTOCOL_TIMEOUT_SECONDS = 30
+# The input relay starts after the target. Until it is ready nobody enforces
+# the caller's duration, so this step must not get the launch's long limit.
+INPUT_RELAY_TIMEOUT_SECONDS = 5
 CONTROL_FRAME_MAGIC = b"DTS2"
 CONTROL_FRAME_BYTES = len(CONTROL_FRAME_MAGIC) + 4 + 64
 
@@ -271,6 +277,24 @@ class CleanupResult(namedtuple("CleanupResult", "status complete")):
 
 class CleanupIncompleteError(RuntimeError):
     """A launch failed and its owned child could not be proven reaped."""
+
+
+class TargetExecError(Exception):
+    """The target is missing or no program; `status` is the shell's for that.
+
+    Deliberately no `OSError`: only this one may become 126 or 127, which
+    callers read as a fact about the target.
+    """
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"target exec failed with status {status}")
+        self.status = status
+
+
+# The same three as `target_exec_status` of the native supervisor. Other exec
+# errors mostly come from the system (EPERM, EAGAIN, ENOMEM); the few about the
+# target, such as ENOTDIR, are reported with their reason like those.
+TARGET_EXEC_STATUS = {errno.ENOENT: 127, errno.EACCES: 126, errno.ENOEXEC: 126}
 
 
 def parse_timeout(value: str) -> float:
@@ -831,9 +855,13 @@ def validate_control_fds(value: str | None) -> list[int]:
 
 
 def publish_nested_supervisor(
-    control_fds: list[int], chain: str
+    control_fds: list[int], chain: str, deadline: float | None = None
 ) -> socket.socket | None:
-    """Register one private session link with the immediate parent."""
+    """Register one private session link with the immediate parent.
+
+    The launch calls this with its signals blocked and passes its own
+    deadline. The wait therefore has to look for pending signals itself.
+    """
     if not control_fds:
         return None
     if len(control_fds) != 1:
@@ -855,14 +883,35 @@ def publish_nested_supervisor(
         parent_fd = None
         rendezvous = socket.socket(fileno=control_fds[0])
         rights = array.array("i", [parent.fileno()])
-        try:
-            written = rendezvous.sendmsg(
-                [frame],
-                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)],
-                getattr(socket, "MSG_DONTWAIT", 0) | getattr(socket, "MSG_NOSIGNAL", 0),
-            )
-        except BlockingIOError as error:
-            raise OSError(errno.EAGAIN, "supervisor registration would block") from error
+        if deadline is None:
+            deadline = time.monotonic() + LAUNCH_PROTOCOL_TIMEOUT_SECONDS
+
+        def check_wait() -> float:
+            """Return the time left, or stop for a signal or the deadline."""
+            drain_pending_signals()
+            if interrupted_signal is not None:
+                raise InterruptedError("nested-supervisor registration interrupted")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("nested-supervisor registration timed out")
+            return remaining
+
+        while True:
+            remaining = check_wait()
+            try:
+                written = rendezvous.sendmsg(
+                    [frame],
+                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)],
+                    getattr(socket, "MSG_DONTWAIT", 0) | getattr(socket, "MSG_NOSIGNAL", 0),
+                )
+                break
+            except OSError as error:
+                # The queue of a busy parent is full, which macOS reports as
+                # ENOBUFS. Nothing was sent, so the same frame may go again. A
+                # full datagram queue has no portable readiness event.
+                if error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
+                    raise
+                time.sleep(min(remaining, 0.001))
         if written != len(frame):
             raise OSError(errno.EIO, "short supervisor registration")
         # Hold our copy of the registered end until the ACK below, not just
@@ -874,16 +923,10 @@ def publish_nested_supervisor(
         # its copy the same way; the finally below still closes every copy
         # on the error paths.
         local.setblocking(False)
-        deadline = time.monotonic() + PROCESS_SNAPSHOT_TIMEOUT_SECONDS
         with selectors.DefaultSelector() as selector:
             selector.register(local, selectors.EVENT_READ)
             while True:
-                if interrupted_signal is not None:
-                    raise InterruptedError("nested-supervisor registration interrupted")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("nested-supervisor registration timed out")
-                if not selector.select(min(remaining, PROCESS_POLL_SECONDS)):
+                if not selector.select(min(check_wait(), PROCESS_POLL_SECONDS)):
                     continue
                 reply = local.recv(2)
                 if reply == b"\1":
@@ -1562,8 +1605,9 @@ def start_stdio_relays(
 
     Output relays are ready before authorizing target exec. Input starts only
     after exec, so an interrupted authorization cannot consume caller input.
-    All readiness waits share the launch's absolute protocol deadline rather
-    than charging interpreter startup against the later output-drain budget.
+    The caller's absolute deadline bounds the readiness waits, so interpreter
+    startup is not charged against the later output-drain budget. The output
+    relays share the launch's deadline; the input relay has a short one.
     """
     while relay_specs:
         if output_only and relay_specs[0][0] != "output":
@@ -1891,8 +1935,11 @@ def launch_process(argv: Sequence[str], child_env: dict[str, str]) -> subprocess
         inherited_control_fds = validate_control_fds(
             child_env.get(SESSION_CONTROL_FDS_ENV)
         )
+        # A busy host delays the parent's answer as it delays the rest of the
+        # launch, so one deadline covers both.
+        protocol_deadline = time.monotonic() + LAUNCH_PROTOCOL_TIMEOUT_SECONDS
         ancestor_registration = publish_nested_supervisor(
-            inherited_control_fds, child_env[SESSION_BOUNDARY_ENV]
+            inherited_control_fds, child_env[SESSION_BOUNDARY_ENV], protocol_deadline
         )
         read_fd, lease_write = protocol_socketpair()
         control_read, control_write = protocol_socketpair(socket.SOCK_DGRAM)
@@ -1983,7 +2030,6 @@ def launch_process(argv: Sequence[str], child_env: dict[str, str]) -> subprocess
         close_fd(config_read)
         config_read = None
 
-        protocol_deadline = time.monotonic() + LAUNCH_PROTOCOL_TIMEOUT_SECONDS
         write_all_fd_until(config_write, launch_config, protocol_deadline)
         close_fd(config_write)
         config_write = None
@@ -2040,12 +2086,22 @@ def launch_process(argv: Sequence[str], child_env: dict[str, str]) -> subprocess
             lease_reader = None
             close_fd(control_reader)
             control_reader = None
-            if exec_error == errno.ENOENT:
-                raise FileNotFoundError(exec_error, os.strerror(exec_error), argv[0])
+            if exec_attempted and exec_error in TARGET_EXEC_STATUS:
+                raise TargetExecError(TARGET_EXEC_STATUS[exec_error])
             raise OSError(exec_error, os.strerror(exec_error), argv[0])
         if not exec_attempted:
             raise OSError(errno.EPROTO, "target exec was never attempted")
-        start_stdio_relays(relay_specs, child_env[SESSION_BOUNDARY_ENV], protocol_deadline)
+        try:
+            start_stdio_relays(
+                relay_specs,
+                child_env[SESSION_BOUNDARY_ENV],
+                time.monotonic() + INPUT_RELAY_TIMEOUT_SECONDS,
+            )
+        except OSError as error:
+            raise OSError(
+                error.errno or errno.EIO,
+                f"no input relay for the command, which had started: {error}",
+            ) from error
         relay_specs.clear()
         leader_exit_fd = watch_child_exit(child.pid)
         return child
@@ -3040,6 +3096,17 @@ def stop_process_group(first_signal: int) -> CleanupResult:
             member.close()
 
 
+def fail_launch(reason: str) -> int:
+    """Report that the launch itself failed, not the command.
+
+    The status must differ from 126 and 127: a caller that expects the command
+    to refuse with one of those would take a command that never ran for one
+    that refused.
+    """
+    diagnostic(f"test-timeout-v1: launch failed: {reason}")
+    return finish(125)
+
+
 def main(argv: Sequence[str], terminal: bool = False) -> int:
     """Run the requested command and return a shell-compatible status."""
     global ancestor_registration, boundary_token, control_reader, leader_exit_fd
@@ -3101,14 +3168,16 @@ def main(argv: Sequence[str], terminal: bool = False) -> int:
     except CleanupIncompleteError:
         diagnostic("test-timeout-v1: could not verify child cleanup")
         return finish(125, False)
-    except FileNotFoundError:
-        return finish(127)
-    except (OSError, subprocess.SubprocessError):
+    except TargetExecError as error:
+        return finish(error.status)
+    except (OSError, subprocess.SubprocessError) as error:
         if interrupted_signal is not None:
             return finish(128 + interrupted_signal)
-        return finish(126)
+        return fail_launch(str(error) or type(error).__name__)
     if process is None:
-        return finish(128 + interrupted_signal) if interrupted_signal is not None else finish(126)
+        if interrupted_signal is not None:
+            return finish(128 + interrupted_signal)
+        return fail_launch("launch was not authorized")
 
     deadline = time.monotonic() + timeout
     while True:
