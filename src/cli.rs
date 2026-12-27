@@ -476,8 +476,19 @@ pub(crate) fn run_with_runtime(
                             return crate::update_lock::EXIT_LOCK_BUSY;
                         }
                         Err(error) => {
-                            let _ = writeln!(stderr, "dot: {error}");
-                            return EXIT_ERROR;
+                            // An inspection whose lock cannot even be
+                            // opened (a blocked state directory, a
+                            // filesystem without flock) still runs:
+                            // doctor and test are the tools for a
+                            // broken account, and a mutation in that
+                            // state fails closed on its own lock.
+                            // Mutations never fail open.
+                            if mode == crate::update_lock::OperationMode::Shared {
+                                None
+                            } else {
+                                let _ = writeln!(stderr, "dot: {error}");
+                                return EXIT_ERROR;
+                            }
                         }
                     }
                 }
