@@ -443,7 +443,9 @@ fn reexec(runtime: &Runtime, args: &[OsString], streams: &mut Streams<'_>) -> i3
         }
     };
     let display = executable.to_string_lossy().into_owned();
-    let output = match Command::new(executable)
+    // The pipes of this start belong to no other program (`ForkGate`).
+    let pass = crate::cleanup::fork_pass();
+    let child = Command::new(executable)
         .args(args)
         .env_clear()
         .envs(runtime.env())
@@ -451,8 +453,9 @@ fn reexec(runtime: &Runtime, args: &[OsString], streams: &mut Streams<'_>) -> i3
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-    {
+        .spawn();
+    drop(pass);
+    let output = match child.and_then(std::process::Child::wait_with_output) {
         Ok(output) => output,
         Err(_) => {
             let _ = streams.stderr.write_all(
