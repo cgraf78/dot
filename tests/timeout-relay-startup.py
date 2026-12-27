@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import os
 import select
@@ -56,6 +57,18 @@ def worker(script: str, events: int, gate: int, marker: str, mode: str) -> None:
         if fd in module.stdio_relay_state_fds.values():
             pid = next(pid for pid, state in module.stdio_relay_state_fds.items() if state == fd)
             os.write(events, b"w" if module.stdio_relay_pids[pid] == "input" else b"W")
+            if mode == "expired":
+                # Reach the real deadline check at once instead of waiting out
+                # a limit that is generous on purpose.
+                deadline = time.monotonic()
+            if mode == "input-expired" and module.stdio_relay_pids[pid] == "input":
+                # The target runs already, without its own duration enforced.
+                assert deadline - time.monotonic() <= module.INPUT_RELAY_TIMEOUT_SECONDS
+                until = time.monotonic() + 10
+                while not Path(marker).exists():
+                    assert time.monotonic() < until, "target did not become ready"
+                    time.sleep(0.01)
+                deadline = time.monotonic()
         return read_exact(fd, size, deadline)
 
     module.read_exact_fd = observed_read
@@ -82,7 +95,7 @@ def worker(script: str, events: int, gate: int, marker: str, mode: str) -> None:
         "os.write(1,sys.stdin.buffer.read()+b'bytes\\x00\\xff\\n\\n'); "
         "os.write(2,b'diagnostic\\n\\n')"
     )
-    if mode == "input-cancelled":
+    if mode in {"input-cancelled", "input-expired"}:
         target = """
 import signal, sys
 from pathlib import Path
@@ -184,10 +197,10 @@ def exercise(script: str, mode: str) -> None:
             assert not marker.exists(), "target ran while the output relay was gated"
             assert child.poll() is None, "wrapper stopped before startup was released"
             if mode == "expired":
-                # Leave the startup gate closed. The existing absolute launch
-                # protocol deadline, rather than a fixture sleep, ends it.
+                # Leave the startup gate closed. The launch protocol deadline,
+                # rather than a fixture sleep, ends it.
                 pass
-            elif mode == "input-cancelled":
+            elif mode in {"input-cancelled", "input-expired"}:
                 # Release just the two output workers. The input worker will
                 # enter the same real startup gate only after target exec.
                 os.write(release, b"xx")
@@ -202,7 +215,8 @@ def exercise(script: str, mode: str) -> None:
                 while not marker.exists():
                     assert time.monotonic() < deadline, "target did not become ready"
                     time.sleep(0.01)
-                child.send_signal(signal.SIGTERM)
+                if mode == "input-cancelled":
+                    child.send_signal(signal.SIGTERM)
             elif mode == "cancelled":
                 child.send_signal(signal.SIGTERM)
             else:
@@ -217,10 +231,24 @@ def exercise(script: str, mode: str) -> None:
                 assert child.returncode == 128 + signal.SIGTERM, (child.returncode, stderr)
                 assert not marker.exists(), "cancelled startup executed the target"
                 assert stdout == b"" and stderr == b"", (stdout, stderr)
+            elif mode == "input-expired":
+                assert child.returncode == 125, (child.returncode, stderr)
+                assert stdout == b"", stdout
+                assert b"launch failed" in stderr and b"which had started" in stderr, stderr
+                assert b"launch protocol exceeded its deadline" in stderr, stderr
             elif mode in {"failed", "denied", "expired"}:
-                assert child.returncode == 126, (child.returncode, stderr)
+                # The target never ran, so its own statuses 126 and 127 would
+                # be a lie, and silence would hide which step failed.
+                reason = {
+                    "failed": b"[Errno %d] stdio relay did not enter its transfer loop"
+                    % errno.EPROTO,
+                    "denied": b"launch was not authorized",
+                    "expired": b"launch protocol exceeded its deadline",
+                }[mode]
+                assert child.returncode == 125, (child.returncode, stderr)
                 assert not marker.exists(), "failed startup executed the target"
-                assert stdout == b"" and stderr == b"", (stdout, stderr)
+                assert stdout == b"", stdout
+                assert stderr == b"test-timeout-v1: launch failed: " + reason + b"\n", stderr
             elif mode == "abort-unproved":
                 assert child.returncode == 125, (child.returncode, stderr)
                 assert not marker.exists(), "unproved abort executed the target"
@@ -260,6 +288,7 @@ if __name__ == "__main__":
             "completed",
             "cancelled",
             "input-cancelled",
+            "input-expired",
             "failed",
             "denied",
             "expired",

@@ -77,7 +77,7 @@ assert_eq 2 "$negative_timeout_status" 'timeout command rejects negative values'
 
 # Callers may clear the environment entirely. The wrapper relaunches helpers
 # from sys.executable, which a stock CPython leaves empty when it was started
-# by bare name with PATH unset; that used to fail every such run with 126.
+# by bare name with PATH unset; that used to fail every such launch.
 set +e
 empty_env_output=$(env -i "$timeout_command" 5 /bin/sh -c 'printf ok' 2>&1)
 empty_env_status=$?
@@ -2212,6 +2212,210 @@ assert_eq 126 "$non_executable_status" \
 assert_eq '' "$(<"$timeout_fixture/exec-error")" \
   'non-executable command does not emit a traceback'
 
+# Only the target's own exec failure may use 126 or 127. When the launch itself
+# fails, the command never ran: a caller that expects a refusal with 126 must
+# not take that for one, and the reason must be visible.
+"$timeout_python" - "$timeout_command" <<'PY'
+import errno
+import importlib.util
+import io
+import os
+import signal
+import socket
+import sys
+import types
+from importlib.machinery import SourceFileLoader
+
+loader = SourceFileLoader("dot_timeout_launch_failure", sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+assert spec is not None
+module = importlib.util.module_from_spec(spec)
+loader.exec_module(module)
+
+
+def run_failed():
+    """Return the status and the diagnostic of one launch."""
+    module.process = None
+    module.interrupted_signal = None
+    saved, sys.stderr = sys.stderr, io.StringIO()
+    try:
+        return module.main(["test-timeout-v1", "5", "/bin/sh", "-c", ":"]), sys.stderr.getvalue()
+    finally:
+        sys.stderr = saved
+
+
+# The wrapper's interpreter is missing, not the target.
+interpreter, sys.executable = sys.executable, "/nonexistent/dot-launch-python"
+try:
+    status, message = run_failed()
+finally:
+    sys.executable = interpreter
+assert status == 125, (status, message)
+assert message.startswith("test-timeout-v1: launch failed: ") and sys.executable not in message
+assert "/nonexistent/dot-launch-python" in message, message
+
+# The helper reports an error of its own before it tries to exec the target.
+read_exec_result = module.read_exec_result
+# After the attempt, an error of the system is no fact about the target either.
+# The injected results come before the real helper is done, so allow it more
+# than the usual second to exit on a slow host.
+snapshot_timeout = module.PROCESS_SNAPSHOT_TIMEOUT_SECONDS
+module.PROCESS_SNAPSHOT_TIMEOUT_SECONDS = 30
+for attempted, error in ((False, errno.ENOENT), (False, errno.EACCES), (True, errno.EPERM),
+                         (True, errno.EAGAIN)):
+    module.read_exec_result = lambda _fd, _deadline, result=(attempted, error): result
+    status, message = run_failed()
+    assert status == 125, (attempted, status, message)
+    assert os.strerror(error) in message and "/bin/sh" in message, message
+for error, expected in ((errno.ENOENT, 127), (errno.EACCES, 126), (errno.ENOEXEC, 126)):
+    module.read_exec_result = lambda _fd, _deadline, error=error: (True, error)
+    assert run_failed() == (expected, ""), error
+module.read_exec_result = read_exec_result
+module.PROCESS_SNAPSHOT_TIMEOUT_SECONDS = snapshot_timeout
+
+# The parent's answer and the rest of the launch share one deadline.
+deadlines = []
+publish, write_config = module.publish_nested_supervisor, module.write_all_fd_until
+
+
+def observed_publish(control_fds, chain, deadline=None):
+    """Record the limit of the registration."""
+    deadlines.append(deadline)
+    return publish(control_fds, chain, deadline)
+
+
+def observed_write(fd, payload, deadline):
+    """Record the limit of the launch protocol."""
+    deadlines.append(deadline)
+    write_config(fd, payload, deadline)
+
+
+module.publish_nested_supervisor, module.write_all_fd_until = observed_publish, observed_write
+status, message = run_failed()
+module.publish_nested_supervisor, module.write_all_fd_until = publish, write_config
+assert (status, message) == (0, ""), (status, message)
+assert len(deadlines) == 2 and deadlines[0] is not None, deadlines
+assert deadlines[0] == deadlines[1], deadlines
+
+# A busy parent may answer a nested registration late; only a parent that
+# never answers fails the launch. A stepped clock stands in for the wait.
+real_sleep = module.time.sleep
+for late, answers in ((module.PROCESS_SNAPSHOT_TIMEOUT_SECONDS * 5, True),
+                      (module.LAUNCH_PROTOCOL_TIMEOUT_SECONDS + 1, False)):
+    reader, writer = module.protocol_socketpair(socket.SOCK_DGRAM)
+    parent = socket.socket(fileno=reader)
+    links = []
+    reads = []
+
+    def monotonic():
+        """Start at zero, then jump to the late moment, answering first."""
+        reads.append(None)
+        if len(reads) <= 2:
+            # The start of the wait, and the check before the frame is sent.
+            return 0.0
+        if answers and not links:
+            _frame, ancillary, _flags, _address = parent.recvmsg(
+                module.CONTROL_FRAME_BYTES, socket.CMSG_SPACE(4)
+            )
+            links.append(socket.socket(fileno=int.from_bytes(ancillary[0][2][:4], sys.byteorder)))
+            links[0].sendall(b"\1")
+        return float(late)
+
+    clock = module.time
+    module.time = types.SimpleNamespace(monotonic=monotonic, sleep=real_sleep)
+    try:
+        registration = module.publish_nested_supervisor([writer], "a" * 64)
+    except TimeoutError as error:
+        assert not answers, error
+        assert str(error) == "nested-supervisor registration timed out", error
+    else:
+        assert answers, "an unanswered registration was accepted"
+        registration.close()
+    finally:
+        module.time = clock
+    for link in links:
+        link.close()
+    parent.close()
+    os.close(writer)
+
+# A full queue of a busy parent only delays the registration.
+reader, writer = module.protocol_socketpair(socket.SOCK_DGRAM)
+parent = socket.socket(fileno=reader)
+sender = socket.socket(fileno=os.dup(writer))
+sender.setblocking(False)
+queued = 0
+try:
+    while True:
+        sender.send(b"x" * module.CONTROL_FRAME_BYTES)
+        queued += 1
+except OSError as error:
+    assert error.errno in (errno.EAGAIN, errno.ENOBUFS), error
+waits = []
+
+
+def drain_queue(_seconds):
+    """Empty the queue when the publisher first has to wait for room."""
+    waits.append(None)
+    if len(waits) == 1:
+        for _ in range(queued):
+            parent.recv(module.CONTROL_FRAME_BYTES)
+
+
+def answer(*_arguments):
+    """Acknowledge the frame as soon as the publisher waits for it."""
+    _frame, ancillary, _flags, _address = parent.recvmsg(
+        module.CONTROL_FRAME_BYTES, socket.CMSG_SPACE(4)
+    )
+    link = socket.socket(fileno=int.from_bytes(ancillary[0][2][:4], sys.byteorder))
+    link.sendall(b"\1")
+    link.close()
+
+
+class AnsweringSelector(module.selectors.DefaultSelector):
+    """The real selector, whose first wait makes the parent answer."""
+
+    def select(self, timeout=None):
+        if not answered:
+            answered.append(None)
+            answer()
+        return super().select(timeout)
+
+
+answered = []
+clock, selectors_module = module.time, module.selectors
+module.time = types.SimpleNamespace(monotonic=clock.monotonic, sleep=drain_queue)
+module.selectors = types.SimpleNamespace(
+    DefaultSelector=AnsweringSelector, EVENT_READ=selectors_module.EVENT_READ
+)
+try:
+    module.publish_nested_supervisor([writer], "b" * 64).close()
+finally:
+    module.time, module.selectors = clock, selectors_module
+assert queued and waits, "the control queue never filled"
+sender.close()
+parent.close()
+os.close(writer)
+
+# The launch registers with its signals blocked. A parent that never answers
+# must not keep a cancellation waiting for the whole limit.
+reader, writer = module.protocol_socketpair(socket.SOCK_DGRAM)
+module.interrupted_signal = None
+mask = signal.pthread_sigmask(signal.SIG_BLOCK, module.handled_signals)
+try:
+    os.kill(os.getpid(), signal.SIGTERM)
+    module.publish_nested_supervisor([writer], "c" * 64)
+except InterruptedError:
+    pass
+else:
+    raise AssertionError("an unanswered registration was accepted")
+finally:
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+assert module.interrupted_signal == signal.SIGTERM
+module.interrupted_signal = None
+os.close(reader)
+os.close(writer)
+PY
+
 assert_timeout_cancellation() {
   local signal_name=$1 expected=$2
   local parent_pid_file=$timeout_fixture/parent.pid
@@ -3383,6 +3587,7 @@ for attempt in range(3):
     assert child.returncode == 0, (child.returncode, report)
     fields = dict(item.split("=", 1) for item in report.splitlines()[-1].split())
     assert fields["status"] in ("0", "125"), report
+    assert "launch failed" not in report, ("the fork chain never ran", report)
     assert not (fields["status"] == "0" and fields["alive"] == "True"), (
         f"attempt {attempt}: cleanup reported success while a fork chain survived",
         report,

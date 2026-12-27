@@ -436,7 +436,14 @@ must be a finite positive duration in seconds, optionally suffixed with `s`,
 caller must distinguish an enforced deadline from a child that itself exits
 124; the command clears stale marker state before launch, removes the variable
 from the child's environment, and creates the marker only for an actual
-timeout. A suite must invoke the reporter exactly once with
+timeout. It exits `126` for a nonexecutable target and `127` for a missing one.
+When the launch fails for another reason, it exits `125` with that reason on
+stderr, so it cannot pass for a command that refused with `126`; earlier
+versions exited `126` without a message. The duration starts after the launch,
+which has its own limit of 30 seconds. When standard input is a pipe or a
+socket, its relay starts after the command and has 5 seconds; that failure also
+exits `125`, and its message says that the command had started. A suite must
+invoke the reporter exactly once with
 `complete PASSED FAILED` or `skip [REASON]`. Exit zero without a valid record is
 an incomplete failure, so display prose is never parsed as machine state. The
 runner enforces a bounded timeout and terminates the suite process session on
