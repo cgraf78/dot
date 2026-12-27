@@ -408,30 +408,39 @@ pub(crate) fn run_with_runtime(
             // silent for `update --cron` exactly like the update lock it
             // precedes. Help and read-only probes take no lock.
             let help_arg = rest.iter().any(|arg| arg == "-h" || arg == "--help");
-            let operation = match selected {
-                Command::Update => {
-                    let raw: Vec<Vec<u8>> = rest.iter().map(argv_bytes).collect();
-                    let refs: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
-                    (!crate::update::help_requested(&refs))
-                        .then_some(crate::update_lock::OperationMode::Exclusive)
-                }
-                Command::Init => {
-                    let raw: Vec<Vec<u8>> = rest.iter().map(argv_bytes).collect();
-                    init_needs_lock(&raw).then_some(crate::update_lock::OperationMode::Exclusive)
-                }
-                Command::Push if !help_arg => Some(crate::update_lock::OperationMode::Exclusive),
-                Command::Fetch | Command::Doctor | Command::Test if !help_arg => {
-                    Some(crate::update_lock::OperationMode::Shared)
-                }
-                _ => None,
+            let raw_args: Vec<Vec<u8>> = rest.iter().map(argv_bytes).collect();
+            let operation = if selected == Command::Update {
+                let refs: Vec<&[u8]> = raw_args.iter().map(Vec::as_slice).collect();
+                (!crate::update::help_requested(&refs))
+                    .then_some(crate::update_lock::OperationMode::Exclusive)
+            } else if selected == Command::Init {
+                init_needs_lock(&raw_args).then_some(crate::update_lock::OperationMode::Exclusive)
+            } else if selected == Command::Push && !help_arg {
+                Some(crate::update_lock::OperationMode::Exclusive)
+            } else if matches!(selected, Command::Fetch | Command::Doctor | Command::Test)
+                && !help_arg
+            {
+                Some(crate::update_lock::OperationMode::Shared)
+            } else {
+                None
             };
-            // An update with no absolute HOME has always refused
-            // silently with exit 1 (the XDG resolver's error row); the
-            // HOME-keyed lock cannot be taken either, so keep that
-            // exact contract instead of naming the lock.
-            if selected == Command::Update && operation.is_some() && !runtime.home().is_absolute() {
-                return EXIT_ERROR;
-            }
+            // An update with no absolute HOME cannot take the HOME-keyed
+            // lock. When configuration still resolves through an
+            // absolute XDG root, that refusal has always been a silent
+            // exit 1 from the state resolver; when it does not, the
+            // startup config diagnostic owns the error, so fall through
+            // to it without a lock.
+            let operation = if selected == Command::Update
+                && operation.is_some()
+                && !runtime.home().is_absolute()
+            {
+                if runtime.config_home().is_absolute() {
+                    return EXIT_ERROR;
+                }
+                None
+            } else {
+                operation
+            };
             let _operation_guard = match operation {
                 Some(mode) => {
                     let quiet =
