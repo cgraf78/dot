@@ -110,6 +110,84 @@ fn native_provider_suite_is_explicitly_opted_in() {
 }
 
 #[test]
+fn native_absent_provider_suite_skips_and_unsafe_provider_fails() {
+    // A release installation ships no provider corpus: selecting the
+    // provider suite skips with the reason instead of failing as if
+    // the suite had changed after discovery.
+    let f = Fixture::new();
+    let extensions = f.scope.path().join("extensions");
+    fixture::executable(
+        &extensions.join("tests/client-test"),
+        "touch \"$HOME/client-ran\"; printf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\"",
+    );
+    std::fs::create_dir_all(f.home.join(".config/dot")).unwrap();
+    std::fs::write(
+        f.home.join(".config/dot/config"),
+        format!(
+            "version=1\nextension_api=1\nextensions_dir={}\ndependency_provider=none\n",
+            extensions.display()
+        ),
+    )
+    .unwrap();
+    assert!(!f.root.join("tests/run").exists());
+
+    let output = fixture::finish(
+        f.command(&["dot"])
+            .env_remove("DOT_TEST_TESTS_DIR")
+            .spawn()
+            .unwrap(),
+    );
+    success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("provider suite is not included in this installation"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("changed after discovery"), "{stdout}");
+
+    let output = fixture::finish(
+        f.command(&[])
+            .env_remove("DOT_TEST_TESTS_DIR")
+            .env("DOT_TEST_INCLUDE_PROVIDER", "1")
+            .spawn()
+            .unwrap(),
+    );
+    success(&output);
+    assert!(f.home.join("client-ran").is_file());
+
+    // Present but untrusted at discovery is a failure naming the real
+    // cause, and still only when the provider suite is selected.
+    fixture::executable(
+        &f.root.join("tests/run"),
+        "touch \"$HOME/provider-ran\"; printf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\"",
+    );
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        f.root.join("tests/run"),
+        std::fs::Permissions::from_mode(0o777),
+    )
+    .unwrap();
+    let output = fixture::finish(
+        f.command(&[])
+            .env_remove("DOT_TEST_TESTS_DIR")
+            .spawn()
+            .unwrap(),
+    );
+    success(&output);
+    let output = fixture::finish(
+        f.command(&["dot"])
+            .env_remove("DOT_TEST_TESTS_DIR")
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("dot: unsafe test suite:"), "{stdout}");
+    assert!(!stdout.contains("changed after discovery"), "{stdout}");
+    assert!(!f.home.join("provider-ran").exists());
+}
+
+#[test]
 fn native_argument_errors_precede_execution() {
     let f = Fixture::new();
     f.suite("core", "exit 0");
@@ -1012,10 +1090,15 @@ fn native_suites_get_per_suite_xdg_roots_and_no_lock_token() {
            [[ $root == \"$TMPDIR\"/* && -d $root ]] || exit 33\n\
          done\n\
          [[ $XDG_CONFIG_HOME != \"$XDG_DATA_HOME\" && $XDG_STATE_HOME != \"$XDG_RUNTIME_DIR\" ]] || exit 34\n\
+         [[ $MISE_DATA_DIR == \"$HOME/.local/share/mise\" ]] || exit 35\n\
+         [[ $MISE_CONFIG_DIR == \"$HOME/.config/mise\" ]] || exit 36\n\
+         [[ $MISE_STATE_DIR == \"$HOME/.local/state/mise\" ]] || exit 37\n\
+         [[ $MISE_CACHE_DIR == /caller/mise-cache ]] || exit 38\n\
          printf 'complete\\t1\\t0\\n' >\"$DOT_TEST_RESULT_FILE\"",
     );
     let output = fixture::finish(
         f.command(&[])
+            .env("MISE_CACHE_DIR", "/caller/mise-cache")
             .env("DOT_UPDATE_LOCK_TOKEN", "caller-claim")
             .env("DOT_REEXEC_ONCE", "1")
             .env("DOT_UPDATE_WARNED", "caller")

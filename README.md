@@ -149,7 +149,9 @@ roots and never inherit the update lock token.
 directory. The provider-owned `dot` suite remains visible in `dot test --list`
 and can be selected explicitly with `dot test dot`; set
 `DOT_TEST_INCLUDE_PROVIDER=1` to include it in an unfiltered run. Other names
-select exact or prefix subsets.
+select exact or prefix subsets. A release installation ships no provider
+corpus, so there the selected provider suite skips with that reason; it runs
+from a checkout.
 
 ## Development
 
