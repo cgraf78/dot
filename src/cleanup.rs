@@ -4266,6 +4266,34 @@ fn parse_proc_process(pid: u32, stat: &[u8]) -> Option<ProcessInfo> {
     })
 }
 
+/// Parent of `pid` and a text that tells it from a later process with the
+/// same number, read from the kernel without starting a program. `None` when
+/// it is gone or cannot be read.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn parent_and_start(pid: u32) -> Option<(u32, String)> {
+    let stat = read_proc_stat(Path::new(&format!("/proc/{pid}/stat"))).ok()?;
+    let process = parse_proc_process(pid, &stat)?;
+    Some((process.parent, process.identity.start?.to_string()))
+}
+
+/// See the Linux version.
+#[cfg(target_os = "macos")]
+pub(crate) fn parent_and_start(pid: u32) -> Option<(u32, String)> {
+    match macos_bsd_info(pid) {
+        Ok(BsdOutcome::Record(info)) => Some((
+            info.pbi_ppid,
+            format!("{}.{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
+        )),
+        _ => None,
+    }
+}
+
+/// Unknown on a platform without a cheap lookup.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+pub(crate) fn parent_and_start(_pid: u32) -> Option<(u32, String)> {
+    None
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 enum PidFd {
     Open(std::os::fd::OwnedFd),

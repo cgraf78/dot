@@ -223,7 +223,8 @@ replacement before removing the old entry when a gap matters.
 Prune runs while the update holds its lock, so the lock is held for longer
 than before. A manual `dot update` started during that window finds the lock
 busy and exits 75 without doing anything, just as it would during any other
-cron stage; rerun it once the cron run finishes.
+cron stage; rerun it once the cron run finishes. `dot test`, `dot doctor`, and
+`dot fetch` wait for it instead.
 
 Removal rows render under the stage; quiet and cron runs drop them and report
 only Shdeps warnings on stderr plus one failure line. Output past 1 MiB per
@@ -247,7 +248,9 @@ Every `dot update --cron` run records its outcome under
   The outcome is `ok`, `degraded`, `fail`, or `skip`. A skipped run did nothing:
   `skip dirty` lists the unresolved local edits, and `skip busy` says what held
   the lock, for example `1790000000 skip busy a test, doctor, or fetch is
-  running`. A `skip busy` run writes only this line and prints nothing.
+  running (waited 10m)`. A `skip busy` run writes only this line and prints
+  nothing. A run that queued for its turn says so at the end of its line:
+  `(waited 3m)`.
   A `degraded` or `fail` line names up to five failing items as
   `<stage>:<name>`, one per stage first, for example `1790000000 degraded
   update tools:watchexec/watchexec` or `1790000000 fail update

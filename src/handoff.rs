@@ -100,6 +100,11 @@ impl Handoff {
         command.args(&self.args).env_clear().envs(&self.env);
         let error = crate::cleanup::exec_process(&mut command);
         let program = self.program.clone();
+        let command = self
+            .args
+            .first()
+            .map(|word| word.to_string_lossy().into_owned())
+            .unwrap_or_default();
         // Record and release before the diagnostic: the write below is the
         // one that can fail.
         self.abandon(&format!("cannot start the updated dot: {error}"));
@@ -113,7 +118,7 @@ impl Handoff {
             // write that goes straight to the entry stderr descriptor.
             let _ = writeln!(
                 std::io::stderr(),
-                "dot: cannot start the updated dot at {}: {error}; rerun `dot update` to finish",
+                "dot: cannot start the updated dot at {}: {error}; rerun `dot {command}` to finish",
                 program.display()
             );
         }
@@ -135,6 +140,52 @@ impl Handoff {
                 (crate::update_status::STAGE_UPDATE, "dot", reason),
             );
         }
+    }
+}
+
+/// The installed program that this process runs, as it was at one moment.
+///
+/// A command that waits for an update can find it replaced afterwards. It
+/// would then go on with old code beside the new release's library files.
+#[derive(Debug)]
+pub(crate) struct InstalledProgram {
+    path: PathBuf,
+    /// Device, inode, size, and modification time; `None` without a file.
+    identity: Option<[i64; 5]>,
+}
+
+impl InstalledProgram {
+    /// The program under `source_root`. A development checkout has none there
+    /// and is never replaced.
+    pub(crate) fn of(source_root: &std::path::Path) -> Self {
+        let path = source_root.join("dot");
+        let identity = Self::identity(&path);
+        Self { path, identity }
+    }
+
+    fn identity(path: &std::path::Path) -> Option<[i64; 5]> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        // What cannot run is no program to continue in.
+        let meta = std::fs::metadata(path)
+            .ok()
+            .filter(|meta| meta.is_file() && meta.mode() & 0o111 != 0)?;
+        // Only compared, so a wrapped number is as good as the real one.
+        Some([
+            meta.dev() as i64,
+            meta.ino() as i64,
+            meta.size() as i64,
+            meta.mtime(),
+            meta.mtime_nsec(),
+        ])
+    }
+
+    /// The program, when another one has taken its place since.
+    pub(crate) fn replacement(&self) -> Option<PathBuf> {
+        let now = Self::identity(&self.path)?;
+        self.identity
+            .is_some_and(|before| before != now)
+            .then(|| self.path.clone())
     }
 }
 
@@ -166,6 +217,33 @@ mod tests {
         );
         handoff.hold(guard);
         handoff
+    }
+
+    #[test]
+    fn only_a_replaced_program_has_a_replacement() {
+        let root = TempDir::new("installed-program").expect("root");
+        let path = root.path().join("dot");
+        let write = |path: &std::path::Path, text: &str, mode: u32| {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(path, text).expect("program");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        let missing = InstalledProgram::of(root.path());
+        assert_eq!(missing.replacement(), None);
+        write(&path, "one", 0o755);
+        // One that was not there before belongs to nobody who runs.
+        assert_eq!(missing.replacement(), None);
+        let installed = InstalledProgram::of(root.path());
+        assert_eq!(installed.replacement(), None);
+        let next = root.path().join("next");
+        write(&next, "two", 0o644);
+        std::fs::rename(&next, &path).expect("replace");
+        assert_eq!(installed.replacement(), None, "not executable");
+        write(&next, "two", 0o755);
+        std::fs::rename(&next, &path).expect("replace");
+        assert_eq!(installed.replacement(), Some(path.clone()));
+        std::fs::remove_file(&path).expect("remove");
+        assert_eq!(installed.replacement(), None);
     }
 
     #[test]

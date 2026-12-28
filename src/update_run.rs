@@ -101,6 +101,7 @@ pub fn run(
             request.args,
             &state,
             error,
+            std::time::Duration::from_secs(crate::update_engine::waited_seconds(&child_env)),
         );
     }
     let guard = match acquired {

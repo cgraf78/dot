@@ -61,6 +61,7 @@ tests/link_exec.rs	standalone:new
 tests/link_prep.rs	standalone:new
 tests/log.rs	standalone:new
 tests/no-private-engine-test	standalone:new
+tests/operation_turn.rs	standalone:new
 tests/merges.rs	standalone:new
 tests/overlay_context.rs	standalone:new
 tests/overlays.rs	standalone:new

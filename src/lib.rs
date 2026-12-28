@@ -51,6 +51,7 @@ pub mod live_console;
 pub mod log;
 pub(crate) mod memo;
 pub mod merges;
+pub mod operation_turn;
 pub mod overlay_context;
 pub mod overlays;
 pub mod persisted_identity;

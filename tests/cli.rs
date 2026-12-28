@@ -3882,10 +3882,12 @@ fn semantic_tree(root: &Path, home_tree: bool) -> Vec<(String, Vec<u8>)> {
                 relative == ".local/state/dot/bash-v1"
                     || relative == ".local/state/dot/update.last-run"
                     || relative == ".local/state/dot/operation.lock"
+                    || relative == ".local/state/dot/operation.waiting"
             } else {
                 relative == "dot/bash-v1"
                     || relative == "dot/update.last-run"
                     || relative == "dot/operation.lock"
+                    || relative == "dot/operation.waiting"
             };
             let checkout = home_tree
                 && path.file_name().is_some_and(|name| {

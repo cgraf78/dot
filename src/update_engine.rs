@@ -80,6 +80,18 @@ const REEXEC_EXPECTED_ENV: &str = "DOT_REEXEC_EXPECTED_REVISION";
 /// the continuation's final `Done in` and cron outcome cover the whole run.
 const REEXEC_STARTED_ENV: &str = "DOT_REEXEC_STARTED";
 
+/// Seconds this update queued for its turn before it started (see
+/// [`crate::operation_turn`]), for the outcome line of a scheduled run. The
+/// command boundary sets it, and a continuation inherits it.
+pub(crate) const WAITED_ENV: &str = "DOT_UPDATE_WAITED";
+
+/// The wait that [`WAITED_ENV`] in `env` tells of.
+pub(crate) fn waited_seconds(env: &BTreeMap<OsString, OsString>) -> u64 {
+    env_value(env, WAITED_ENV)
+        .and_then(|seconds| seconds.parse().ok())
+        .unwrap_or(0)
+}
+
 /// Test-only bound in seconds for the release handoff probe (default
 /// [`crate::cleanup::REVISION_PROBE_TIMEOUT`]).
 const PROBE_TIMEOUT_ENV: &str = "_DOT_REEXEC_PROBE_TIMEOUT_SECONDS";
@@ -91,12 +103,13 @@ const PROBE_TIMEOUT_ENV: &str = "_DOT_REEXEC_PROBE_TIMEOUT_SECONDS";
 /// fails the startup guard after the next upgrade. The engine strips them
 /// from its runtime and the binary entry from the process environment
 /// ([`crate::handoff::scrub_process_env`]).
-pub(crate) const CONTINUATION_ENV: [&str; 5] = [
+pub(crate) const CONTINUATION_ENV: [&str; 6] = [
     LOCK_TOKEN_ENV,
     REEXEC_ONCE_ENV,
     REEXEC_EXPECTED_ENV,
     REEXEC_STARTED_ENV,
     WARNED_ENV,
+    WAITED_ENV,
 ];
 
 /// Whether `runtime` is a provider continuation: the second half of an
@@ -145,6 +158,7 @@ pub(crate) fn record_refused_run(
     args: &[OsString],
     state_home: &Path,
     error: &crate::errors::Error,
+    waited: std::time::Duration,
 ) {
     record_continuation_failure(
         continuation,
@@ -154,7 +168,7 @@ pub(crate) fn record_refused_run(
     );
     if let crate::errors::Error::LockBusy { holder, .. } = error {
         if !continuation && !cancelled() && parse_flags(args).0.cron {
-            crate::update_status::record_busy_skip(state_home, now_secs(), *holder);
+            crate::update_status::record_busy_skip(state_home, now_secs(), *holder, waited);
         }
     }
 }
@@ -3215,6 +3229,9 @@ fn release_handoff(
         OsString::from(REEXEC_STARTED_ENV),
         OsString::from(started.to_string()),
     );
+    if let Some(waited) = inputs.env.get(OsStr::new(WAITED_ENV)) {
+        env.insert(OsString::from(WAITED_ENV), waited.clone());
+    }
     // Each warning prints once per invocation, across the exec too.
     env.insert(OsString::from(WARNED_ENV), continuation_warned(inputs));
     let binary = inputs.source_root_git.join("dot");
@@ -3998,12 +4015,14 @@ fn run_gathered(
     {
         let files = crate::repos_dirty::dirty_file_list(base.as_deref(), inputs.entries);
         let detail = crate::update_status::format_skip_detail(&files);
+        let mut logged = detail.clone();
+        crate::update_status::add_wait(&mut logged, waited_seconds(inputs.env));
         crate::update_status::append_outcome(
             Path::new(inputs.state_home),
             now_secs,
             crate::update_status::OUTCOME_SKIP,
             "dirty",
-            &detail,
+            &logged,
         );
         // Without this, a host whose cron keeps skipping would read "cron
         // update has never run" once its last hand-run update aged out.
@@ -4052,11 +4071,12 @@ fn run_gathered(
         OUTCOME_FAIL
     };
     if inputs.flags.cron {
-        let detail = match outcome {
+        let mut detail = match outcome {
             OUTCOME_DEGRADED => inputs.failures.borrow().degraded_detail(*degraded),
             OUTCOME_FAIL => inputs.failures.borrow().log_detail(),
             _ => String::new(),
         };
+        crate::update_status::add_wait(&mut detail, waited_seconds(inputs.env));
         crate::update_status::append_outcome(state_home, now_secs, outcome, "update", &detail);
         if outcome == OUTCOME_OK {
             crate::update_status::record_success(state_home, now_secs);

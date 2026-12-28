@@ -137,12 +137,26 @@ the engine. See [library.md](docs/library.md).
 Commands that mutate the account (`dot update`, `dot init`, `dot push`) and
 commands that inspect it (`dot test`, `dot doctor`, `dot fetch`) coordinate
 through one per-account lock keyed by the canonical `$HOME`, never by
-`XDG_STATE_HOME`: inspections run beside each other, a mutation runs beside
-nothing else, and a refused run exits 75 without doing anything (`dot update
---cron` refuses silently, so a scheduled run that loses to a test or a manual
-update is skipped and leaves only a `skip busy` line in `update.log`). `dot
-test` suites each get private per-suite XDG roots and never inherit the update
-lock token.
+`XDG_STATE_HOME`: inspections run beside each other, and a mutation runs beside
+nothing else. They take turns:
+
+- `dot update` waits up to 10 minutes for the inspections that already run.
+  Inspections started meanwhile wait behind it, so an update gets its turn even
+  while tests follow each other without a pause.
+- `dot test`, `dot doctor`, and `dot fetch` wait up to 15 minutes for a mutation
+  that runs, or for an update that waits.
+- A waiting command says at once, on stderr, what it waits for, and Ctrl-C ends
+  it. `dot update --cron` waits silently; `update.log` says how long.
+- `dot init`, `dot push`, and `dot test --list` never wait. An update never waits
+  for another mutation, and one waiting update is enough: a second one is
+  refused. A waiting update that is stopped (Ctrl-Z) keeps its place, and tests
+  wait.
+- A command that a running operation started itself, such as `dot update` in a
+  test suite, never waits for that operation.
+
+A refused run exits 75 without doing anything (`dot update --cron` refuses
+silently and leaves only a `skip busy` line in `update.log`). `dot test` suites
+each get private per-suite XDG roots and never inherit the update lock token.
 
 `dot doctor` runs built-in health checks plus configured `doctor.d` extensions
 (`dot doctor --help` lists its environment knobs).
