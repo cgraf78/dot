@@ -600,15 +600,36 @@ pub fn append_outcome(state_home: &Path, now: i64, outcome: &str, stage: &str, d
 }
 
 /// Append the outcome line of a cron run that found the lock held by
-/// `holder`. Only the log: the run did nothing, so what the stamps say about
+/// `holder` and gave up after `waited`. Only the log: the run did nothing, so what the stamps say about
 /// the last real run stays true. On a host whose every scheduled run is refused
 /// they grow old, which `dot doctor` reports.
-pub fn record_busy_skip(state_home: &Path, now: i64, holder: crate::update_lock::LockHolder) {
-    let detail = match holder {
+pub fn record_busy_skip(
+    state_home: &Path,
+    now: i64,
+    holder: crate::update_lock::LockHolder,
+    waited: std::time::Duration,
+) {
+    let mut detail = match holder {
         crate::update_lock::LockHolder::Inspection => "a test, doctor, or fetch is running",
         crate::update_lock::LockHolder::Mutation => "another update, init, or push is running",
-    };
-    append_outcome(state_home, now, OUTCOME_SKIP, STAGE_BUSY, detail);
+        crate::update_lock::LockHolder::WaitingUpdate => "another update is already waiting",
+    }
+    .to_string();
+    add_wait(&mut detail, waited.as_secs());
+    append_outcome(state_home, now, OUTCOME_SKIP, STAGE_BUSY, &detail);
+}
+
+/// Add how long a run queued for its turn to the detail of its outcome line.
+/// Less than a second is no wait.
+pub(crate) fn add_wait(detail: &mut String, seconds: u64) {
+    if seconds == 0 {
+        return;
+    }
+    if !detail.is_empty() {
+        detail.push(' ');
+    }
+    let age = format_age(i64::try_from(seconds).unwrap_or(i64::MAX));
+    detail.push_str(&format!("(waited {age})"));
 }
 
 /// Overwrite the last-success stamp with `now` (epoch seconds).

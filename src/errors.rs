@@ -34,6 +34,8 @@ pub enum Error {
         message: String,
         /// What holds the lock, for records that must not parse `message`.
         holder: crate::update_lock::LockHolder,
+        /// Process of that operation, when it is known.
+        pid: Option<u32>,
     },
     /// Config rejection with the exact shell diagnostic text (without
     /// the `dot: config: ` prefix, which the Display impl adds so every

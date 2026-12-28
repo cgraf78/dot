@@ -464,7 +464,9 @@ fn cron_log(state: &std::path::Path) -> Vec<String> {
 /// The holder of a refusal, and the line it gives the reader.
 fn refusal(home: &std::path::Path, state: &std::path::Path) -> (update_lock::LockHolder, String) {
     match operation(home, state, update_lock::OperationMode::Exclusive, true) {
-        Err(Error::LockBusy { holder, message }) => (holder, message),
+        Err(Error::LockBusy {
+            holder, message, ..
+        }) => (holder, message),
         other => panic!("expected busy, got {other:?}"),
     }
 }

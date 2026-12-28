@@ -7,7 +7,9 @@
 //! each other but never beside a mutation. Keying it by the canonical
 //! HOME, never by `XDG_STATE_HOME`, means an XDG override cannot split
 //! one account into two lock namespaces, and the kernel releases it when
-//! a holder dies, so there is no stale state to reclaim. The older
+//! a holder dies, so there is no stale state to reclaim. Who waits for
+//! whom, and for how long, is [`crate::operation_turn`]'s business: this
+//! module only takes the lock or refuses. The older
 //! mkdir update lock below stays as the cross-version contract: a
 //! previous release still holding it (including across the release
 //! handoff exec, when the flock is briefly dropped) blocks every
@@ -86,7 +88,7 @@ pub fn owner_file(lock_dir: &Path) -> PathBuf {
 /// In particular, never chmod through a `dot` symlink: it could change an
 /// unrelated target before the lock operation has even begun.
 #[cfg(unix)]
-fn secure_parent(state_dir: &Path) -> Result<()> {
+pub(crate) fn secure_parent(state_dir: &Path) -> Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     let parent = state_dir.join(DOT_DIR_NAME);
@@ -166,7 +168,7 @@ fn secure_parent(state_dir: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn secure_parent(state_dir: &Path) -> Result<()> {
+pub(crate) fn secure_parent(state_dir: &Path) -> Result<()> {
     let parent = state_dir.join(DOT_DIR_NAME);
     std::fs::create_dir_all(&parent).map_err(|source| Error::Io {
         context: "lock could not create its state directory",
@@ -812,6 +814,7 @@ pub fn acquire(
         Error::LockBusy {
             message,
             holder: LockHolder::Mutation,
+            pid: None,
         }
     };
     for _ in 0..ACQUIRE_ATTEMPTS {
@@ -923,6 +926,16 @@ pub enum LockHolder {
     Inspection,
     /// One `update`, `init`, or `push`.
     Mutation,
+    /// Nobody yet: an update waits for its turn and goes first.
+    WaitingUpdate,
+}
+
+/// One operation that holds the lock, as it signed the lock file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Holder {
+    pub(crate) pid: u32,
+    /// Command word (`test`, `update`); empty in an older release's record.
+    pub(crate) command: String,
 }
 
 /// Operation lock file for a HOME: `<home>/.local/state/dot/operation.lock`.
@@ -956,11 +969,17 @@ impl Drop for OperationGuard {
     /// process for a lock shared holders now hold. The flock itself
     /// releases when the descriptor closes after this runs.
     fn drop(&mut self) {
-        if self.mode == OperationMode::Exclusive {
-            if let Some(file) = &self.file {
+        let Some(file) = &self.file else {
+            return;
+        };
+        match self.mode {
+            OperationMode::Exclusive => {
                 if operation_holder(file) == Some(std::process::id()) {
                     let _ = file.set_len(0);
                 }
+            }
+            OperationMode::Shared => {
+                append_record(file, &format!("{ENDED_RECORD}\t{}\n", std::process::id()));
             }
         }
     }
@@ -978,10 +997,139 @@ impl OperationGuard {
     }
 }
 
+/// First word of the line with which an inspection signs the lock file, and
+/// of the one with which it signs off. Several inspections write to the same
+/// file, so each only ever appends; the next mutation empties it.
+const INSPECTION_RECORD: &str = "inspection";
+/// See [`INSPECTION_RECORD`].
+const ENDED_RECORD: &str = "ended";
+
+/// Size at which an inspection that is alone empties the lock file before it
+/// signs, for an account that is inspected often and never updated.
+const RECORDS_MAX_BYTES: u64 = 16 * 1024;
+/// Most that a reader takes in: more than overlapping inspections leave.
+const RECORDS_READ_BYTES: u64 = 1024 * 1024;
+
+/// Add one line to the lock file. Best-effort: the records only name holders,
+/// the flock is what counts. The descriptor is in append mode, so lines of
+/// concurrent inspections never overwrite each other.
+fn append_record(file: &std::fs::File, line: &str) {
+    use std::io::Write as _;
+    let mut file = file;
+    let _ = file.write_all(line.as_bytes());
+}
+
+/// The start of process `pid` as the records hold it: a killed holder leaves
+/// its record, and its number can belong to any other process later.
+fn recorded_start(pid: u32) -> String {
+    crate::cleanup::parent_and_start(pid).map_or_else(|| "-".to_string(), |(_, start)| start)
+}
+
+/// Whether the process that wrote a record is still the one with its number.
+fn signed_by_live(pid: u32, start: &str) -> bool {
+    i32::try_from(pid).is_ok_and(crate::cleanup::alive) && recorded_start(pid) == start
+}
+
+fn record_inspection(file: &std::fs::File, command: &str) {
+    let pid = std::process::id();
+    append_record(
+        file,
+        &format!(
+            "{INSPECTION_RECORD}\t{pid}\t{}\t{command}\n",
+            recorded_start(pid)
+        ),
+    );
+}
+
+/// Empty a large lock file, which only a moment without any other holder
+/// allows: the records of running inspections must stay.
+fn trim_records(file: &std::fs::File) {
+    use std::os::unix::io::AsRawFd as _;
+
+    if file
+        .metadata()
+        .is_ok_and(|meta| meta.len() <= RECORDS_MAX_BYTES)
+    {
+        return;
+    }
+    // SAFETY: `file` owns a valid descriptor for both calls, and flock only
+    // changes the advisory lock associated with it.
+    unsafe {
+        if libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 {
+            let _ = file.set_len(0);
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// Text of the lock file of `home`; empty when there is none to read.
+fn read_records(home: &Path) -> String {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let canonical = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let mut bytes = Vec::new();
+    // Never create, follow, or block on what another program put there.
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(operation_lock_path(&canonical))
+    {
+        let _ = file.take(RECORDS_READ_BYTES).read_to_end(&mut bytes);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Inspections that signed the lock file of `home` and neither signed off nor
+/// died. An older release signs nothing, so an empty answer proves nothing.
+pub(crate) fn inspections(home: &Path) -> Vec<Holder> {
+    parse_inspections(&read_records(home))
+        .into_iter()
+        .filter(|(holder, start)| signed_by_live(holder.pid, start))
+        .map(|(holder, _)| holder)
+        .collect()
+}
+
+/// The mutation that signed the lock file of `home` and still runs. Older
+/// releases sign without a start, which matches no process here.
+pub(crate) fn mutation(home: &Path) -> Option<u32> {
+    let text = read_records(home);
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('\t'))
+    };
+    let pid = field("pid")?.parse().ok()?;
+    signed_by_live(pid, field("start")?).then_some(pid)
+}
+
+/// The inspections in the text of a lock file that did not sign off, each with
+/// its recorded start.
+fn parse_inspections(text: &str) -> Vec<(Holder, String)> {
+    let mut found: Vec<(Holder, String)> = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        let (Some(kind), Some(Ok(pid))) = (fields.next(), fields.next().map(str::parse::<u32>))
+        else {
+            continue;
+        };
+        // One process holds the lock once; a later line replaces its earlier.
+        if kind == INSPECTION_RECORD || kind == ENDED_RECORD {
+            found.retain(|(holder, _)| holder.pid != pid);
+        }
+        if kind == INSPECTION_RECORD && pid != 0 {
+            let start = fields.next().unwrap_or_default().to_string();
+            let command = fields.next().unwrap_or_default().to_string();
+            found.push((Holder { pid, command }, start));
+        }
+    }
+    found
+}
+
 /// Holder record an exclusive operation leaves in the lock file so a
-/// refused run can name the process it is waiting on. Shared holders
-/// never write it; a record naming a dead process is simply stale.
-fn operation_holder(file: &std::fs::File) -> Option<u32> {
+/// refused run can name the process it is waiting on. Shared holders sign
+/// with [`INSPECTION_RECORD`] instead; a record naming a dead process is
+/// simply stale.
+pub(crate) fn operation_holder(file: &std::fs::File) -> Option<u32> {
     use std::os::unix::fs::FileExt as _;
     let mut buf = [0u8; 128];
     let read = file.read_at(&mut buf, 0).ok()?;
@@ -993,11 +1141,12 @@ fn operation_holder(file: &std::fs::File) -> Option<u32> {
 }
 
 fn record_operation_holder(file: &std::fs::File) {
-    use std::io::{Seek as _, Write as _};
-    let mut file = file;
     let _ = file.set_len(0);
-    let _ = file.seek(std::io::SeekFrom::Start(0));
-    let _ = writeln!(file, "pid\t{}", std::process::id());
+    let pid = std::process::id();
+    append_record(
+        file,
+        &format!("pid\t{pid}\nstart\t{}\n", recorded_start(pid)),
+    );
 }
 
 /// What kind of operation holds the lock that just refused `file` in
@@ -1060,71 +1209,19 @@ fn legacy_blocker(
     None
 }
 
-/// Acquire the account operation lock for `home` in `mode`, fail-fast.
-///
-/// `legacy_state` is the resolved XDG state home, consulted only for a
-/// previous release's mkdir update lock. `quiet` suppresses the busy
-/// warning (cron). `prior_token` is the handoff claim this process may
-/// already hold. Refusal is [`Error::LockBusy`], already warned unless
-/// quiet; the caller maps it to exit 75.
-pub fn acquire_operation(
-    home: &Path,
-    legacy_state: &Path,
-    mode: OperationMode,
-    quiet: bool,
-    log: &Log,
-    prior_token: Option<&str>,
-    warn_sink: &mut dyn std::io::Write,
-) -> Result<OperationGuard> {
-    acquire_operation_attempt(
-        home,
-        legacy_state,
-        mode,
-        quiet,
-        log,
-        prior_token,
-        warn_sink,
-        0,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn acquire_operation_attempt(
-    home: &Path,
-    legacy_state: &Path,
-    mode: OperationMode,
-    quiet: bool,
-    log: &Log,
-    prior_token: Option<&str>,
-    warn_sink: &mut dyn std::io::Write,
-    attempt: u32,
-) -> Result<OperationGuard> {
-    use std::os::unix::ffi::OsStrExt as _;
+/// Open a lock file of this account, creating it when missing. It must be an
+/// ordinary file of this user with one name: anything else could be locked or
+/// written through by somebody else.
+pub(crate) fn open_lock_file(path: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-    use std::os::unix::io::AsRawFd as _;
 
-    let unsafe_home = |context: &'static str| Error::Io {
-        context,
-        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, home.display().to_string()),
-    };
-    if !home.is_absolute() || home.as_os_str().as_bytes().is_empty() {
-        return Err(unsafe_home("operation lock needs an absolute HOME"));
-    }
-    // Canonicalize so aliased spellings of one HOME (a symlinked home
-    // directory, `..` components) share one lock file. A HOME that does
-    // not exist yet keeps its spelling; creating the state tree below
-    // is what the update lock has always done for a fresh account.
-    let canonical = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-    let home_state = canonical.join(".local").join("state");
-    secure_parent(&home_state)?;
-    let path = operation_lock_path(&canonical);
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .write(true)
+        .append(true)
         .create(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
+        .open(path)
         .map_err(|source| Error::Io {
             context: "operation lock could not open its file",
             source,
@@ -1145,22 +1242,117 @@ fn acquire_operation_attempt(
             ),
         });
     }
+    Ok(file)
+}
 
-    let busy =
-        |message: String, holder: LockHolder, log: &Log, warn_sink: &mut dyn std::io::Write| {
-            if !quiet {
-                log.warn(warn_sink, &message);
-            }
-            Error::LockBusy { message, holder }
-        };
+/// Acquire the account operation lock for `home` in `mode`, fail-fast.
+///
+/// `legacy_state` is the resolved XDG state home, consulted only for a
+/// previous release's mkdir update lock. `quiet` suppresses the busy
+/// warning (cron). `prior_token` is the handoff claim this process may
+/// already hold. Refusal is [`Error::LockBusy`], already warned unless
+/// quiet; the caller maps it to exit 75.
+pub fn acquire_operation(
+    home: &Path,
+    legacy_state: &Path,
+    mode: OperationMode,
+    quiet: bool,
+    log: &Log,
+    prior_token: Option<&str>,
+    warn_sink: &mut dyn std::io::Write,
+) -> Result<OperationGuard> {
+    let result = OperationClaim {
+        home,
+        legacy_state,
+        mode,
+        command: "",
+        prior_token,
+    }
+    .take(OPERATION_GRACE);
+    if let (false, Err(Error::LockBusy { message, .. })) = (quiet, &result) {
+        log.warn(warn_sink, message);
+    }
+    result
+}
+
+/// How long a claim for the operation lock tries before it is refused.
+///
+/// A holder that forks a child duplicates the lock descriptor until exec
+/// closes it, so a run starting in the microseconds after the holder released
+/// can still see the lock taken.
+pub(crate) const OPERATION_GRACE: Duration = Duration::from_millis(250);
+
+/// One operation's claim to the account lock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OperationClaim<'a> {
+    /// Account whose lock it is.
+    pub(crate) home: &'a Path,
+    /// Resolved XDG state home, for a previous release's mkdir lock.
+    pub(crate) legacy_state: &'a Path,
+    pub(crate) mode: OperationMode,
+    /// Command word an inspection signs with.
+    pub(crate) command: &'a str,
+    /// Handoff claim this process may already hold.
+    pub(crate) prior_token: Option<&'a str>,
+}
+
+impl OperationClaim<'_> {
+    /// The process of an update that holds the lock of older releases, which
+    /// every update takes as well: `Some(None)` when its process is not known
+    /// yet. Asking takes nothing. On some platforms it starts a `ps`.
+    pub(crate) fn older_update(&self) -> Option<Option<u32>> {
+        let home = std::fs::canonicalize(self.home).unwrap_or_else(|_| self.home.to_path_buf());
+        let home_state = home.join(".local").join("state");
+        legacy_blocker(&home_state, self.legacy_state, self.prior_token)
+    }
+
+    /// Take the lock within `grace`, or say who holds it. Prints nothing.
+    pub(crate) fn take(&self, grace: Duration) -> Result<OperationGuard> {
+        take_operation(self, grace, 0)
+    }
+}
+
+fn take_operation(
+    claim: &OperationClaim<'_>,
+    grace: Duration,
+    attempt: u32,
+) -> Result<OperationGuard> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::io::AsRawFd as _;
+
+    let OperationClaim {
+        home,
+        legacy_state,
+        mode,
+        command,
+        prior_token,
+    } = *claim;
+    let unsafe_home = |context: &'static str| Error::Io {
+        context,
+        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, home.display().to_string()),
+    };
+    if !home.is_absolute() || home.as_os_str().as_bytes().is_empty() {
+        return Err(unsafe_home("operation lock needs an absolute HOME"));
+    }
+    // Canonicalize so aliased spellings of one HOME (a symlinked home
+    // directory, `..` components) share one lock file. A HOME that does
+    // not exist yet keeps its spelling; creating the state tree below
+    // is what the update lock has always done for a fresh account.
+    let canonical = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let home_state = canonical.join(".local").join("state");
+    secure_parent(&home_state)?;
+    let path = operation_lock_path(&canonical);
+    let file = open_lock_file(&path)?;
+    if mode == OperationMode::Shared {
+        trim_records(&file);
+    }
     let operation = match mode {
         OperationMode::Shared => libc::LOCK_SH,
         OperationMode::Exclusive => libc::LOCK_EX,
     };
-    // Refusal is fail-fast after a short grace: a holder that forks a
-    // child duplicates the lock descriptor until exec closes it, so a
-    // run starting in the microseconds after the holder released can
-    // still see the lock taken. A handoff continuation re-acquiring the
+    // Refusal comes after a short grace (see `OPERATION_GRACE`). A handoff
+    // continuation re-acquiring the
     // exclusive lock its first half dropped at exec waits longer: an
     // inspection that grabbed the shared lock in that gap refuses
     // itself on the mkdir owner below and drops it at once, and the
@@ -1176,7 +1368,7 @@ fn acquire_operation_attempt(
         + if reentering {
             Duration::from_secs(2)
         } else {
-            Duration::from_millis(250)
+            grace
         };
     loop {
         // SAFETY: `file` owns a valid descriptor for the call, and flock
@@ -1213,7 +1405,11 @@ fn acquire_operation_attempt(
             Some(pid) => format!("  warning: another dot operation is already running (pid {pid})"),
             None => "  warning: another dot operation is already running".to_string(),
         };
-        return Err(busy(message, holder, log, warn_sink));
+        return Err(Error::LockBusy {
+            message,
+            holder,
+            pid,
+        });
     }
 
     // The flock is ours; a previous release holding only the mkdir lock
@@ -1224,7 +1420,11 @@ fn acquire_operation_attempt(
             Some(pid) => format!("  warning: dot update already running (pid {pid})"),
             None => "  warning: dot update lock is initializing".to_string(),
         };
-        return Err(busy(message, LockHolder::Mutation, log, warn_sink));
+        return Err(Error::LockBusy {
+            message,
+            holder: LockHolder::Mutation,
+            pid: blocker,
+        });
     }
 
     if mode == OperationMode::Exclusive {
@@ -1250,16 +1450,11 @@ fn acquire_operation_attempt(
                 ),
             });
         }
-        return acquire_operation_attempt(
-            home,
-            legacy_state,
-            mode,
-            quiet,
-            log,
-            prior_token,
-            warn_sink,
-            attempt + 1,
-        );
+        return take_operation(claim, grace, attempt + 1);
+    }
+    // Only now: a line in an orphaned file would name nobody to anybody.
+    if mode == OperationMode::Shared {
+        record_inspection(&file, command);
     }
     Ok(OperationGuard {
         file: Some(file),
@@ -1299,6 +1494,95 @@ mod tests {
             owner_file(&lock_path(state)),
             Path::new("/tmp/example-state/dot/update.lock.d/owner")
         );
+    }
+
+    #[test]
+    fn inspections_sign_the_lock_file_and_sign_off() {
+        let names = |text: &str| -> Vec<(u32, String)> {
+            parse_inspections(text)
+                .into_iter()
+                .map(|(holder, _)| (holder.pid, holder.command))
+                .collect()
+        };
+        assert!(names("").is_empty());
+        // A mutation's record, damaged lines, and unknown words name nobody.
+        assert!(
+            names("pid\t12\ninspection\ninspection\tx\t1\ttest\nother\t5\t1\ttest\n").is_empty()
+        );
+        assert!(names("inspection\t0\t1\ttest\n").is_empty());
+        assert_eq!(
+            names("inspection\t5\t1\ttest\ninspection\t6\t1\tdoctor\nended\t5\n"),
+            [(6, "doctor".to_string())]
+        );
+        // A number used again belongs to its latest owner.
+        assert_eq!(
+            names("inspection\t5\t1\ttest\nended\t5\ninspection\t5\t2\tfetch\n"),
+            [(5, "fetch".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_lock_file_names_running_inspections_and_stays_small() {
+        let home = dot_test_support::TempDir::new("op-records").unwrap();
+        let claim = OperationClaim {
+            home: home.path(),
+            legacy_state: home.path(),
+            mode: OperationMode::Shared,
+            command: "test",
+            prior_token: None,
+        };
+        let own = Holder {
+            pid: std::process::id(),
+            command: "test".to_string(),
+        };
+        assert!(inspections(home.path()).is_empty());
+        let guard = claim.take(OPERATION_GRACE).unwrap();
+        assert_eq!(inspections(home.path()), std::slice::from_ref(&own));
+        drop(guard);
+        assert!(inspections(home.path()).is_empty());
+        // Whoever was killed is not named, also not when another process has
+        // its number now.
+        let path = operation_lock_path(home.path());
+        let dead = "inspection\t1999999999\t1\ttest\n";
+        let reused = format!("inspection\t{}\t1\ttest\n", own.pid);
+        std::fs::write(&path, format!("{dead}{reused}")).unwrap();
+        assert!(inspections(home.path()).is_empty());
+        std::fs::write(&path, format!("pid\t{}\nstart\t1\n", own.pid)).unwrap();
+        assert_eq!(mutation(home.path()), None);
+        // A large file starts again, but never under a running inspection.
+        let guard = claim.take(OPERATION_GRACE).unwrap();
+        let mut large = std::fs::read_to_string(&path).unwrap();
+        large.push_str(&dead.repeat(1000));
+        std::fs::write(&path, &large).unwrap();
+        let second = claim.take(OPERATION_GRACE).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > RECORDS_MAX_BYTES);
+        assert_eq!(inspections(home.path()), std::slice::from_ref(&own));
+        drop(second);
+        drop(guard);
+        // Another test that starts a program holds a copy of the descriptor
+        // until the exec. The next inspection then trims the file.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let guard = loop {
+            let guard = claim.take(OPERATION_GRACE).unwrap();
+            assert_eq!(inspections(home.path()), std::slice::from_ref(&own));
+            if std::fs::metadata(&path).unwrap().len() < 100 {
+                break guard;
+            }
+            assert!(Instant::now() < deadline, "never trimmed");
+        };
+        // A mutation begins with an empty file of its own.
+        drop(guard);
+        let exclusive = OperationClaim {
+            mode: OperationMode::Exclusive,
+            ..claim
+        };
+        let guard = exclusive.take(OPERATION_GRACE).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(&format!("pid\t{}\nstart\t", own.pid)));
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert_eq!(mutation(home.path()), Some(own.pid));
+        drop(guard);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 
     #[test]

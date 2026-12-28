@@ -21,6 +21,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::IsTerminal as _;
 use std::io::Write;
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::errors::Error;
@@ -184,6 +185,27 @@ pub enum Command {
     Init,
     /// Anything else: `dot: unknown command: %s` on stderr, `1`.
     Unknown,
+}
+
+impl Command {
+    /// The word of a command that takes the operation lock, for its notices
+    /// and its limits (see [`crate::operation_turn`]).
+    fn operation_word(self) -> &'static str {
+        match self {
+            Self::Update => "update",
+            Self::Init => "init",
+            Self::Push => "push",
+            Self::Fetch => "fetch",
+            Self::Doctor => "doctor",
+            Self::Test => "test",
+            Self::Status | Self::Diff | Self::Cron | Self::Unknown => "",
+        }
+    }
+}
+
+/// Whether the arguments of `dot test` only ask which suites there are.
+fn lists_suites(args: &[OsString]) -> bool {
+    args.iter().any(|arg| arg == "--list" || arg == "-l")
 }
 
 /// Decide the [`Command`] for raw command bytes, exactly like the
@@ -404,9 +426,10 @@ pub(crate) fn run_with_runtime(
             // `push`) hold it exclusively, inspections (`test`, `doctor`,
             // `fetch`) shared, so an inspection never reads a tree a
             // mutation is pulling or relinking and a mutation never
-            // starts under an inspection. Refusal is fail-fast exit 75,
-            // silent for `update --cron` exactly like the update lock it
-            // precedes. Help and read-only probes take no lock.
+            // starts under an inspection. Who queues for its turn, and
+            // for how long, is `operation_turn`'s decision; a refusal is
+            // exit 75, silent for `update --cron` exactly like the update
+            // lock it precedes. Help and read-only probes take no lock.
             let help_arg = rest.iter().any(|arg| arg == "-h" || arg == "--help");
             let raw_args: Vec<Vec<u8>> = rest.iter().map(argv_bytes).collect();
             let operation = if selected == Command::Update {
@@ -441,6 +464,7 @@ pub(crate) fn run_with_runtime(
             } else {
                 operation
             };
+            let mut waited = std::time::Duration::ZERO;
             let _operation_guard = match operation {
                 Some(mode) => {
                     let quiet =
@@ -450,16 +474,59 @@ pub(crate) fn run_with_runtime(
                         .and_then(OsStr::to_str)
                         .filter(|value| !value.is_empty());
                     let log = crate::log::Log::new(false, false);
-                    match crate::update_lock::acquire_operation(
-                        runtime.home(),
-                        runtime.state_home(),
-                        mode,
-                        quiet,
+                    let word = selected.operation_word();
+                    let installed = crate::handoff::InstalledProgram::of(runtime.source_root());
+                    let answer = crate::operation_turn::acquire(
+                        &crate::operation_turn::Request {
+                            home: runtime.home(),
+                            legacy_state: runtime.state_home(),
+                            command: word,
+                            mode,
+                            prior_token: prior,
+                            // Shells ask for the list of suites while the
+                            // user presses Tab: an answer now, or none.
+                            limit: crate::operation_turn::limit(word, runtime)
+                                .filter(|_| !(word == "test" && lists_suites(&rest))),
+                            quiet,
+                        },
                         &log,
-                        prior,
                         &mut stderr,
-                    ) {
-                        Ok(guard) => Some(guard),
+                    );
+                    waited = answer.waited;
+                    match answer.result {
+                        Ok(guard) => {
+                            // Meanwhile an update may have installed another
+                            // Dot. Start that one: it reads its own library
+                            // files, and asks for the lock again.
+                            let replacement = installed.replacement().filter(|_| !waited.is_zero());
+                            if let Some(program) = replacement {
+                                let word = OsString::from_vec(command.to_vec());
+                                let mut env = runtime.env().clone();
+                                let total =
+                                    crate::update_engine::waited_seconds(&env) + waited.as_secs();
+                                env.insert(
+                                    OsString::from(crate::update_engine::WAITED_ENV),
+                                    OsString::from(total.to_string()),
+                                );
+                                let handoff = crate::handoff::Handoff::new(
+                                    program,
+                                    std::iter::once(word).chain(rest.iter().cloned()).collect(),
+                                    env,
+                                    (selected == Command::Update).then(|| {
+                                        let trigger = if quiet {
+                                            crate::update_status::Trigger::Cron
+                                        } else {
+                                            crate::update_status::Trigger::Manual
+                                        };
+                                        (runtime.state_home().to_path_buf(), trigger)
+                                    }),
+                                );
+                                if runtime.request_exec(handoff) {
+                                    return EXIT_SUCCESS;
+                                }
+                            }
+                            Some(guard)
+                        }
                         Err(error @ crate::errors::Error::LockBusy { .. }) => {
                             // An update refused here never reaches
                             // `update_run`, which records the run when the
@@ -471,9 +538,14 @@ pub(crate) fn run_with_runtime(
                                     &rest,
                                     runtime.state_home(),
                                     &error,
+                                    waited,
                                 );
                             }
-                            return crate::update_lock::EXIT_LOCK_BUSY;
+                            // A signal that ended the wait owns the status.
+                            return crate::cancellation::check().map_or_else(
+                                |signal| signal.status(),
+                                |()| crate::update_lock::EXIT_LOCK_BUSY,
+                            );
                         }
                         Err(error) => {
                             // An inspection whose lock cannot even be
@@ -544,7 +616,7 @@ pub(crate) fn run_with_runtime(
                 other => match selected {
                     Command::Cron => run_cron(&mut stdout, &mut failed),
                     Command::Update => {
-                        run_update(runtime, &config, &rest, &mut stdout, &mut stderr)
+                        run_update(runtime, &config, &rest, waited, &mut stdout, &mut stderr)
                     }
                     Command::Init => {
                         let raw: Vec<Vec<u8>> = rest.iter().map(argv_bytes).collect();
@@ -604,6 +676,7 @@ fn run_update(
     runtime: &crate::app::Runtime,
     config: &crate::config::Config,
     args: &[OsString],
+    waited: std::time::Duration,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
@@ -623,6 +696,12 @@ fn run_update(
     // publishing transient command state to other callers in this process.
     let mut env = runtime.env().clone();
     env.remove(OsStr::new("DOT_OVERLAY_LINKS_FROZEN"));
+    // On top of what an earlier process of this run waited.
+    let waited = crate::update_engine::waited_seconds(&env) + waited.as_secs();
+    env.insert(
+        OsString::from(crate::update_engine::WAITED_ENV),
+        OsString::from(waited.to_string()),
+    );
     if parsed.quiet {
         env.insert(OsString::from("DOT_QUIET"), OsString::from("1"));
         env.insert(OsString::from("SHDEPS_QUIET"), OsString::from("1"));
