@@ -1940,6 +1940,42 @@ fn binary_init_names_the_unfinished_initialization_when_convergence_fails() {
 
 #[cfg(unix)]
 #[test]
+fn a_resumed_init_names_the_failed_update_and_not_an_unsafe_resume() {
+    let unfinished = unfinished_init("cli-init-resumed-notice");
+    let (home, state) = (&unfinished.home, &unfinished.state);
+    let rerun = || {
+        init_bin(home, state)
+            .args(["init", "--branch", &unfinished.branch, &unfinished.url])
+            .output()
+            .expect("rerun dot init")
+    };
+    // The update fails again for the same reason: the same last line as the
+    // first run's. The update itself names the reason on standard output.
+    let again = rerun();
+    assert_eq!(again.status.code(), Some(1));
+    let (first, second) = (
+        String::from_utf8_lossy(&unfinished.init.stderr).into_owned(),
+        String::from_utf8_lossy(&again.stderr).into_owned(),
+    );
+    assert_eq!(second.lines().last(), first.lines().last());
+    let shown = String::from_utf8_lossy(&again.stdout);
+    assert!(shown.contains("missing"), "no reason: {shown}{second}");
+    assert!(!second.contains("could not be resumed safely"), "{second}");
+    assert_eq!(transaction_phase(state).as_deref(), Some("converging"));
+
+    // A client that is not the recorded one is what the old line is for.
+    let git_dir = home.path().join(".dotfiles");
+    std::fs::rename(&git_dir, home.path().join("moved")).expect("move the client away");
+    let changed = rerun();
+    assert_eq!(changed.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&changed.stderr),
+        "dot init: initialization transaction could not be resumed safely\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn doctor_warns_about_an_unfinished_init() {
     let unfinished = unfinished_init("cli-doctor-unfinished");
     let output = init_bin(&unfinished.home, &unfinished.state)

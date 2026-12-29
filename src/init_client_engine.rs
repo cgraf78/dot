@@ -80,10 +80,10 @@ use crate::{persisted_identity, reserved, xdg};
 
 /// The shell's fixed resume-failure text
 /// (`_dot_init_error 'initialization transaction could not be
-/// resumed safely'`): every resume-step failure renders exactly
+/// resumed safely'`): every failed resume step renders exactly
 /// this, so [`Production::resume`] maps every inner error onto it
 /// (twin of the command module's inline bytes, which stay private
-/// to that module).
+/// to that module). A failed update is no failed resume, see there.
 const RESUME_FAILED: &str = "initialization transaction could not be resumed safely";
 
 /// Explicit process inputs for [`Production`]: the shell's `HOME`,
@@ -466,9 +466,10 @@ impl<'a> Production<'a> {
 
     /// `_dot_init_resume_transaction` with every cross-lane step
     /// bound to its ported owner (see the module docs for the lane
-    /// map). The shell prints its fixed resume text for every
-    /// failure here, so every error maps onto it. Convergence keeps
-    /// its own output in the application-service stream buffers.
+    /// map). The shell prints its fixed resume text for every failed
+    /// step, so every error maps onto it, except for a failed
+    /// convergence: that is [`Error::Command`]. Convergence keeps its
+    /// own output in the application-service stream buffers.
     pub fn resume(
         &self,
         transaction: &Path,
@@ -686,7 +687,12 @@ impl<'a> Production<'a> {
                 &hooks,
             )
         };
-        let forward_converge = || self.converge();
+        let converge_failed = Cell::new(false);
+        let forward_converge = || {
+            let converged = self.converge();
+            converge_failed.set(converged.is_err());
+            converged
+        };
         let publish_completed = |record: &Path| {
             let completed = transaction::completed_file(self.home_text, self.xdg_state_home)
                 .map(PathBuf::from)
@@ -724,6 +730,12 @@ impl<'a> Production<'a> {
         };
         match resume::resume_transaction(&inputs, &deps) {
             Ok(()) => Ok(()),
+            // The resume went as far as it can, and the update it ran has
+            // reported its own failure. The command says how to go on.
+            Err(_) if converge_failed.get() => Err(Error::Command {
+                command: "init convergence".to_string(),
+                status: None,
+            }),
             Err(_) => Err(Error::Usage {
                 message: RESUME_FAILED,
             }),
@@ -1612,14 +1624,10 @@ impl Production<'_> {
             return None;
         }
         let message = match record::read_record(&transaction.join("record"), &self.home) {
-            Ok(journal) => format!(
-                "initialization is incomplete (stopped at phase {}); {}",
-                journal.phase,
-                crate::init_client_command::finish_step(
-                    &journal.phase,
-                    &journal.origin,
-                    &journal.branch
-                )
+            Ok(journal) => crate::init_client_command::incomplete_message(
+                &journal.phase,
+                &journal.origin,
+                &journal.branch,
             ),
             Err(_) => "initialization is incomplete; run 'dot init --status' for details".into(),
         };

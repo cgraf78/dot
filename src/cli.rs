@@ -1485,7 +1485,7 @@ mod tests {
     fn resume_convergence_failure_preserves_stderr_execution_order() {
         let report = init_client_command::InitReport {
             stdout: Vec::new(),
-            stderr: b"dot init: initialization transaction could not be resumed safely\n".to_vec(),
+            stderr: b"dot init: initialization is incomplete\n".to_vec(),
             code: 1,
         };
         let mut out = Vec::new();
@@ -1503,7 +1503,7 @@ mod tests {
         assert_eq!(out, b"update stdout\n");
         assert_eq!(
             err,
-            b"update failed\ndot init: initialization transaction could not be resumed safely\n"
+            b"update failed\ndot init: initialization is incomplete\n"
         );
     }
 
