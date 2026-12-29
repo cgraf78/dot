@@ -604,7 +604,7 @@ fn resume_checkout_invokes_converge_structurally() {
 }
 
 #[test]
-fn converge_failure_reports_resume_error() {
+fn a_resumed_init_whose_update_fails_says_how_to_finish_it() {
     let fixture = Fixture::build("engine-converge-failure");
     let origin = make_origin(fixture.root());
     let url = format!("file://{}", path_str(&origin));
@@ -622,8 +622,11 @@ fn converge_failure_reports_resume_error() {
     assert_eq!(rust.code, 1);
     assert!(rust.stdout.is_empty());
     assert_eq!(
-        rust.stderr,
-        b"dot init: initialization transaction could not be resumed safely\n".to_vec()
+        String::from_utf8_lossy(&rust.stderr),
+        format!(
+            "dot init: initialization is incomplete (stopped at phase converging); \
+             rerun 'dot init --branch main {url}' to finish it\n"
+        )
     );
     assert_eq!(converged, 1, "refused converge still fires once");
 }

@@ -361,6 +361,11 @@ pub fn run(env: &CommandEnv<'_>, engine: &CommandEngine<'_>, argv: &[Vec<u8>]) -
         match (engine.resume)(&transaction, &record, &journal) {
             Ok(()) => silent(0),
             Err(Error::Usage { message }) => diagnostic(message.as_bytes()),
+            // Only the update at the end failed, so nothing is unsafe: the
+            // same line as after a first run whose update failed.
+            Err(Error::Command { .. }) => diagnostic(
+                incomplete_message("converging", &journal.origin, &journal.branch).as_bytes(),
+            ),
             Err(_) => diagnostic(b"initialization transaction could not be resumed safely"),
         }
     } else {
@@ -454,6 +459,14 @@ pub fn finish_step(phase: &str, origin: &str, branch: &str) -> String {
     } else {
         format!("rerun {rerun} to finish it, or run 'dot init --rollback' to undo it")
     }
+}
+
+/// Where an unfinished initialization stopped, and the step that finishes it.
+pub fn incomplete_message(phase: &str, origin: &str, branch: &str) -> String {
+    format!(
+        "initialization is incomplete (stopped at phase {phase}); {}",
+        finish_step(phase, origin, branch)
+    )
 }
 
 /// Empty report with an exit code: the shell's bare `return 1` /
