@@ -189,6 +189,7 @@ impl Fixture {
             bar_width: "8",
             log: &log,
             follow_up,
+            unreadable: &[],
         };
         let mut out = Vec::new();
         let mut err = Vec::new();

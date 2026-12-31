@@ -53,6 +53,7 @@ pub(crate) mod memo;
 pub mod merges;
 pub mod operation_turn;
 pub mod overlay_context;
+pub mod overlay_sources;
 pub mod overlays;
 pub mod persisted_identity;
 pub mod platform;

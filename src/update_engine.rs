@@ -271,6 +271,9 @@ pub struct EngineInputs<'a> {
     pub data_warned: &'a std::cell::RefCell<Vec<crate::unknown_keys::DataKey>>,
     /// Whether this invocation already printed [`HOLD_WARNING`].
     pub hold_warned: &'a std::cell::Cell<bool>,
+    /// Warnings about unreadable overlays this invocation already printed
+    /// (see `keep_unreadable`).
+    pub overlay_warned: &'a std::cell::RefCell<BTreeSet<String>>,
     /// Failing items this run met, persisted as `update.last-failure` when
     /// the run does not succeed (see [`crate::update_status::Failures`]).
     pub failures: &'a std::cell::RefCell<crate::update_status::Failures>,
@@ -547,11 +550,13 @@ impl EngineInputs<'_> {
     }
 
     /// The [`WARNED_ENV`] value for a continuation process: every unknown
-    /// key, data-file key, and hold warning this invocation has printed so
-    /// far (or was handed).
+    /// key, data-file key, hold, and unreadable-overlay warning this
+    /// invocation has printed so far (or was handed).
     pub fn warned_handoff(&self) -> OsString {
+        let mut handed = self.handed_warnings.clone();
+        handed.extend(self.overlay_warned.borrow().iter().cloned());
         warned_value(
-            self.handed_warnings,
+            &handed,
             &self.config_warned.borrow(),
             &self.data_warned.borrow(),
             self.hold_warned.get(),
@@ -658,6 +663,100 @@ fn hold(
     }
 }
 
+/// Find the selected overlays whose installed files cannot be read, say so,
+/// and name them in `update.unreadable`. Returns whether there is one.
+///
+/// Their links then stay as they are (`Inputs::unreadable` of the link
+/// phase), while everything that can be read converges. The run is not clean: the
+/// failure item degrades it to exit 1. Prune and the config hooks are
+/// skipped, because both would act on what the unreadable overlay seems to
+/// lack: uninstall the tools only it declares, and rebuild files without its
+/// part. An overlay with no live link was never installed here and stays the
+/// advisory skip it always was.
+///
+/// After a failed pull (`pulled` is false) everything is kept anyway and that
+/// failure stands, with its own item: only the warning is added, since a
+/// quiet run prints nothing else about it.
+fn keep_unreadable(
+    inputs: &EngineInputs<'_>,
+    update: &mut UpdateState,
+    eligible: &[String],
+    pulled: bool,
+    err: &mut dyn std::io::Write,
+) -> bool {
+    // An unsafe manifest names nothing: the link phase refuses and reports it.
+    let Ok(files) = crate::repos_overlays::authority_files(
+        inputs.manifest,
+        inputs.legacy_manifest,
+        inputs.euid,
+    ) else {
+        return false;
+    };
+    let manifests: Vec<String> = files
+        .manifests
+        .into_iter()
+        .filter(|manifest| *manifest != files.pending)
+        .collect();
+    let found =
+        crate::overlay_sources::unreadable(inputs.home, &manifests, eligible, &update.active);
+    // A latched signal makes Git probes fail, which reads as unreadable.
+    if cancelled() {
+        return false;
+    }
+    let before = crate::update_status::read_last_failure(Path::new(inputs.state_home));
+    for overlay in &found {
+        const KEPT: &str = "links kept: ";
+        let stage = crate::update_status::STAGE_REPOS;
+        if pulled {
+            let detail = format!("{KEPT}{}", overlay.detail);
+            inputs.fail(stage, &overlay.name, &detail);
+        }
+        // Cron mails what a run prints, so it hears of each overlay once,
+        // until a run finds it well. After a failed pull the item is that
+        // pull's own.
+        let known = inputs.flags.cron
+            && before.as_ref().is_some_and(|before| {
+                before.items.iter().any(|item| {
+                    item.stage == stage
+                        && item.name == overlay.name
+                        && (!pulled || item.detail.starts_with(KEPT))
+                })
+            });
+        let text = format!(
+            "  warning: {} overlay {}; its links are kept, config hooks and prune skipped. Restore it, or deselect the overlay",
+            overlay.name, overlay.detail
+        );
+        let line = String::from_utf8_lossy(&crate::progress_ui::sanitize_untrusted_text(
+            text.as_bytes(),
+        ))
+        .into_owned();
+        if inputs.overlay_warned.borrow_mut().insert(line.clone())
+            && !known
+            && !inputs.handed_warnings.contains(&line)
+        {
+            warn_row(err, inputs.palette, &line);
+        }
+    }
+    if !pulled {
+        return false;
+    }
+    update.unreadable = found.into_iter().map(|overlay| overlay.name).collect();
+    !update.unreadable.is_empty()
+}
+
+/// Hold the installed overlay set because an unreadable `base` overlay may
+/// carry the selectors that choose this host's profile: without them the
+/// selection could drop other overlays. Like [`hold`], without its message.
+fn hold_unreadable(mut update: UpdateState, overlay: Agg) -> ConvergeOut {
+    update.held = true;
+    ConvergeOut {
+        rc: 0,
+        state: update,
+        overlay,
+        reason: None,
+    }
+}
+
 /// Result of the native repo-sync phase.
 pub struct SyncDone {
     /// `_dot_update_sync_repos` exit status.
@@ -696,8 +795,12 @@ struct UpdateState {
     /// Overlay identities from the base-only pass, used to isolate additions.
     /// Descriptor changes do not make an already-pulled overlay an addition.
     phase_one_names: BTreeSet<String>,
-    /// Keys from a newer Dot hold the installed overlay set (see [`hold`]).
+    /// Keys from a newer Dot, or an unreadable `base` overlay, hold the
+    /// installed overlay set (see [`hold`] and [`hold_unreadable`]).
     held: bool,
+    /// Installed overlays that cannot be read this run; `active` holds those
+    /// that still have a usable checkout (see [`keep_unreadable`]).
+    unreadable: Vec<String>,
 }
 
 /// Mutable update streams shared by the sync, converge, and finalize phases.
@@ -808,6 +911,7 @@ impl UpdateState {
             phase_one: Vec::new(),
             phase_one_names: BTreeSet::new(),
             held: false,
+            unreadable: Vec::new(),
         }
     }
 
@@ -1539,6 +1643,7 @@ fn converge_overlays(
     }
     let _ = use_set(&mut dstate, "active");
     update.capture(&dstate);
+    keep_unreadable(inputs, &mut update, &dstate.eligible, phase_ok, io.err);
     ConvergeOut {
         rc: if phase_ok { 0 } else { 1 },
         state: update,
@@ -1663,7 +1768,11 @@ fn converge_profiles(
     if !phase_ok {
         let _ = use_set(&mut state, "active");
         update.capture(&state);
+        keep_unreadable(inputs, &mut update, &state.eligible, false, io.err);
         return fail(update, overlay, None);
+    }
+    if keep_unreadable(inputs, &mut update, &state.eligible, true, io.err) {
+        return hold_unreadable(update, overlay);
     }
     let user = match crate::profiles::current_user() {
         Some(user) => user,
@@ -1774,6 +1883,7 @@ fn converge_profiles(
     }
     let _ = use_set(&mut state, "active");
     update.capture(&state);
+    keep_unreadable(inputs, &mut update, &state.eligible, additions_ok, io.err);
     if additions_ok {
         ConvergeOut {
             rc: 0,
@@ -1835,7 +1945,7 @@ fn discover_active(
     };
     let conf_dir = crate::overlays::conf_dir(&xdg_config, inputs.home);
     let conf_path = match conf_dir {
-        Some(dir) if Path::new(&dir).is_dir() => dir,
+        Some(dir) if !crate::overlays::descriptors_absent(Path::new(&dir)) => dir,
         _ => return Ok(()),
     };
     let discover_inputs = crate::overlays::Inputs {
@@ -1877,7 +1987,7 @@ fn discover_selected(
     let xdg_config = inputs.config_home.to_string();
     let conf_dir = crate::overlays::conf_dir(&xdg_config, inputs.home);
     let conf_path = match conf_dir {
-        Some(dir) if Path::new(&dir).is_dir() => dir,
+        Some(dir) if !crate::overlays::descriptors_absent(Path::new(&dir)) => dir,
         _ => return Ok(()),
     };
     let platform = crate::platform::detect_platform().ok();
@@ -2089,6 +2199,9 @@ enum PruneSkip {
     /// descriptor files, so the dependency configs it linked may lack
     /// some a newer Dot would link (see `warn_data_keys`).
     UnknownKeys,
+    /// An installed overlay cannot be read (see [`keep_unreadable`]), so the
+    /// dependencies only it declares look like orphans.
+    Unreadable,
 }
 
 impl PruneSkip {
@@ -2101,6 +2214,7 @@ impl PruneSkip {
             PruneSkip::NoProvider => (b"ok", b"no dependency provider"),
             PruneSkip::Unavailable => (b"warning", b"shdeps unavailable; prune skipped"),
             PruneSkip::UnknownKeys => (b"warning", b"keys from a newer dot; prune skipped"),
+            PruneSkip::Unreadable => (b"warning", b"an overlay cannot be read; prune skipped"),
         }
     }
 }
@@ -2255,6 +2369,7 @@ fn prune_stage(
 fn link_inputs<'a>(
     inputs: &'a EngineInputs<'_>,
     active: &'a [String],
+    unreadable: &'a [String],
     follow_up: Option<&'a HashSet<String>>,
 ) -> crate::repos_link_all::Inputs<'a> {
     crate::repos_link_all::Inputs {
@@ -2282,6 +2397,7 @@ fn link_inputs<'a>(
         bar_width: inputs.bar_width,
         log: inputs.log,
         follow_up,
+        unreadable,
     }
 }
 
@@ -2312,7 +2428,7 @@ fn link_inputs<'a>(
 /// so their links never trigger it (it could restore nothing).
 fn restore_replaced_links(
     inputs: &EngineInputs<'_>,
-    active: &[String],
+    (active, unreadable): (&[String], &[String]),
     skipped: &HashSet<String>,
     stage: &mut Stage,
     io: &mut UpdateIo<'_>,
@@ -2327,7 +2443,7 @@ fn restore_replaced_links(
     }
     let paths: HashSet<String> = replaced.iter().cloned().collect();
     let outcome = crate::repos_link_all::link_overlays(
-        &link_inputs(inputs, active, Some(&paths)),
+        &link_inputs(inputs, active, unreadable, Some(&paths)),
         stage,
         io.out,
         io.err,
@@ -2496,12 +2612,16 @@ fn finalize(
         let _ = io.out.write_all(&open);
         let close = stage.finish(
             b"warning",
-            b"overlay set held for a newer dot",
+            if state.unreadable.is_empty() {
+                b"overlay set held for a newer dot"
+            } else {
+                b"base overlay unreadable; all links kept"
+            },
             crate::update_engine::now_secs(),
         );
         let _ = io.out.write_all(&close);
     } else {
-        let link_inputs = link_inputs(inputs, &state.active, None);
+        let link_inputs = link_inputs(inputs, &state.active, &state.unreadable, None);
         let outcome = crate::repos_link_all::link_overlays(&link_inputs, stage, io.out, io.err);
         if outcome.rc != 0 {
             inputs.fail(
@@ -2728,7 +2848,7 @@ fn finalize(
                         links_intact = state.held
                             || restore_replaced_links(
                                 inputs,
-                                &state.active,
+                                (&state.active, &state.unreadable),
                                 &skipped_overlays,
                                 stage,
                                 io,
@@ -2761,6 +2881,9 @@ fn finalize(
             // included profile) may be missing configs that come back once
             // Dot upgrades, so it must not remove their packages in between.
             // A skipped selector that could not have won changed nothing.
+            if prune.is_ok() && !state.unreadable.is_empty() {
+                prune = Err(PruneSkip::Unreadable);
+            }
             if prune.is_ok()
                 && (state.held
                     || inputs
@@ -2790,7 +2913,9 @@ fn finalize(
                 .unwrap_or(inputs.extensions_dir);
             // Config hooks read the active overlay set; a held run's set is
             // this release's partial reading, not what is installed.
-            let merged = if state.held {
+            // One that cannot be read would leave its part out of every file
+            // the hooks rebuild, so those keep their last content.
+            let merged = if state.held || !state.unreadable.is_empty() {
                 let open = stage.start(
                     b"Configs",
                     Some(b"skipping config hooks"),
@@ -2800,7 +2925,11 @@ fn finalize(
                 let _ = io.out.write_all(&open);
                 let close = stage.finish(
                     b"warning",
-                    b"overlay set held; config hooks skipped",
+                    if state.unreadable.is_empty() {
+                        b"overlay set held; config hooks skipped"
+                    } else {
+                        b"overlay unreadable; config hooks skipped"
+                    },
                     crate::update_engine::now_secs(),
                 );
                 let _ = io.out.write_all(&close);
@@ -3169,6 +3298,10 @@ fn provider_reexec(
         .extend(inputs.data_warned.borrow().iter().cloned());
     gathered.hold_warned.set(inputs.hold_warned.get());
     gathered
+        .overlay_warned
+        .borrow_mut()
+        .extend(inputs.overlay_warned.borrow().iter().cloned());
+    gathered
         .handed_warnings
         .extend(inputs.handed_warnings.iter().cloned());
     let nested = gathered.inputs();
@@ -3423,6 +3556,7 @@ pub struct Gathered {
     config_warned: std::cell::RefCell<Vec<String>>,
     data_warned: std::cell::RefCell<Vec<crate::unknown_keys::DataKey>>,
     hold_warned: std::cell::Cell<bool>,
+    overlay_warned: std::cell::RefCell<BTreeSet<String>>,
     failures: std::cell::RefCell<crate::update_status::Failures>,
     handed_warnings: BTreeSet<String>,
     flags: UpdateFlags,
@@ -3474,6 +3608,7 @@ impl Gathered {
             config_warned: &self.config_warned,
             data_warned: &self.data_warned,
             hold_warned: &self.hold_warned,
+            overlay_warned: &self.overlay_warned,
             failures: &self.failures,
             handed_warnings: &self.handed_warnings,
             flags: self.flags,
@@ -3731,6 +3866,7 @@ fn gather(
         ),
         data_warned: std::cell::RefCell::new(Vec::new()),
         hold_warned: std::cell::Cell::new(false),
+        overlay_warned: std::cell::RefCell::new(BTreeSet::new()),
         failures: std::cell::RefCell::new(crate::update_status::Failures::default()),
         handed_warnings: handed_warnings(env.get(OsStr::new(WARNED_ENV)).map(OsString::as_os_str)),
         flags,

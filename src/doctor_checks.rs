@@ -64,6 +64,7 @@
 //!   entries.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt as _;
@@ -1549,6 +1550,20 @@ pub fn check_overlays(inputs: &OverlayInputs) -> Vec<Record> {
     // pass (`overlay_paths` / `overlay_syncs` in the shell).
     let mut overlay_paths: BTreeMap<String, String> = BTreeMap::new();
     let mut overlay_syncs: BTreeMap<String, String> = BTreeMap::new();
+    // Overlays that cannot be read but have links here. `dot update` keeps
+    // those, so each is one row of its own and not a list of broken links.
+    let installed = crate::overlay_sources::Installed::read(
+        inputs.home,
+        std::slice::from_ref(&inputs.manifest),
+    );
+    let mut kept: BTreeSet<String> = BTreeSet::new();
+    let unreadable = |name: &str, detail: Option<String>| {
+        Record::warn(
+            format!("{name}: unavailable; its installed links are kept"),
+            detail,
+        )
+        .with_hint("restore its checkout (or correct its origin), then run 'dot update'; if you no longer want it, deselect it")
+    };
     for lifecycle in &inputs.overlay_lifecycle {
         let fields = read_fields(lifecycle, 3);
         let name = fields[0].clone();
@@ -1587,6 +1602,11 @@ pub fn check_overlays(inputs: &OverlayInputs) -> Vec<Record> {
                     .with_items(keys)
                     .with_hint(UNKNOWN_KEY_STEP),
                 );
+                continue;
+            }
+            "selected-optional-unavailable" if installed.has_links(&name) => {
+                out.push(unreadable(&name, None));
+                kept.insert(name);
                 continue;
             }
             "selected-optional-unavailable" => {
@@ -1714,6 +1734,10 @@ pub fn check_overlays(inputs: &OverlayInputs) -> Vec<Record> {
             );
             continue;
         }
+        if let Some(detail) = installed.fault(&name, &path, &sync) {
+            out.push(unreadable(&name, Some(detail)));
+            kept.insert(name.clone());
+        }
         // This overlay's rows, folded into one when every one passes.
         let start = out.len();
         out.push(Record::ok(
@@ -1773,8 +1797,15 @@ pub fn check_overlays(inputs: &OverlayInputs) -> Vec<Record> {
             "overlay symlinks not checked while the overlay set is held",
             None,
         ));
+    } else if inputs.phase_one.iter().any(|name| kept.contains(name)) {
+        // Its selectors go unread, so this reading may miss overlays that
+        // `dot update` keeps; ownership cannot be judged against it.
+        out.push(Record::skip(
+            "overlay symlinks not checked while a base overlay is unavailable",
+            None,
+        ));
     } else if Path::new(&inputs.manifest).is_file() {
-        check_overlay_links(inputs, &overlay_paths, &overlay_syncs, &mut out);
+        check_overlay_links(inputs, &overlay_paths, &overlay_syncs, &kept, &mut out);
     }
     out
 }
@@ -1789,6 +1820,7 @@ fn check_overlay_links(
     inputs: &OverlayInputs,
     overlay_paths: &BTreeMap<String, String>,
     overlay_syncs: &BTreeMap<String, String>,
+    kept: &BTreeSet<String>,
     out: &mut Vec<Record>,
 ) {
     let content = std::fs::read(&inputs.manifest).unwrap_or_default();
@@ -1815,6 +1847,9 @@ fn check_overlay_links(
         owners.insert(parsed.rel, (parsed.owner, parsed.target, exact));
     }
     for (rel, (owner, expected_lexical, exact)) in &owners {
+        if kept.contains(owner) {
+            continue;
+        }
         let dst = format!("{}/{}", inputs.home, rel);
         let dst_path = Path::new(&dst);
         // Each issue names the link and why, so the row says which links
@@ -1872,7 +1907,12 @@ fn check_overlay_links(
         }
     }
     if issues.is_empty() {
-        out.push(Record::ok("overlay symlinks healthy", None));
+        let text = if kept.is_empty() {
+            "overlay symlinks healthy"
+        } else {
+            "other overlay symlinks healthy"
+        };
+        out.push(Record::ok(text, None));
     } else {
         out.push(
             Record::warn(format!("{} overlay symlink issue(s)", issues.len()), None)

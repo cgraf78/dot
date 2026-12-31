@@ -8515,3 +8515,728 @@ fn update_help_prints_usage_without_converging() {
         b"v2\n"
     );
 }
+
+/// A converged client with two Git overlays: `team` (optional) and `mine`.
+/// Both ship a file for the hook that joins `~/.rules.d/*` into
+/// `~/rules.txt`, the way a real config hook builds one file from all
+/// overlays. `team` also covers `shared.txt`, which the base tracks.
+#[cfg(unix)]
+struct SourceClient {
+    base: TempDir,
+    scope: TempDir,
+    home: TempDir,
+    state: TempDir,
+    team_origin: PathBuf,
+    team_seed: PathBuf,
+}
+
+#[cfg(unix)]
+impl SourceClient {
+    const TEAM_LINKS: [&'static str; 3] = [".rules.d/20-team", "deep/er/team.txt", "shared.txt"];
+
+    fn new(label: &str) -> Self {
+        let scope = TempDir::new(&format!("{label}-overlays")).expect("overlay origins");
+        let (team_origin, team_seed, _) = seed_bare_origin(scope.path(), "team");
+        let (mine_origin, mine_seed, _) = seed_bare_origin(scope.path(), "mine");
+        for dir in ["home/.rules.d", "home/deep/er"] {
+            std::fs::create_dir_all(team_seed.join(dir)).expect("team home");
+        }
+        for (file, body) in [
+            ("home/.rules.d/20-team", "team rule\n"),
+            ("home/deep/er/team.txt", "team\n"),
+            ("home/shared.txt", "from team\n"),
+        ] {
+            seed_advance(&team_seed, file, body.as_bytes());
+        }
+        std::fs::create_dir_all(mine_seed.join("home/.rules.d")).expect("mine home");
+        seed_advance(&mine_seed, "home/.rules.d/30-mine", b"my rule\n");
+        let team = format!("url=file://{}\noptional=true\n", team_origin.display());
+        let mine = format!("url=file://{}\n", mine_origin.display());
+        let (base, home, state) = client_pulling(
+            label,
+            &[
+                (
+                    ".config/dot/config",
+                    b"version=1\nextension_api=1\nextensions_dir=$HOME/extensions\n",
+                ),
+                (
+                    "extensions/merge-hooks.d/10-rules.sh",
+                    b"merge() { cat \"$HOME\"/.rules.d/* >\"$HOME/rules.txt\"; }\n",
+                ),
+                (".rules.d/10-base", b"base rule\n"),
+                ("shared.txt", b"from base\n"),
+                (".config/dot/overlays.d/20-team.conf", team.as_bytes()),
+                (".config/dot/overlays.d/30-mine.conf", mine.as_bytes()),
+            ],
+        );
+        let client = Self {
+            base,
+            scope,
+            home,
+            state,
+            team_origin,
+            team_seed,
+        };
+        client.assert_clean("first update");
+        client.assert_kept("first update");
+        client
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.home.path().join(rel)
+    }
+
+    fn checkout(&self) -> PathBuf {
+        self.path(".dotfiles-team")
+    }
+
+    /// Take the remote away, as when the network or the access is gone.
+    fn hide_remote(&self) {
+        std::fs::rename(&self.team_origin, self.scope.path().join("hidden.git"))
+            .expect("hide the remote");
+    }
+
+    fn show_remote(&self) {
+        std::fs::rename(self.scope.path().join("hidden.git"), &self.team_origin)
+            .expect("show the remote");
+    }
+
+    fn links(&self) -> Vec<&'static str> {
+        Self::TEAM_LINKS
+            .into_iter()
+            .filter(|rel| {
+                std::fs::read_link(self.path(rel))
+                    .is_ok_and(|target| target.to_string_lossy().contains(".dotfiles-team/home/"))
+            })
+            .collect()
+    }
+
+    fn rules(&self) -> String {
+        std::fs::read_to_string(self.path("rules.txt")).expect("the hook's file")
+    }
+
+    /// The overlay's links and its part of the generated file are there.
+    fn assert_kept(&self, label: &str) {
+        assert_eq!(self.links(), Self::TEAM_LINKS, "{label}: links");
+        self.assert_generated(label);
+    }
+
+    fn assert_generated(&self, label: &str) {
+        assert_eq!(
+            self.rules(),
+            "base rule\nteam rule\nmy rule\n",
+            "{label}: generated file"
+        );
+    }
+
+    /// The overlay is gone from the home, and the base file is back.
+    fn assert_removed(&self, label: &str) {
+        assert!(self.links().is_empty(), "{label}: {:?}", self.links());
+        assert_eq!(self.rules(), "base rule\nmy rule\n", "{label}");
+        assert_eq!(
+            std::fs::read_to_string(self.path("shared.txt")).expect("base file"),
+            "from base\n",
+            "{label}"
+        );
+    }
+
+    fn assert_clean(&self, label: &str) {
+        let (code, stderr, outcome) = cron_update(&self.home, &self.state);
+        assert_eq!(code, Some(0), "{label}: {stderr}");
+        assert_eq!(stderr, "", "{label}");
+        assert_eq!(outcome, "ok update", "{label}");
+    }
+
+    /// The update keeps every link that hides nothing, names the overlay
+    /// once per state, and is not clean. A base file it covered is back: that
+    /// is more use than a link to nowhere.
+    fn assert_held(&self, label: &str, first: bool) {
+        let (code, stderr, outcome) = cron_update(&self.home, &self.state);
+        let covers = std::fs::metadata(self.checkout().join("home/shared.txt")).is_ok();
+        let (links, shared) = if covers {
+            (&Self::TEAM_LINKS[..], "from team\n")
+        } else {
+            (&Self::TEAM_LINKS[..2], "from base\n")
+        };
+        assert_eq!(self.links(), links, "{label}: links");
+        self.assert_generated(label);
+        assert_eq!(
+            std::fs::read_to_string(self.path("shared.txt")).expect("shared file"),
+            shared,
+            "{label}"
+        );
+        assert_eq!(code, Some(1), "{label}: {stderr}");
+        assert_eq!(
+            stderr.matches("warning: team overlay ").count(),
+            usize::from(first),
+            "{label}: {stderr}"
+        );
+        assert_eq!(
+            stderr.lines().count(),
+            usize::from(first),
+            "{label}: {stderr}"
+        );
+        assert!(
+            outcome.starts_with("degraded update repos:team"),
+            "{label}: {outcome}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn update_keeps_an_overlay_whose_checkout_is_gone_and_remote_unreachable() {
+    let client = SourceClient::new("cli-gone-checkout");
+    client.hide_remote();
+    std::fs::rename(client.checkout(), client.scope.path().join("away")).expect("lose checkout");
+    client.assert_held("checkout gone", true);
+    client.assert_held("checkout still gone", false);
+    client.show_remote();
+    client.assert_clean("remote back");
+    client.assert_kept("remote back");
+}
+
+#[cfg(unix)]
+#[test]
+fn update_keeps_an_overlay_whose_home_folder_is_gone() {
+    // Each way to lose it: nothing there, a file, a link elsewhere, and an
+    // empty folder (a mount that is not mounted).
+    type Replace = fn(&Path, &Path);
+    let cases: [(&str, Replace); 4] = [
+        ("missing", |_, _| {}),
+        ("file", |home, _| std::fs::write(home, "").expect("file")),
+        ("link", |home, away| {
+            std::os::unix::fs::symlink(away, home).expect("link");
+        }),
+        ("empty", |home, _| {
+            std::fs::create_dir(home).expect("empty folder");
+        }),
+    ];
+    let client = SourceClient::new("cli-gone-home");
+    let home = client.checkout().join("home");
+    let away = client.scope.path().join("away");
+    for (label, replace) in cases {
+        std::fs::rename(&home, &away).expect("lose the folder");
+        replace(&home, &away);
+        client.assert_held(label, true);
+        match std::fs::symlink_metadata(&home) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir(&home).expect("empty folder"),
+            Ok(_) => std::fs::remove_file(&home).expect("replacement"),
+            Err(_) => {}
+        }
+        std::fs::rename(&away, &home).expect("folder back");
+        client.assert_clean(label);
+        client.assert_kept(label);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn update_converges_other_overlays_beside_one_it_cannot_read() {
+    let client = SourceClient::new("cli-beside-unreadable");
+    client.hide_remote();
+    let away = client.scope.path().join("away");
+    std::fs::rename(client.checkout(), &away).expect("lose checkout");
+    let mine = client.scope.path().join("mine-seed");
+    seed_advance(&mine, "home/new.txt", b"new\n");
+    client.assert_held("another one gains a file", true);
+    assert_eq!(
+        std::fs::read_to_string(client.path("new.txt")).expect("new link"),
+        "new\n"
+    );
+
+    // The base changes the file the overlay covers, and both survive.
+    let base = client.base.path().join("dotfiles-seed");
+    seed_advance(&base, "shared.txt", b"new base\n");
+    let (code, stderr, _) = cron_update(&client.home, &client.state);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(client.path("shared.txt")).expect("base file"),
+        "new base\n"
+    );
+    std::fs::rename(&away, client.checkout()).expect("checkout back");
+    client.show_remote();
+    client.assert_clean("checkout back");
+    client.assert_kept("checkout back");
+
+    // Deselecting another overlay still removes its links.
+    std::fs::rename(client.checkout(), &away).expect("lose checkout again");
+    client.hide_remote();
+    std::fs::remove_file(client.path(".config/dot/overlays.d/30-mine.conf")).expect("deselect");
+    let output = init_bin(&client.home, &client.state)
+        .args(["update", "--quiet"])
+        .output()
+        .expect("update");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(std::fs::symlink_metadata(client.path("new.txt")).is_err());
+    assert_eq!(client.links(), &SourceClient::TEAM_LINKS[..2]);
+}
+
+#[cfg(unix)]
+#[test]
+fn update_keeps_the_owner_of_a_shared_file_it_can_still_read() {
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root reads everything
+    }
+    let client = SourceClient::new("cli-shared-owner");
+    let mine = client.scope.path().join("mine-seed");
+    std::fs::create_dir_all(mine.join("home/locked")).expect("mine folder");
+    seed_advance(&mine, "home/shared.txt", b"from mine\n");
+    seed_advance(&mine, "home/locked/file", b"mine\n");
+    client.assert_clean("mine covers it too");
+    let folder = client.path(".dotfiles-mine/home/locked");
+    seal(&folder, 0o000);
+    let (code, stderr, _) = cron_update(&client.home, &client.state);
+    let shared = std::fs::read_to_string(client.path("shared.txt"));
+    let locked = std::fs::read_link(client.path("locked/file"));
+    seal(&folder, 0o755);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("warning: mine overlay "), "{stderr}");
+    assert_eq!(shared.expect("shared file"), "from mine\n");
+    assert!(locked.is_ok(), "the unreadable file's link");
+}
+
+#[cfg(unix)]
+#[test]
+fn update_keeps_reporting_an_overlay_that_only_covers_base_files() {
+    // Its last link gives way to the base file, and still it is installed.
+    let client = SourceClient::new("cli-only-covers");
+    for file in ["home/.rules.d/20-team", "home/deep/er/team.txt"] {
+        repos_git(&client.team_seed, &["rm", "-q", file]);
+    }
+    repos_git(
+        &client.team_seed,
+        &["commit", "-qm", "only the shared file"],
+    );
+    repos_git(&client.team_seed, &["push", "-q", "origin", "HEAD"]);
+    client.assert_clean("one file left");
+    assert_eq!(client.links(), ["shared.txt"]);
+    let away = client.scope.path().join("away");
+    std::fs::rename(client.checkout(), &away).expect("lose checkout");
+    client.hide_remote();
+    for run in ["first", "second", "third"] {
+        let (code, stderr, outcome) = cron_update(&client.home, &client.state);
+        assert_eq!(code, Some(1), "{run}: {stderr}");
+        assert!(
+            outcome.starts_with("degraded update repos:team"),
+            "{outcome}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(client.path("shared.txt")).expect("base file"),
+            "from base\n",
+            "{run}"
+        );
+    }
+    std::fs::rename(&away, client.checkout()).expect("checkout back");
+    client.show_remote();
+    client.assert_clean("checkout back");
+    assert_eq!(client.links(), ["shared.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn update_keeps_all_links_when_it_cannot_read_a_descriptor() {
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root reads everything
+    }
+    let client = SourceClient::new("cli-unreadable-descriptor");
+    let folder = client.path(".config/dot/overlays.d");
+    for (path, sealed, open) in [
+        (folder.join("20-team.conf"), 0o000, 0o644),
+        (folder.clone(), 0o600, 0o755),
+    ] {
+        seal(&path, sealed);
+        let output = init_bin(&client.home, &client.state)
+            .args(["update", "--quiet"])
+            .output()
+            .expect("update");
+        seal(&path, open);
+        assert_eq!(output.status.code(), Some(1), "{sealed:o}: {output:?}");
+        assert!(!output.stderr.is_empty(), "{sealed:o}: says why");
+        client.assert_kept("descriptor unreadable");
+        client.assert_clean("readable again");
+    }
+    // The folder is a link, and what it names is away.
+    std::fs::rename(&folder, client.path("descriptors")).expect("move descriptors");
+    std::os::unix::fs::symlink("../../nowhere", &folder).expect("dangling folder");
+    let output = init_bin(&client.home, &client.state)
+        .args(["update", "--quiet"])
+        .output()
+        .expect("update");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    client.assert_kept("descriptors away");
+}
+
+#[cfg(unix)]
+#[test]
+fn update_keeps_an_overlay_that_only_a_profile_selects() {
+    let client = SourceClient::new("cli-profile-unreadable");
+    let base = client.base.path().join("dotfiles-seed");
+    std::fs::create_dir_all(base.join(".config/dot/profiles.d")).expect("profiles");
+    for (file, body) in [
+        ("base", "version=1\noverlays=mine\n"),
+        ("full", "version=1\nprofiles=base\noverlays=team\n"),
+    ] {
+        let file = format!(".config/dot/profiles.d/{file}.conf");
+        seed_advance(&base, &file, body.as_bytes());
+    }
+    seed_advance(
+        &base,
+        ".config/dot/config",
+        b"version=1\nextension_api=1\nextensions_dir=$HOME/extensions\ndefault_profile=full\n",
+    );
+    client.assert_clean("profiles");
+    client.assert_kept("profiles");
+
+    let folder = client.path(".config/dot/overlays.d");
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        seal(&folder, 0o000);
+        let output = init_bin(&client.home, &client.state)
+            .args(["update", "--quiet"])
+            .output()
+            .expect("update");
+        seal(&folder, 0o755);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("cannot read overlay descriptors"),
+            "{stderr}"
+        );
+        client.assert_kept("descriptors unreadable");
+    }
+
+    client.hide_remote();
+    std::fs::rename(client.checkout(), client.scope.path().join("away")).expect("lose checkout");
+    client.assert_held("checkout gone", true);
+    client.show_remote();
+    client.assert_clean("remote back");
+    client.assert_kept("remote back");
+}
+
+#[cfg(unix)]
+#[test]
+fn update_fails_when_a_required_overlay_of_a_profile_cannot_be_cloned() {
+    // The second pull decides here, not the one for `base`.
+    let client = SourceClient::new("cli-profile-required-gone");
+    let base = client.base.path().join("dotfiles-seed");
+    std::fs::create_dir_all(base.join(".config/dot/profiles.d")).expect("profiles");
+    for (file, body) in [
+        ("base", "version=1\noverlays=team\n"),
+        ("full", "version=1\nprofiles=base\noverlays=mine\n"),
+    ] {
+        let file = format!(".config/dot/profiles.d/{file}.conf");
+        seed_advance(&base, &file, body.as_bytes());
+    }
+    seed_advance(
+        &base,
+        ".config/dot/config",
+        b"version=1\nextension_api=1\nextensions_dir=$HOME/extensions\ndefault_profile=full\n",
+    );
+    client.assert_clean("profiles");
+    let scope = client.scope.path();
+    std::fs::rename(scope.join("mine.git"), scope.join("mine-away.git")).expect("hide mine");
+    std::fs::rename(client.path(".dotfiles-mine"), scope.join("away")).expect("lose checkout");
+    let (code, stderr, outcome) = cron_update(&client.home, &client.state);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(outcome.starts_with("fail update repos:mine"), "{outcome}");
+    assert!(stderr.contains("warning: mine overlay "), "{stderr}");
+    client.assert_kept("required overlay gone");
+}
+
+#[cfg(unix)]
+#[test]
+fn update_warns_about_a_second_overlay_beside_a_known_one() {
+    let client = SourceClient::new("cli-second-unreadable");
+    client.hide_remote();
+    std::fs::rename(client.checkout(), client.scope.path().join("away")).expect("lose checkout");
+    client.assert_held("first", true);
+    let home = client.path(".dotfiles-mine/home");
+    std::fs::rename(&home, client.scope.path().join("mine-home")).expect("lose the folder");
+    for (run, lines) in [("second", 1), ("both known", 0)] {
+        let (code, stderr, _) = cron_update(&client.home, &client.state);
+        assert_eq!(code, Some(1), "{run}: {stderr}");
+        assert_eq!(stderr.lines().count(), lines, "{run}: {stderr}");
+        assert_eq!(stderr.matches("mine overlay ").count(), lines, "{run}");
+    }
+    client.assert_generated("both away");
+}
+
+#[cfg(unix)]
+#[test]
+fn update_keeps_links_that_only_the_old_manifest_place_records() {
+    let client = SourceClient::new("cli-legacy-manifest");
+    let legacy = client.path(".local/state/dot/overlay-links");
+    std::fs::create_dir_all(legacy.parent().expect("parent")).expect("legacy folder");
+    std::fs::rename(client.state.path().join("dot/overlay-links"), &legacy).expect("move");
+    client.hide_remote();
+    std::fs::rename(client.checkout(), client.scope.path().join("away")).expect("lose checkout");
+    client.assert_held("legacy manifest", true);
+    client.assert_held("adopted manifest", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn update_gets_past_a_descriptor_that_another_overlay_dropped() {
+    // `team` ships the descriptor of `extra`, then renames it. The old link
+    // leads nowhere until the link phase removes it, so it must not stop the
+    // run before that.
+    let client = SourceClient::new("cli-shipped-descriptor");
+    let (extra, extra_seed, _) = seed_bare_origin(client.scope.path(), "extra");
+    std::fs::create_dir_all(extra_seed.join("home")).expect("extra home");
+    seed_advance(&extra_seed, "home/extra.txt", b"extra\n");
+    let descriptors = "home/.config/dot/overlays.d";
+    std::fs::create_dir_all(client.team_seed.join(descriptors)).expect("descriptors");
+    let body = format!("url=file://{}\n", extra.display());
+    let old = format!("{descriptors}/40-extra.conf");
+    seed_advance(&client.team_seed, &old, body.as_bytes());
+    client.assert_clean("links the descriptor");
+    client.assert_clean("activates the overlay");
+    assert!(client.path("extra.txt").exists());
+
+    let new = format!("{descriptors}/45-extra.conf");
+    repos_git(&client.team_seed, &["mv", &old, &new]);
+    repos_git(&client.team_seed, &["commit", "-qm", "rename"]);
+    repos_git(&client.team_seed, &["push", "-q", "origin", "HEAD"]);
+    client.assert_clean("renamed");
+    client.assert_clean("settled");
+    assert!(client.path("extra.txt").exists());
+
+    // Its checkout is gone, the remote is not: cloned again.
+    std::fs::rename(client.checkout(), client.scope.path().join("away")).expect("lose checkout");
+    client.assert_clean("cloned again");
+    client.assert_clean("settled again");
+    client.assert_kept("cloned again");
+    assert!(client.path("extra.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn update_stops_keeping_an_overlay_once_its_links_are_deleted() {
+    let client = SourceClient::new("cli-given-up");
+    client.hide_remote();
+    std::fs::rename(client.checkout(), client.scope.path().join("away")).expect("lose checkout");
+    client.assert_held("checkout gone", true);
+    for rel in client.links() {
+        std::fs::remove_file(client.path(rel)).expect("delete link");
+    }
+    client.assert_clean("given up");
+    client.assert_removed("given up");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_repository_outranks_an_overlay_that_cannot_be_read() {
+    let client = SourceClient::new("cli-unreadable-and-failed");
+    client.hide_remote();
+    std::fs::rename(client.checkout(), client.scope.path().join("away")).expect("lose checkout");
+    let mine = client.scope.path().join("mine.git");
+    std::fs::rename(&mine, client.scope.path().join("mine-away.git")).expect("hide mine");
+    let (code, stderr, outcome) = cron_update(&client.home, &client.state);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(outcome.starts_with("fail update repos:mine"), "{outcome}");
+    assert!(stderr.contains("warning: team overlay "), "{stderr}");
+    assert_eq!(client.links(), &SourceClient::TEAM_LINKS[..2]);
+}
+
+#[cfg(unix)]
+#[test]
+fn update_names_a_required_overlay_whose_checkout_is_gone() {
+    // Its failed clone fails the run; under cron the warning is the only line
+    // that says what is wrong.
+    let client = SourceClient::new("cli-required-gone");
+    let scope = client.scope.path();
+    std::fs::rename(scope.join("mine.git"), scope.join("mine-away.git")).expect("hide mine");
+    std::fs::rename(client.path(".dotfiles-mine"), scope.join("away")).expect("lose checkout");
+    for (run, lines) in [("first", 1), ("second", 0)] {
+        let (code, stderr, outcome) = cron_update(&client.home, &client.state);
+        assert_eq!(code, Some(1), "{run}: {stderr}");
+        assert_eq!(stderr.lines().count(), lines, "{run}: {stderr}");
+        let named = stderr
+            .matches("warning: mine overlay checkout is missing")
+            .count();
+        assert_eq!(named, lines, "{run}: {stderr}");
+        assert!(outcome.starts_with("fail update repos:mine"), "{outcome}");
+        assert!(std::fs::read_link(client.path(".rules.d/30-mine")).is_ok());
+        assert_eq!(client.links(), SourceClient::TEAM_LINKS, "{run}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn update_holds_the_set_when_a_base_overlay_cannot_be_read() {
+    // `team` carries the selector that brings `mine` in. While it is away,
+    // nobody knows whether `mine` is still wanted, so it stays too.
+    let client = SourceClient::new("cli-base-unreadable");
+    let base = client.base.path().join("dotfiles-seed");
+    std::fs::create_dir_all(base.join(".config/dot/profiles.d")).expect("profiles");
+    seed_advance(
+        &base,
+        ".config/dot/profiles.d/base.conf",
+        b"version=1\noverlays=team\n",
+    );
+    seed_advance(
+        &base,
+        ".config/dot/profiles.d/full.conf",
+        b"version=1\nprofiles=base\noverlays=mine\n",
+    );
+    std::fs::create_dir_all(client.team_seed.join("dot/profile-selectors.d")).expect("selectors");
+    let user = dot::profiles::current_user().expect("user");
+    seed_advance(
+        &client.team_seed,
+        "dot/profile-selectors.d/10-full.conf",
+        format!("version=1\nuser={user}\nprofile=full\n").as_bytes(),
+    );
+    client.assert_clean("profiles");
+    client.assert_kept("profiles");
+    client.hide_remote();
+    std::fs::rename(client.checkout(), client.scope.path().join("away")).expect("lose checkout");
+    client.assert_held("base overlay gone", true);
+    client.assert_held("base overlay still gone", false);
+    assert!(
+        client.path(".rules.d/30-mine").exists(),
+        "mine stays linked"
+    );
+    let doctor = init_bin(&client.home, &client.state)
+        .arg("doctor")
+        .output()
+        .expect("doctor");
+    let text = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        text.contains("not checked while a base overlay is unavailable"),
+        "{text}"
+    );
+    assert!(!text.contains("is not active"), "{text}");
+    client.show_remote();
+    client.assert_clean("base overlay back");
+    client.assert_kept("base overlay back");
+}
+
+#[cfg(unix)]
+#[test]
+fn update_keeps_all_links_when_it_cannot_list_the_descriptors() {
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root reads everything
+    }
+    let client = SourceClient::new("cli-unreadable-descriptors");
+    for folder in [".config/dot/overlays.d", ".config/dot"] {
+        let sealed = client.path(folder);
+        seal(&sealed, 0o000);
+        let output = init_bin(&client.home, &client.state)
+            .args(["update", "--quiet"])
+            .output()
+            .expect("update");
+        seal(&sealed, 0o755);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{folder}: {stderr}");
+        assert!(
+            stderr.contains("cannot read overlay descriptors"),
+            "{folder}: {stderr}"
+        );
+        client.assert_kept(folder);
+        client.assert_clean("readable again");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_names_an_overlay_it_cannot_read_and_keeps_quiet_about_its_links() {
+    let client = SourceClient::new("cli-doctor-unreadable");
+    let report = |client: &SourceClient| {
+        let output = init_bin(&client.home, &client.state)
+            .arg("doctor")
+            .output()
+            .expect("doctor");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let row = "team: unavailable; its installed links are kept";
+    let text = report(&client);
+    assert!(!text.contains(row), "{text}");
+    assert!(text.contains("✓ overlay symlinks healthy"), "{text}");
+    let (home, away) = (client.checkout().join("home"), client.checkout().join("x"));
+    std::fs::rename(&home, &away).expect("lose the folder");
+    let text = report(&client);
+    assert!(text.contains(row), "{text}");
+    assert!(!text.contains("dangling"), "{text}");
+    assert!(text.contains("✓ other overlay symlinks healthy"), "{text}");
+    std::fs::rename(&away, &home).expect("folder back");
+    std::fs::rename(client.checkout(), client.scope.path().join("away")).expect("lose checkout");
+    let text = report(&client);
+    assert!(text.contains(row), "{text}");
+    assert!(!text.contains("dangling"), "{text}");
+    assert!(text.contains("✓ other overlay symlinks healthy"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn update_keeps_an_overlay_with_a_folder_it_cannot_read() {
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root reads everything
+    }
+    let client = SourceClient::new("cli-unreadable");
+    for folder in ["home", "home/deep"] {
+        let folder = client.checkout().join(folder);
+        seal(&folder, 0o000);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.assert_held(&format!("{} unreadable", folder.display()), true);
+        }));
+        seal(&folder, 0o755);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+        client.assert_clean("readable again");
+        client.assert_kept("readable again");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn update_still_removes_what_an_overlay_no_longer_provides() {
+    // Deselected while its checkout is gone: nobody wants these links.
+    let client = SourceClient::new("cli-deselected");
+    client.hide_remote();
+    std::fs::rename(client.checkout(), client.scope.path().join("away")).expect("lose checkout");
+    std::fs::remove_file(client.path(".config/dot/overlays.d/20-team.conf")).expect("deselect");
+    let output = init_bin(&client.home, &client.state)
+        .args(["update", "--quiet"])
+        .output()
+        .expect("update");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    client.assert_removed("deselected");
+
+    // One file removed upstream, then every file.
+    let client = SourceClient::new("cli-dropped-files");
+    repos_git(&client.team_seed, &["rm", "-q", "home/deep/er/team.txt"]);
+    repos_git(&client.team_seed, &["commit", "-qm", "drop one"]);
+    repos_git(&client.team_seed, &["push", "-q", "origin", "HEAD"]);
+    client.assert_clean("one file dropped");
+    assert_eq!(client.links(), [".rules.d/20-team", "shared.txt"]);
+    repos_git(&client.team_seed, &["rm", "-rq", "home"]);
+    repos_git(&client.team_seed, &["commit", "-qm", "drop all"]);
+    repos_git(&client.team_seed, &["push", "-q", "origin", "HEAD"]);
+    client.assert_clean("all files dropped");
+    client.assert_removed("all files dropped");
+    client.assert_clean("nothing left to do");
+}
+
+#[cfg(unix)]
+#[test]
+fn update_stays_quiet_about_an_optional_overlay_that_was_never_installed() {
+    let (_scope, home, state) = client_pulling(
+        "cli-never-installed",
+        &[(
+            ".config/dot/overlays.d/20-team.conf",
+            b"url=file:///nonexistent/dot-test-optional.git\noptional=true\n",
+        )],
+    );
+    for run in ["first", "second"] {
+        let (code, stderr, outcome) = cron_update(&home, &state);
+        assert_eq!(code, Some(0), "{run}: {stderr}");
+        assert_eq!(stderr, "", "{run}");
+        assert_eq!(outcome, "ok update", "{run}");
+    }
+}
