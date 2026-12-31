@@ -38,23 +38,43 @@ all links and converges nothing, as before; an overlay that is not
 another origin than its descriptor names. Where an unavailable overlay covered a
 base path, the base version returns in the meantime.
 
-When an overlay of the `base` profile is affected, its personal selectors
-cannot be read either, so the whole
-[overlay set is held](configuration.md#held-overlay-sets). A dependency file
-(`*.conf`) that only the unavailable overlay provides fails the `Tools` stage
-until it is back. To give the overlay up, deselect it; one with a
-`profile-deactivate` hook has to be restored first, because that hook runs then.
-Deleting its links works too, unless all of them covered base paths. To drop the
-last file of an overlay by hand, use `git rm`, so that its index agrees. An optional overlay that was never installed here stays a quiet skip.
+When an overlay of the `base` profile is affected, its personal selectors cannot
+be read either, so the whole [overlay set is
+held](configuration.md#held-overlay-sets). A dependency file (`*.conf`) that
+only the unavailable overlay provides cannot be read either: Shdeps names it,
+updates the other tools, and leaves the `Tools` stage failed until it is back
+(older Shdeps releases update no tool at all). To give the overlay up, deselect
+it; one with a `profile-deactivate` hook has to be restored first, because that
+hook runs then. Deleting its links works too, unless all of them covered base
+paths. To drop the last file of an overlay by hand, use `git rm`, so that its
+index agrees. An optional overlay that was never installed here stays a quiet
+skip.
 
-Some losses still look like a deletion. A single file or subdirectory that is
-missing from the checkout loses its links, and so does a filesystem-backed
-overlay whose `home/` is empty, such as an unmounted one. An overlay without any
-file below `home/`, one that only brings selectors, leaves no trace to notice
-its absence by; nor does one that only covered paths which the base has deleted
-or another overlay has taken over since. If the unavailable overlay ships the
-descriptor of another one, that other overlay loses its links until the
-descriptor is back.
+## Known limits of keeping links
+
+Some losses still look like a deletion. The update then does not name the
+overlay that lost something, links go, and config hooks and `Prune` may act on
+what is left, so a tool declared only there can be uninstalled:
+
+- A single file or subdirectory is missing from a checkout that otherwise can be
+  read. Run `git restore home` in the checkout and update again.
+- A filesystem-backed (`sync=none`) overlay has an empty `home/`, for example
+  because the volume that belongs there is not mounted. Dot has no index that
+  says what should be there. If `home/` itself is missing, the update stops and
+  keeps the links.
+- The unavailable overlay ships the descriptor of another overlay. The
+  unavailable one is named and `Prune` is skipped, but the other counts as
+  deselected until its descriptor is back.
+- An overlay has no file below `home/` and only brings selectors: the overlays
+  they chose lose their links.
+
+The links return with the first update after the files are back, and that update
+installs removed tools again.
+
+An overlay that only covered paths which the base has deleted or another overlay
+has taken over since loses nothing, but is no longer reported as unavailable.
+
+## Link ownership and replacement
 
 Dot records each directory it creates under `$HOME` to hold a link, beside its
 private link manifest. Removing a stale link also removes those recorded
