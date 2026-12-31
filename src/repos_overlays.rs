@@ -654,7 +654,9 @@ fn restore_one(
         if tracked && !restore_is_link(dst_path) && tracked_path_clean(inputs.base, rel) {
             return true;
         }
-        return false;
+        // Nothing to restore: the exact link never left, only its source
+        // cannot be read.
+        return !tracked && points_at(target);
     }
     if restore_is_link(dst_path) || dst_path.is_dir() {
         return false;

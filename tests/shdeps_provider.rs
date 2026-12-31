@@ -7187,6 +7187,70 @@ fn prune_is_skipped_when_a_newer_key_changed_the_overlay_set() {
 }
 
 #[test]
+fn prune_is_skipped_while_an_installed_overlay_cannot_be_read() {
+    // What only that overlay declares looks like an orphan. Tools still runs,
+    // and Prune is back with the overlay.
+    let fixture = Fixture::new("shdeps-prune-unreadable-overlay");
+    fixture.with_overlay_files(&["tool.txt"]);
+    let output = pruning(&fixture, Some("always")).output().expect("update");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let record = fixture.home.join("prune-record");
+    std::fs::remove_file(&record).expect("prune ran");
+    let home = fixture.home.join(".dotfiles-dev/home");
+    let away = fixture.home.join("away");
+    std::fs::rename(&home, &away).expect("lose the folder");
+
+    let output = pruning(&fixture, Some("always")).output().expect("update");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = normalize_elapsed(&output.stdout);
+    let text = String::from_utf8_lossy(&stdout);
+    for row in [
+        "[1/5] Overlays   warning  1 overlay kept unread",
+        "[2/5] Tools      changed",
+        "[3/5] Prune      warning  an overlay cannot be read; prune skipped",
+        "[4/5] Configs    warning  overlay unreadable; config hooks skipped",
+        "Done with errors",
+    ] {
+        assert!(text.contains(row), "missing {row:?}: {text}");
+    }
+    assert_eq!(prune_record(&fixture), None);
+    assert!(std::fs::read_link(fixture.home.join("tool.txt")).is_ok());
+
+    // As a `base` overlay it holds all of them, for the same reason.
+    let profiles = fixture.home.join(".config/dot/profiles.d");
+    std::fs::create_dir_all(&profiles).expect("profiles");
+    std::fs::write(profiles.join("base.conf"), "version=1\noverlays=dev\n").expect("base profile");
+    let held = pruning(&fixture, Some("always")).output().expect("update");
+    assert_eq!(held.status.code(), Some(1), "{held:?}");
+    let text = String::from_utf8_lossy(&held.stdout).into_owned();
+    for row in [
+        "base overlay unreadable; all links kept",
+        "an overlay cannot be read; prune skipped",
+    ] {
+        assert!(text.contains(row), "missing {row:?}: {text}");
+    }
+    std::fs::remove_dir_all(&profiles).expect("no profiles again");
+
+    // A later process of the same update does not say it again.
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(stderr.contains("warning: dev overlay "), "{stderr}");
+    let output = pruning(&fixture, Some("always"))
+        .env(
+            dot::update_engine::WARNED_ENV,
+            stderr.trim_end_matches('\n'),
+        )
+        .output()
+        .expect("continuation");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+
+    std::fs::rename(&away, &home).expect("folder back");
+    let output = pruning(&fixture, Some("always")).output().expect("update");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(prune_record(&fixture).is_some());
+}
+
+#[test]
 fn prune_still_runs_when_only_a_selector_that_could_not_win_is_skipped() {
     // That selector changed nothing on this host, so the overlay set is
     // exactly what the newer Dot would link.
@@ -7499,6 +7563,47 @@ fn overlay_link_replaced_by_tools_is_restored_in_the_same_update() {
         std::fs::read_link(&link).expect("restored overlay link"),
         Path::new(&target)
     );
+}
+
+#[test]
+fn overlay_link_repair_keeps_the_links_of_an_overlay_that_is_away() {
+    let (fixture, target, link) = overlay_heal_fixture("shdeps-overlay-heal-away");
+    let seed = fixture._scratch.path().join("away-seed");
+    std::fs::create_dir_all(seed.join("home")).expect("away home");
+    std::fs::write(seed.join("home/away.txt"), "away").expect("away file");
+    git(&seed, &["init", "-q", "-b", "main"]);
+    git(&seed, &["add", "-A"]);
+    git(
+        &seed,
+        &[
+            "-c",
+            "user.name=f",
+            "-c",
+            "user.email=f@example.invalid",
+            "commit",
+            "-qm",
+            "seed",
+        ],
+    );
+    std::fs::write(
+        fixture.home.join(".config/dot/overlays.d/20-away.conf"),
+        format!("url=file://{}\noptional=true\n", seed.display()),
+    )
+    .expect("descriptor");
+    let output = bounded_output(fixture.command(), 30);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let away = fixture.home.join("away.txt");
+    assert!(std::fs::read_link(&away).is_ok(), "installed");
+    std::fs::rename(&seed, fixture._scratch.path().join("hidden")).expect("hide remote");
+    std::fs::remove_dir_all(fixture.home.join(".dotfiles-away")).expect("lose checkout");
+
+    let output = bounded_output(replacing(&fixture, &link, "absent"), 30);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        std::fs::read_link(&link).expect("restored overlay link"),
+        Path::new(&target)
+    );
+    assert!(std::fs::read_link(&away).is_ok(), "kept by the repair too");
 }
 
 #[test]

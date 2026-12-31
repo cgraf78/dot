@@ -331,7 +331,7 @@ pub struct MatchInputs {
 /// is valid and eligible except for keys this release does not know
 /// reads as filtered and records them in `unknown_keys` (see the
 /// module docs), so callers can tell it from a host or platform
-/// filter. Unreadable files read as empty, matching the shell's
+/// filter. A link to nowhere reads as empty, matching the shell's
 /// failed redirect.
 pub fn parse_conf(
     file: &Path,
@@ -347,7 +347,14 @@ pub fn parse_conf(
     if strict && !descriptor_file_safe(file) {
         return Err(invalid("unsafe descriptor file"));
     }
-    let bytes = std::fs::read(file).unwrap_or_default();
+    // One that nobody can read is no empty descriptor: that would deselect the
+    // overlay. A link to nowhere is: an overlay that ships a descriptor may
+    // drop it, and only a run that gets past it removes the link.
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) if crate::overlay_sources::gone(&error) => Vec::new(),
+        Err(error) => return Err(invalid(&error.to_string())),
+    };
     let text = String::from_utf8_lossy(&bytes);
     let mut lines: Vec<&str> = text.split('\n').collect();
     if text.ends_with('\n') {
@@ -1341,33 +1348,61 @@ pub fn use_set(state: &mut State, kind: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Sorted `*.conf` descriptor files, like the shell glob.
-fn descriptor_files(conf_dir: &Path) -> Vec<PathBuf> {
-    let entries = match std::fs::read_dir(conf_dir) {
-        Ok(entries) => entries,
-        Err(_) => return Vec::new(),
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| {
-            // Shell `*.conf` glob semantics, byte-exact: the
-            // basename must end in `.conf`, and glob `*` never
-            // matches a leading dot (so `.conf` and `.x.conf`
-            // are skipped even though the suffix matches).
-            path.file_name().is_some_and(|base| {
-                let base = base.as_bytes();
-                !base.starts_with(b".") && base.ends_with(b".conf")
-            }) && match std::fs::symlink_metadata(path) {
-                Ok(meta) => {
-                    meta.file_type().is_symlink()
-                        || meta.file_type().is_file() && !meta.file_type().is_symlink()
-                }
-                Err(_) => false,
+/// Sorted `*.conf` descriptor files, like the shell glob. A directory that
+/// is there but cannot be listed is an error: no descriptors would mean that
+/// every overlay was deselected, and the update would remove all links.
+fn descriptor_files(conf_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(conf_dir)? {
+        let path = entry?.path();
+        // Shell `*.conf` glob semantics, byte-exact: the basename must end in
+        // `.conf`, and glob `*` never matches a leading dot (so `.conf` and
+        // `.x.conf` are skipped even though the suffix matches).
+        let named = path.file_name().is_some_and(|base| {
+            let base = base.as_bytes();
+            !base.starts_with(b".") && base.ends_with(b".conf")
+        });
+        if !named {
+            continue;
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || meta.file_type().is_file() => {
+                files.push(path);
             }
-        })
-        .collect();
+            Ok(_) => {}
+            Err(error) if crate::overlay_sources::gone(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
     files.sort();
-    files
+    Ok(files)
+}
+
+/// Whether there is no descriptor directory. One that cannot be looked at,
+/// or a link to one that is gone, is not absent: [`discover`] reports it.
+pub fn descriptors_absent(conf_dir: &Path) -> bool {
+    match std::fs::metadata(conf_dir) {
+        Ok(meta) => !meta.is_dir(),
+        Err(error) => {
+            crate::overlay_sources::gone(&error) && std::fs::symlink_metadata(conf_dir).is_err()
+        }
+    }
+}
+
+/// The discovery error for a descriptor directory that cannot be listed.
+fn unlisted_descriptors(
+    state: &mut State,
+    silent: bool,
+    conf_dir: &Path,
+    error: &std::io::Error,
+) -> Result<(), Error> {
+    let message = format!(
+        "cannot read overlay descriptors: {}: {error}",
+        conf_dir.display()
+    );
+    state.discovery_error = Some(message.clone());
+    state.discovery_announced = !silent;
+    Err(Error::Announced(message))
 }
 
 /// Whether a descriptor path passes the `[[ -f || -L ]]` gate.
@@ -1401,7 +1436,7 @@ pub fn discover(
     matches: &MatchInputs,
 ) -> Result<(), Error> {
     *state = State::default();
-    if !conf_dir.is_dir() {
+    if descriptors_absent(conf_dir) {
         return Ok(());
     }
     if !inputs.profiles_present {
@@ -1412,7 +1447,13 @@ pub fn discover(
     // `SELECTED_OVERLAY_NAMES` through untouched).
     state.selected = inputs.selected.clone();
     let mut descriptors: HashMap<String, String> = HashMap::new();
-    for file in descriptor_files(conf_dir) {
+    let files = match descriptor_files(conf_dir) {
+        Ok(files) => files,
+        Err(error) => {
+            return unlisted_descriptors(state, inputs.discovery_silent, conf_dir, &error);
+        }
+    };
+    for file in files {
         if !descriptor_present(&file) {
             continue;
         }
@@ -1569,7 +1610,13 @@ fn discover_legacy(
 ) -> Result<(), Error> {
     let _ = conf_text;
     let mut seen: HashSet<String> = HashSet::new();
-    let files: Vec<PathBuf> = descriptor_files(conf_dir)
+    let files = match descriptor_files(conf_dir) {
+        Ok(files) => files,
+        Err(error) => {
+            return unlisted_descriptors(state, inputs.discovery_silent, conf_dir, &error);
+        }
+    };
+    let files: Vec<PathBuf> = files
         .into_iter()
         .filter(|file| descriptor_present(file))
         .collect();

@@ -210,7 +210,8 @@ fn check_row(
         "dir-blocks" => assert_eq!(states, ["dir"]),
         "fallback" | "lost-link" => assert_eq!(states, ["link:.dotfiles-o/home/owned.txt"]),
         "clean-file" => assert_eq!(states, ["file:keep"]),
-        "wrong-link" => assert_eq!(states, ["link:/elsewhere"]),
+        "wrong-link" | "wrong-untracked" => assert_eq!(states, ["link:/elsewhere"]),
+        "lost-source" => assert_eq!(states, ["link:/nonexistent/target"]),
         "fallback-fast" => assert_eq!(
             states,
             [format!("link:{}/overlay/home/owned.txt", side.home_text())]
@@ -396,6 +397,30 @@ fn restore_rejects_wrong_link_without_fallback() {
         },
         false,
     );
+}
+
+#[test]
+fn restore_leaves_an_untracked_link_whose_source_is_gone() {
+    // The recorded link itself never left, so there is nothing to put back;
+    // one that the user made since is not the recorded link.
+    for (tag, live, want_ok) in [
+        ("lost-source", "/nonexistent/target", true),
+        ("wrong-untracked", "/elsewhere", false),
+    ] {
+        check_row(
+            tag,
+            &["free/untracked.txt"],
+            &|_| vec!["/nonexistent/target".to_string()],
+            &|_| vec![],
+            &|side| {
+                std::fs::create_dir_all(side.home.join("free")).expect("parent");
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(live, side.home.join("free/untracked.txt"))
+                    .expect("link");
+            },
+            want_ok,
+        );
+    }
 }
 
 #[test]

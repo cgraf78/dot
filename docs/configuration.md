@@ -562,7 +562,7 @@ A descriptor is validated in full before it is skipped, and one that its
 changes nothing on that host. A skipped descriptor still claims its overlay
 name, so a later descriptor with the same name cannot take its place. Skipping
 an overlay `base` selects also leaves its personal selectors unread, and the
-newer Dot reads them (unlike those of an overlay that is merely unavailable),
+newer Dot reads them (unlike those of an overlay that was never installed),
 so the selection is unknown as well: `dot update` holds before it pulls
 anything, and reporting commands show `base`. Without `profiles.d`, `sync=git`
 descriptors keep their legacy handling: unknown lines are ignored and the
@@ -637,6 +637,11 @@ partial reading, which could unlink every overlay but `base`'s and run their
   but skips `Prune`;
 - prints `dot: overlay: warning: overlay set held: newer keys need a newer
   dot (...)` once, exits 0, and records `ok` under `--cron`.
+
+An installed `base` overlay that is unavailable (see
+[Overlays](overlays.md)) holds the set the same way, because its selectors go
+unread too. That run names the overlay instead, exits 1, and records
+`degraded update repos:<name>`.
 
 A fresh host with nothing installed stays empty: nothing is activated from a
 selection this Dot cannot read. The next run of a Dot that knows the keys (or

@@ -98,6 +98,10 @@ pub struct Inputs<'a> {
     /// Overlays stage already rendered the rest this run and the caller
     /// reports what the pass restored.
     pub follow_up: Option<&'a HashSet<String>>,
+    /// Selected overlays that cannot be read this run (see
+    /// [`crate::overlay_sources`]). What they still provide is linked; their
+    /// other recorded links stay as they are.
+    pub unreadable: &'a [String],
 }
 
 /// Outcome of [`link_overlays`]: the shell return code plus the
@@ -111,7 +115,7 @@ pub struct LinkOutcome {
     pub current: i64,
     /// `"$name overlay linked $n"` replies, in link order.
     pub changed_items: Vec<String>,
-    /// Overlays left untouched (not a worktree, origin mismatch) whose
+    /// Overlays left untouched (unreadable, not a worktree, origin mismatch) whose
     /// prior records carried into the new manifest unverified.
     pub skipped: HashSet<String>,
     /// Stale links stale cleanup removed, in cleanup order.
@@ -148,6 +152,25 @@ pub struct RecordedLink {
 /// path therefore reads back against its last record only, since an
 /// earlier owner's record could never match.
 pub fn recorded_links(home: &str, manifest: &str) -> Vec<RecordedLink> {
+    last_records(manifest)
+        .into_iter()
+        .map(|record| RecordedLink {
+            intact: record_intact(home, &record),
+            rel: record.rel,
+            owner: record.owner,
+        })
+        .collect()
+}
+
+/// Whether `$HOME/rel` is a symlink whose literal target is the recorded one.
+pub(crate) fn record_intact(home: &str, record: &repos_overlays::ManifestRecord) -> bool {
+    std::fs::read_link(format!("{home}/{}", record.rel))
+        .is_ok_and(|live| live.as_os_str().as_encoded_bytes() == record.target.as_bytes())
+}
+
+/// The last record of every path in `manifest`, in manifest order; none for a
+/// manifest that is absent, unreadable, or malformed (see [`recorded_links`]).
+pub(crate) fn last_records(manifest: &str) -> Vec<repos_overlays::ManifestRecord> {
     let Ok(content) = std::fs::read(manifest) else {
         return Vec::new();
     };
@@ -167,15 +190,7 @@ pub fn recorded_links(home: &str, manifest: &str) -> Vec<RecordedLink> {
         .into_iter()
         .enumerate()
         .filter(|(index, record)| last.get(&record.rel) == Some(index))
-        .map(|(_, record)| {
-            let intact = std::fs::read_link(format!("{home}/{}", record.rel))
-                .is_ok_and(|live| live.as_os_str().as_encoded_bytes() == record.target.as_bytes());
-            RecordedLink {
-                rel: record.rel,
-                owner: record.owner,
-                intact,
-            }
-        })
+        .map(|(_, record)| record)
         .collect()
 }
 
@@ -404,7 +419,7 @@ fn adopt_command(path: &str, expected: &str, actual: &str) -> String {
 }
 
 /// Carry the committed manifest records owned by overlays this run
-/// skipped (non-worktree or origin mismatch) into `manifest_new`,
+/// skipped (unreadable, non-worktree, or origin mismatch) into `manifest_new`,
 /// marking their paths current so stale cleanup leaves them alone.
 /// The skip warnings promise "leaving it untouched"; without this,
 /// a skipped overlay contributes nothing to the new generation and
@@ -414,16 +429,21 @@ fn adopt_command(path: &str, expected: &str, actual: &str) -> String {
 /// stale cleanup already reconciles path by path. Paths an active
 /// overlay recorded this run keep that overlay's record (no
 /// duplicate owners), and paths the authority load filtered out
-/// (manifest, state, and reserved paths) stay out. Returns false
-/// when a manifest cannot be reread or a record cannot be appended.
+/// (manifest, state, and reserved paths) stay out. A link that leads nowhere
+/// over a path the base tracks keeps only its record: stale cleanup hands the
+/// base version back, which beats a dangling link, and the record still says
+/// that the overlay is installed (see [`crate::overlay_sources`]). Returns
+/// false when a manifest cannot be reread or a record cannot be appended.
 fn carry_skipped(
     manifests: &[String],
     pending: &str,
     skipped: &HashSet<String>,
     authority_paths: &HashSet<String>,
+    (home, tracked): (&str, &HashSet<String>),
     manifest_new: &std::fs::File,
     current: &mut HashSet<String>,
 ) -> bool {
+    let mut handed_back: HashSet<String> = HashSet::new();
     for manifest in manifests {
         if manifest == pending {
             continue;
@@ -439,15 +459,18 @@ fn carry_skipped(
             if !skipped.contains(&record.owner)
                 || !authority_paths.contains(&record.rel)
                 || current.contains(&record.rel)
+                || handed_back.contains(&record.rel)
             {
                 continue;
             }
+            let dangling = tracked.contains(&record.rel)
+                && std::fs::metadata(format!("{home}/{}", record.rel)).is_err();
             if !repos_overlays::record_final(
                 &record.rel,
                 &record.owner,
                 &record.target,
                 manifest_new,
-                current,
+                if dangling { &mut handed_back } else { current },
             ) {
                 return false;
             }
@@ -805,7 +828,7 @@ fn link_phase(
     let unshadowed = HashSet::new();
     let mut overlay_state = OverlayState::new();
     // Overlays left untouched this run; their prior links carry over.
-    let mut skipped: HashSet<String> = HashSet::new();
+    let mut skipped: HashSet<String> = inputs.unreadable.iter().cloned().collect();
     let mut done: i64 = 0;
     let verbose = is_verbose(inputs.dot_verbose);
     for entry in inputs.entries {
@@ -977,6 +1000,7 @@ fn link_phase(
             &repos_overlays::pending_manifest_path(inputs.manifest),
             &skipped,
             &authority.paths,
+            (inputs.home, &tracked),
             &manifest_file,
             &mut overlay_state.current,
         )
@@ -1256,17 +1280,23 @@ fn link_phase(
     // changed, `changed` with both phrases on a mixed run, plus the
     // stale links removed (a removal is a change too, even when every
     // overlay was already current). Notes print unless verbose already
-    // showed the rows.
+    // showed the rows. An overlay that cannot be read makes it a warning.
     if gt_zero(inputs.ui_total) && !follow_up {
         let removed = outcome.removed.len() as i64;
+        let kept = inputs.unreadable.len() as i64;
         let mut parts: Vec<Vec<u8>> = Vec::new();
+        if kept > 0 {
+            let mut phrase = crate::progress_ui::count_phrase(kept, b"overlay", Some(b"overlays"));
+            phrase.extend_from_slice(b" kept unread");
+            parts.push(phrase);
+        }
         if outcome.changed > 0 {
             let mut phrase =
                 crate::progress_ui::count_phrase(outcome.changed, b"overlay", Some(b"overlays"));
             phrase.extend_from_slice(b" changed");
             parts.push(phrase);
         }
-        if outcome.current > 0 || (outcome.changed == 0 && removed == 0) {
+        if outcome.current > 0 || (outcome.changed == 0 && removed == 0 && kept == 0) {
             let mut phrase =
                 crate::progress_ui::count_phrase(outcome.current, b"overlay", Some(b"overlays"));
             phrase.extend_from_slice(b" current");
@@ -1280,7 +1310,9 @@ fn link_phase(
         }
         let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
         let summary = crate::progress_ui::join_comma(&refs);
-        let status = if outcome.changed > 0 || removed > 0 {
+        let status = if kept > 0 {
+            "warning"
+        } else if outcome.changed > 0 || removed > 0 {
             "changed"
         } else {
             "ok"

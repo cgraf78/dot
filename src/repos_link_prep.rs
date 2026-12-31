@@ -273,7 +273,7 @@ fn tracked_inventory(checkout: &Path) -> Option<Vec<u8>> {
 /// Whether the index file of the repository at `checkout` exists, asked
 /// only for an empty inventory (one extra Git spawn on that rare path).
 /// `None` when Git fails.
-fn index_exists(checkout: &Path) -> Option<bool> {
+pub(crate) fn index_exists(checkout: &Path) -> Option<bool> {
     let output = crate::overlays::retry_once(|| {
         let mut command = crate::init_client_identity::host_git_command();
         crate::temp::scrub_repository_selectors(&mut command);

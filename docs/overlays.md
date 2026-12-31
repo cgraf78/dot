@@ -24,6 +24,38 @@ the checkout (bytecode caches, editor swap files, scratch notes) never are, so
 has no index and publishes every file under `home/`. A link to a file the
 overlay no longer provides is removed like any other stale link.
 
+A selected Git-backed overlay that is installed here but unavailable is
+different. That is one whose checkout is gone and cannot be cloned, whose
+`home/` directory is missing or without any file while its index still tracks
+linked ones, or that has a linked file Dot is not allowed to look at. `dot
+update` then keeps its links, names it (`warning: <name> overlay ...; its links
+are kept`, under `--cron` only once until it is back), and exits 1. The run is
+degraded (`degraded update repos:<name>`): everything that can be read converges
+as usual, but `Prune` and the config hooks are skipped, because both would act
+on what the overlay only seems to lack. A run whose repository pull fails keeps
+all links and converges nothing, as before; an overlay that is not
+`optional=true` and cannot be cloned fails it, and so does a checkout with
+another origin than its descriptor names. Where an unavailable overlay covered a
+base path, the base version returns in the meantime.
+
+When an overlay of the `base` profile is affected, its personal selectors
+cannot be read either, so the whole
+[overlay set is held](configuration.md#held-overlay-sets). A dependency file
+(`*.conf`) that only the unavailable overlay provides fails the `Tools` stage
+until it is back. To give the overlay up, deselect it; one with a
+`profile-deactivate` hook has to be restored first, because that hook runs then.
+Deleting its links works too, unless all of them covered base paths. To drop the
+last file of an overlay by hand, use `git rm`, so that its index agrees. An optional overlay that was never installed here stays a quiet skip.
+
+Some losses still look like a deletion. A single file or subdirectory that is
+missing from the checkout loses its links, and so does a filesystem-backed
+overlay whose `home/` is empty, such as an unmounted one. An overlay without any
+file below `home/`, one that only brings selectors, leaves no trace to notice
+its absence by; nor does one that only covered paths which the base has deleted
+or another overlay has taken over since. If the unavailable overlay ships the
+descriptor of another one, that other overlay loses its links until the
+descriptor is back.
+
 Dot records each directory it creates under `$HOME` to hold a link, beside its
 private link manifest. Removing a stale link also removes those recorded
 parents once they are empty; a directory that existed before Dot linked into
@@ -87,7 +119,7 @@ The lifecycle uses three distinct sets:
 
 Profile membership never strengthens `optional=true`. A missing key,
 unreachable remote, failed optional clone, or failed optional pull remains an
-advisory skip, and a later update can activate the same profile without changing
+advisory skip as long as the overlay has no links here, and a later update can activate the same profile without changing
 configuration. Platform/host-ineligible records expose neither component files
 nor transport companions.
 
