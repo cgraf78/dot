@@ -539,6 +539,10 @@ pub(crate) struct Outcome {
     /// replay order, for the update's failure record. Empty when the
     /// coordinator failed before any hook ran.
     pub(crate) failures: Vec<(String, String)>,
+    /// `(hook key, warning)` for each warning of a hook that succeeded, in
+    /// replay order. `None` when the hooks did not run, so that nothing is
+    /// known about the warnings of the run before.
+    pub(crate) warnings: Option<Vec<(String, String)>>,
 }
 
 impl Outcome {
@@ -547,6 +551,7 @@ impl Outcome {
         Self {
             status,
             failures: Vec::new(),
+            warnings: None,
         }
     }
 }
@@ -847,7 +852,7 @@ fn warnings_path(result: &Path) -> PathBuf {
 const WARNINGS_MAX_BYTES: u64 = 64 * 1024;
 
 /// Longest warning line. It has room for a path or a checksum in a sentence.
-const WARNING_MAX_BYTES: usize = 400;
+const WARNING_MAX_BYTES: usize = crate::hook_warnings::TEXT_MAX_BYTES;
 
 /// The warnings a worker filed for `result`, in the order it gave them.
 fn read_warnings(result: &Path) -> Vec<String> {
@@ -1056,6 +1061,7 @@ fn replay(
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
     failures: &mut Vec<(String, String)>,
+    warnings: &mut Vec<(String, String)>,
 ) -> (i64, i64) {
     let mut merged = 0;
     let mut failed = 0;
@@ -1082,6 +1088,11 @@ fn replay(
             continue;
         }
         merged += 1;
+        if record.rc == 0 {
+            let key = record.hook.key.to_string_lossy();
+            let given = record.warnings.iter().cloned();
+            warnings.extend(given.map(|warning| (key.clone().into_owned(), warning)));
+        }
         let shown = record.shown_output();
         if inputs.verbose && !inputs.quiet {
             // The row names the hook; everything the hook printed follows as
@@ -1205,7 +1216,10 @@ pub(crate) fn run(
             b"no config hooks",
             crate::update_engine::now_secs(),
         ));
-        return Outcome::status(0);
+        return Outcome {
+            warnings: Some(Vec::new()),
+            ..Outcome::status(0)
+        };
     }
     let _ = out.write_all(&stage.start(
         b"Configs",
@@ -1242,6 +1256,7 @@ pub(crate) fn run(
     let mut merged = 0;
     let mut failed = 0;
     let mut hook_failures = Vec::new();
+    let mut hook_warnings = Vec::new();
     // Overlay records are immutable hook context; encode them once for every
     // worker rather than allocating the same byte vectors per hook.
     let overlays: Vec<Vec<u8>> = inputs
@@ -1264,6 +1279,7 @@ pub(crate) fn run(
                 out,
                 err,
                 &mut hook_failures,
+                &mut hook_warnings,
             );
             merged += completed;
             failed += failures;
@@ -1274,6 +1290,7 @@ pub(crate) fn run(
                 out,
                 err,
                 &mut hook_failures,
+                &mut hook_warnings,
             );
             merged += completed;
             failed += failures;
@@ -1287,6 +1304,7 @@ pub(crate) fn run(
         out,
         err,
         &mut hook_failures,
+        &mut hook_warnings,
     );
     merged += completed;
     failed += failures;
@@ -1306,6 +1324,7 @@ pub(crate) fn run(
     Outcome {
         status: if failed == 0 { 0 } else { 1 },
         failures: hook_failures,
+        warnings: Some(hook_warnings),
     }
 }
 
@@ -1502,6 +1521,7 @@ mod tests {
             &mut out,
             &mut err,
             &mut failures,
+            &mut Vec::new(),
         );
         assert_eq!(
             String::from_utf8(out).unwrap(),
@@ -1593,6 +1613,7 @@ mod tests {
             &mut out,
             &mut err,
             &mut failures,
+            &mut Vec::new(),
         );
         assert_eq!(counts, (3, 3));
         assert!(out.is_empty());
@@ -1716,6 +1737,7 @@ mod tests {
                 &inputs,
                 &mut Vec::new(),
                 &mut err,
+                &mut Vec::new(),
                 &mut Vec::new(),
             );
 
@@ -1861,6 +1883,7 @@ mod tests {
             &mut out,
             &mut err,
             &mut failures,
+            &mut Vec::new(),
         );
         assert_eq!(counts, (3, 4));
         assert!(out.is_empty());
@@ -2124,6 +2147,7 @@ mod tests {
             &mut out,
             &mut Vec::new(),
             &mut failures,
+            &mut Vec::new(),
         );
         assert_eq!(
             String::from_utf8(out).unwrap(),

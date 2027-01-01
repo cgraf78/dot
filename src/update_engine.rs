@@ -2997,6 +2997,14 @@ fn finalize(
             if cancelled() {
                 return 1;
             }
+            if let Some(warnings) = &merged.warnings {
+                crate::hook_warnings::record(
+                    Path::new(inputs.state_home),
+                    crate::update_engine::now_secs(),
+                    warnings,
+                    !quiet(inputs),
+                );
+            }
         }
     }
     // A failed Tools stage withholds the lifecycle commit exactly as it did

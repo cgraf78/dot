@@ -204,6 +204,13 @@ fn run_configured(
             now: crate::update_engine::now_secs(),
         }),
     );
+    append(
+        emit.recorder(),
+        crate::doctor_checks::check_hook_warnings(
+            crate::hook_warnings::read(runtime.state_home()).as_ref(),
+            crate::update_engine::now_secs(),
+        ),
+    );
     let checkpoint = crate::shdeps::checkpoint_in(runtime.state_home());
     append(
         emit.recorder(),

@@ -58,6 +58,9 @@
 //!   [`FAILURE_MAX_BYTES`]. A separate file rather than more fields in
 //!   `update.last-run`, whose older readers reject anything but words.
 //!
+//! The warnings of hooks in a run that did not show them have a file of their
+//! own beside these, `update.hook-warnings` ([`crate::hook_warnings`]).
+//!
 //! Every writer is best-effort: observability must never fail an
 //! update or a command, so filesystem errors are swallowed and
 //! callers keep their historical exit codes. Non-cron updates write
@@ -477,7 +480,7 @@ pub fn last_line(output: &[u8]) -> String {
 /// it as userinfo. Used on write and again on read, so a record an older
 /// Dot wrote before redaction existed is redacted on display too (unless
 /// that Dot's own cap already cut the URL before its `@`).
-fn record_field(text: &str, max: usize) -> String {
+pub(crate) fn record_field(text: &str, max: usize) -> String {
     clean_field(&crate::redact::credentials(text), max)
 }
 
@@ -732,11 +735,15 @@ pub fn record_last_failure(
 
 /// Remove the last-failure record after a clean run: the cause no longer
 /// describes anything, and it may hold a line of hook or provider output
-/// that should not outlive the problem. Best-effort, and it only ever
-/// unlinks: a directory planted at the path stays.
+/// that should not outlive the problem. Best-effort.
 pub fn clear_last_failure(state_home: &Path) {
-    let path = last_failure_path(state_home);
-    if std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_dir()) {
+    remove_file(&last_failure_path(state_home));
+}
+
+/// Remove one state file, best-effort. It only ever unlinks: a directory
+/// planted at the path stays.
+pub(crate) fn remove_file(path: &Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_dir()) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -771,7 +778,7 @@ pub fn record_failed_run(
 /// stamps are advisory, written under the update lock, and every reader
 /// treats a torn or empty body as missing, which only ever errs toward
 /// the older (warning) answer for one doctor run.
-fn write_stamp(path: &Path, body: &str) {
+pub(crate) fn write_stamp(path: &Path, body: &str) {
     let _ = write_private(path, body.as_bytes());
 }
 
@@ -919,6 +926,24 @@ pub fn read_last_run(state_home: &Path) -> Option<LastRun> {
     })
 }
 
+/// Read the whole lines within the first `max` bytes of one state file, or
+/// `None` when it is missing, unreadable, or has no whole line. A line that
+/// the limit or an interrupted write cut short must not read as a whole one.
+/// Never blocks on a pre-planted FIFO.
+pub(crate) fn read_private(path: &Path, max: usize) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).custom_flags(libc::O_NONBLOCK);
+    let file = open_state_file(&options, path)?;
+    let mut bytes = Vec::new();
+    file.take(max as u64).read_to_end(&mut bytes).ok()?;
+    let end = bytes.iter().rposition(|byte| *byte == b'\n')?;
+    bytes.truncate(end + 1);
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Read the last-failure record, or `None` when missing, unreadable, or its
 /// header is malformed. Only the first [`FAILURE_MAX_BYTES`] are read, up to
 /// the last whole line, so a larger record from a newer Dot still yields its
@@ -926,24 +951,7 @@ pub fn read_last_run(state_home: &Path) -> Option<LastRun> {
 /// and every field is cleaned again, so hostile text never reaches doctor
 /// output even if something else wrote the file.
 pub fn read_last_failure(state_home: &Path) -> Option<LastFailure> {
-    use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).custom_flags(libc::O_NONBLOCK);
-    let file = open_state_file(&options, &last_failure_path(state_home))?;
-    let mut bytes = Vec::new();
-    file.take(FAILURE_MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > FAILURE_MAX_BYTES {
-        // Drop the cut line: a partial item must not read as a whole one.
-        let end = bytes[..FAILURE_MAX_BYTES]
-            .iter()
-            .rposition(|byte| *byte == b'\n')?;
-        bytes.truncate(end + 1);
-    }
-    let content = String::from_utf8_lossy(&bytes);
+    let content = read_private(&last_failure_path(state_home), FAILURE_MAX_BYTES)?;
     let mut lines = content.lines();
     let mut header = lines.next()?.split(' ');
     let at = header.next()?.parse::<i64>().ok()?;

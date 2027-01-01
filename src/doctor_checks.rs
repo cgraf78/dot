@@ -1041,6 +1041,45 @@ fn last_run_record(inputs: &CronInputs, clean_cron: Option<i64>) -> Option<Recor
     Some(cause.attach(Record::warn(title, Some(cause.detail(detail)))))
 }
 
+/// The row for the merge-hook warnings that an update kept, for the `Update`
+/// section; none without any. It speaks of the last run of the hooks, because
+/// an update that had to skip them leaves the record as it is. The oldest come
+/// first, so that new advice cannot push a lasting problem into the `+N more`
+/// line. Informational, so it never counts: the
+/// hooks did their work, and some warnings are advice or a wait for the user
+/// that can stand for days. Each says for how long it has been coming back,
+/// which tells those from a problem that nobody noticed.
+pub fn check_hook_warnings(
+    kept: Option<&crate::hook_warnings::HookWarnings>,
+    now: i64,
+) -> Vec<Record> {
+    use crate::update_status::format_age;
+
+    let Some(kept) = kept else {
+        return Vec::new();
+    };
+    let mut items: Vec<_> = kept.items.iter().collect();
+    items.sort_by_key(|item| item.since);
+    let items = items.into_iter().map(|item| {
+        let age = kept.at.saturating_sub(item.since);
+        let lasting = if age > 0 {
+            format!(" (for {})", format_age(age))
+        } else {
+            String::new()
+        };
+        format!("{}: {}{lasting}", item.hook, shown_detail(&item.text))
+    });
+    let ago = format!("{} ago", format_age(now.saturating_sub(kept.at)));
+    vec![
+        Record::info("config hooks warned when they last ran", Some(ago))
+            .with_items(items)
+            .with_omitted(kept.omitted)
+            .with_hint(
+                "run 'dot update' to try again; a warning that only comes back later is about how cron runs the hook",
+            ),
+    ]
+}
+
 /// The provider re-exec checkpoint row for the `Update` section (none when
 /// the record is absent). `dot update` refuses to proceed past a record it
 /// cannot consume, so those states fail; a record the next update will

@@ -28,6 +28,7 @@ pub mod errors;
 pub mod extension_trust;
 pub mod extension_worker;
 pub mod handoff;
+pub mod hook_warnings;
 pub(crate) mod hook_worker;
 pub mod init_client_adopt;
 pub mod init_client_candidate;

@@ -6,11 +6,12 @@ use std::process::{Command, Stdio};
 use dot::doctor_checks::{
     BaseRepoInputs, CronInputs, InstallInputs, LifecycleInputs, MergeInputs, MergeSpec,
     OverlayInputs, ProviderInputs, ProviderInstaller, Record, check_base_repo,
-    check_cron_freshness, check_init_transaction, check_install_layout, check_merges,
-    check_overlays, check_profile_lifecycle, check_provider, check_reexec_checkpoint,
+    check_cron_freshness, check_hook_warnings, check_init_transaction, check_install_layout,
+    check_merges, check_overlays, check_profile_lifecycle, check_provider, check_reexec_checkpoint,
     check_update_lock, completed_identity_matches_home, is_client_checkout, parse_status_v2,
     render, shdeps_binary,
 };
+use dot::doctor_runtime::Kind;
 use dot_test_support::TempDir;
 
 fn git(repo: &Path, args: &[&str]) {
@@ -460,6 +461,46 @@ fn cron_rows(
         cron_available: true,
         now,
     }))
+}
+
+#[test]
+fn kept_hook_warnings_show_their_hook_and_how_long_they_stand() {
+    use dot::hook_warnings::{HookWarnings, Item};
+
+    assert!(check_hook_warnings(None, 9000).is_empty());
+    let item = |since, hook: &str, text: String| Item {
+        since,
+        hook: hook.to_string(),
+        text,
+    };
+    let kept = HookWarnings {
+        at: 8000,
+        items: vec![
+            item(8000, "new", "word ".repeat(60)),
+            item(800, "editor", "cannot merge settings.json".to_string()),
+            item(9999, "clock", "stepped back".to_string()),
+        ],
+        omitted: 2,
+    };
+    let records = check_hook_warnings(Some(&kept), 8120);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].kind, Kind::Info, "never counts as a warning");
+    let rows = render(&records);
+    assert!(
+        rows.contains("config hooks warned when they last ran (2m ago)"),
+        "{rows}"
+    );
+    assert!(
+        rows.contains("- editor: cannot merge settings.json (for 2h0m)\n"),
+        "{rows}"
+    );
+    assert!(
+        rows.find("- editor") < rows.find("- new"),
+        "the oldest comes first: {rows}"
+    );
+    assert!(rows.contains("- clock: stepped back\n"), "{rows}");
+    assert!(rows.contains("word…\n"), "{rows}");
+    assert!(rows.contains("+2 more"), "{rows}");
 }
 
 #[test]
