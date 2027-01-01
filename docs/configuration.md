@@ -295,9 +295,20 @@ hook or Shdeps output, the file is owner-only like the rest of this directory
 and a clean run removes it. Doctor shows a cause only while its header matches
 `update.last-run`, so a cause left by an older run (or next to a stamp written
 by a Dot that does not write this file) never explains a newer run. Beyond
-`update.last-run`, `update.last-failure`, and the whole output of a failed hook
-that printed much (see [extensions](extensions.md)), hand-run updates write
-nothing.
+`update.last-run`, `update.last-failure`, `update.hook-warnings`, and the whole
+output of a failed hook that printed much (see [extensions](extensions.md)),
+hand-run updates write nothing.
+
+`update.hook-warnings` keeps the [warnings of merge hooks](extensions.md) that
+succeeded in a run with `--cron` or `--quiet` (or `DOT_QUIET`), which does not
+print them: the epoch of the run, then `item<TAB><since><TAB><hook><TAB><text>`
+for each, where `since` is the epoch of the first recorded run that gave it, and
+`more<TAB><count>` past 20. The run itself stays `ok` and prints nothing. Every
+later run that finishes its hooks replaces the file, or removes it when nothing
+is left to keep, so a repaired problem and one-time advice disappear by
+themselves. A run that prints its warnings keeps only those that the file
+already had. The same redaction, limits on length, and permissions apply as for
+`update.last-failure`.
 
 A run is degraded when everything except the `Tools` stage (a dependency, a
 post hook, or an unavailable Shdeps) and/or the `Prune` stage succeeded: the
@@ -400,6 +411,15 @@ failing`, or `last update failed`, always without a recent clean cron run and
 otherwise only when it did not succeed after that run. A failed hand-run
 update warns: conditions that make every update exit 1 have rows of their own,
 and a one-off failure heals on the next run.
+
+While `update.hook-warnings` holds any, `dot doctor` lists them below `config
+hooks warned when they last ran`, each with its hook and, when it is not new,
+for how long it has been coming back: `- 20-editor: cannot merge settings.json
+(for 26h0m)`. The oldest five are shown, then `+N more`; the file has up to 20.
+An update that skipped the hooks leaves the list, and its age, as they were. One
+that prints its warnings also removes a warning that only comes under cron, for
+example because of cron's `PATH`; the next cron run brings it back. The row is informational and never counts as a warning, because
+some of them are advice, or wait for the user.
 
 When `Tools` updates Dot twice during one update, the run exits 1 and leaves
 `provider-reexec-failed` in the same directory for the next update to validate

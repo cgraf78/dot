@@ -262,10 +262,66 @@ assert_contains '4 configs merged' "$(<"$home/warning.out")" \
   fail 'a normal update shows the log lines of successful hooks'
 assert_eq 'went on' "$(cat "$home/unfiled")" \
   'a warning that cannot be filed does not stop its hook'
+
+# A run that leaves the warnings out keeps them for `dot doctor`, until a run
+# of any kind no longer gives them.
+kept_warnings=$state/dot/update.hook-warnings
+kept() { sed -n "s/^item\t[0-9]*\t//p" "$kept_warnings" 2>/dev/null; }
+[[ ! -e $kept_warnings ]] || fail 'an update that showed its warnings keeps them'
 for quiet_flag in --quiet --cron; do
+  rm -f "$kept_warnings"
   quiet_output=$(run_dot "$home" "$state" update "$quiet_flag" 2>&1)
   assert_eq '' "$quiet_output" "update $quiet_flag leaves the warnings out"
+  assert_eq $'10-warns\tfirst
+10-warns\tfrom a subshell
+10-warns\tsilenced
+10-warns\ttwo lines and words
+30-last\tlast' "$(kept)" "update $quiet_flag keeps the warnings"
 done
+assert_eq ok "$(awk '{ print $2 }' "$state/dot/update.last-run")" \
+  'a run with warnings is still a clean run'
+kept_doctor=$(run_dot "$home" "$state" doctor 2>&1 || :)
+assert_contains '› config hooks warned when they last ran (' "$kept_doctor" \
+  'doctor says that the hooks warned'
+assert_contains $'\n    - 30-last: last\n' "$kept_doctor" \
+  'doctor names the hook and its warning'
+sed "s/^item\t[0-9]*\t30-last/item\t1000\t30-last/" "$kept_warnings" >"$home/kept"
+cp "$home/kept" "$kept_warnings"
+cat >"$extensions/merge-hooks.d/10-warns.sh" <<'HOOK'
+merge() { dot_hook_warn 'another'; }
+HOOK
+run_dot "$home" "$state" update >/dev/null 2>&1
+assert_contains $'\nitem\t1000\t30-last\tlast' "$(<"$kept_warnings")" \
+  'a warning that stands keeps the time it was first recorded'
+assert_eq $'30-last\tlast' "$(kept)" \
+  'an update that shows its warnings removes the repaired ones and adds none'
+cat >"$extensions/merge-hooks.d/30-last.serial.sh" <<'HOOK'
+merge() { dot_hook_warn 'last'; return 1; }
+HOOK
+run_dot "$home" "$state" update --cron >/dev/null 2>&1 || :
+assert_eq $'10-warns\tanother' "$(kept)" \
+  'a hook that failed is a failure, not a kept warning'
+# An update that cannot run the hooks knows nothing about their warnings.
+chmod 0777 "$extensions/merge-hooks.d"
+kept_before=$(<"$kept_warnings")
+run_dot "$home" "$state" update --cron >/dev/null 2>&1 &&
+  fail 'an update with an unsafe hook folder succeeds'
+chmod 0755 "$extensions/merge-hooks.d"
+assert_eq "$kept_before" "$(<"$kept_warnings")" \
+  'an update that could not run its hooks leaves the kept warnings alone'
+mv "$extensions/merge-hooks.d" "$extensions/merge-hooks.away"
+run_dot "$home" "$state" update --cron >/dev/null 2>&1
+[[ ! -e $kept_warnings ]] || fail 'warnings of hooks that are gone stay'
+mv "$extensions/merge-hooks.away" "$extensions/merge-hooks.d"
+cat >"$extensions/merge-hooks.d/10-warns.sh" <<'HOOK'
+merge() {
+  dot_hook_log 'only a log line'
+  dot_hook_warn 'from a subshell'
+}
+HOOK
+cat >"$extensions/merge-hooks.d/30-last.serial.sh" <<'HOOK'
+merge() { dot_hook_warn 'last'; }
+HOOK
 verbose_output=$(run_dot "$home" "$state" update --verbose 2>&1)
 assert_contains 'only a log line' "$verbose_output" \
   'a verbose update shows the whole output of a hook'

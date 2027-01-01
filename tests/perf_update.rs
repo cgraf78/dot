@@ -3518,9 +3518,10 @@ fn should_skip(root: ClientRoot, relative: &Path) -> bool {
             }
         }
     }
-    // `dot/update.last-run` and `dot/update.last-failure` are per-run
-    // observability (an epoch plus the trigger, and for a failed run its
-    // cause), not converged state: they differ between any two runs, a
+    // `dot/update.last-run`, `dot/update.last-failure`, and
+    // `dot/update.hook-warnings` are per-run
+    // observability (an epoch plus the trigger, for a failed run its
+    // cause, and what hooks warned about), not converged state: they differ between any two runs, a
     // failed run writes the cause and a clean one removes it, and a baseline
     // engine older than either never writes it.
     // The operation lock and its queue are per-account coordination state
@@ -3538,6 +3539,7 @@ fn should_skip(root: ClientRoot, relative: &Path) -> bool {
             || relative == Path::new("dot/bash-v1")
             || relative == Path::new("dot/update.last-run")
             || relative == Path::new("dot/update.last-failure")
+            || relative == Path::new("dot/update.hook-warnings")
             || relative == Path::new("shdeps/shdeps.self-update.stamp")
             || relative == Path::new("shdeps/.lock"))
     {
