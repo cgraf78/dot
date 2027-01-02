@@ -139,8 +139,13 @@ The lifecycle uses three distinct sets:
 
 Profile membership never strengthens `optional=true`. A missing key,
 unreachable remote, failed optional clone, or failed optional pull remains an
-advisory skip as long as the overlay has no links here, and a later update can activate the same profile without changing
-configuration. Platform/host-ineligible records expose neither component files
+advisory skip as long as the overlay has no links here, and a later update can
+activate the same profile without changing configuration. Once it has links, a
+failed pull is no longer silent, because the overlay would get no more updates:
+the run names it and the cause, exits 1, and is recorded as `degraded update
+repos:<name>`. Everything else still converges. Under `--cron` it is printed once
+a day, when it has lasted for two hours, and not at all while the remote cannot be
+reached, which usually ends by itself. Platform/host-ineligible records expose neither component files
 nor transport companions.
 
 Convergence is two-phase. Dot reloads root configuration after pulling the base
@@ -179,7 +184,7 @@ warn. A HEAD on no branch is classified as `dot update` classifies it: dot's
 own interrupted rebase fails while the checkout has uncommitted changes and
 warns otherwise, and a user's merge or rebase warns. A rebase that update
 froze after it conflicted fails until it is rebased by hand (a warning for an
-optional overlay, whose frozen pull only leaves it empty). A clean overlay on
+optional overlay, whose frozen pull only degrades the update). A clean overlay on
 its current upstream reads as one `<name> (<path>, <branch>, current with
 <upstream>)` row; any problem expands it to every row.
 

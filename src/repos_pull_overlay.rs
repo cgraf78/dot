@@ -53,6 +53,9 @@ pub enum PullOverlayStatus {
     /// Skipped, because the update would have to touch or carry over local
     /// edits.
     LocalEdits,
+    /// An optional overlay that is installed here could not be pulled. The
+    /// rest of the client goes on.
+    Stuck,
     /// The checkout already matches upstream.
     Current,
     /// The pull moved the checkout.
@@ -70,6 +73,7 @@ impl PullOverlayStatus {
             PullOverlayStatus::Skipped => "skipped",
             PullOverlayStatus::LostUpstream => "lost-upstream",
             PullOverlayStatus::LocalEdits => "local-edits",
+            PullOverlayStatus::Stuck => "stuck",
             PullOverlayStatus::Current => "current",
             PullOverlayStatus::Changed => "changed",
             PullOverlayStatus::Failed => "failed",
@@ -87,7 +91,7 @@ pub struct PullOverlayOutcome {
     pub rc: i32,
     /// The `_ui_clear_live` flag after the last status row.
     pub live_active: bool,
-    /// Why a `Failed` pull failed (`None` otherwise).
+    /// Why a `Failed` or `Stuck` pull failed (`None` otherwise).
     pub reason: Option<Reason>,
 }
 
@@ -103,7 +107,8 @@ pub struct PullOverlayInputs<'a> {
     pub path: &'a str,
     /// Configured URL (before `~`/relative resolution).
     pub url: &'a str,
-    /// Optional overlay: failures stay quiet and statusless.
+    /// Optional overlay: failures stay quiet and statusless while it has no
+    /// links here, and never fail the client once it has.
     pub optional: bool,
     /// Extra git pull arguments after the upstream.
     pub extra_args: &'a [OsString],
@@ -225,6 +230,99 @@ fn warn_edits(
         out,
         warnings,
     )
+}
+
+/// In the Git directory of an optional overlay that could not be pulled: the
+/// epochs of the first and the last failed run in a row, and the day on which that
+/// was said last.
+const STUCK_MARKER: &str = "dot-stuck";
+
+/// Count one more failed run of the checkout at `git_dir` and decide whether to
+/// say it. Somebody at a prompt hears it every time. Cron mails what is printed,
+/// so there it is said once a day, whatever Git's words are, and only when it has
+/// lasted for two hours: a closed connection, or another Git that holds a lock,
+/// ends by itself. Runs that are further apart are not in a row. A remote that
+/// cannot be reached (`unreachable`) is no news at all.
+fn tell_stuck(git_dir: Option<&Path>, now: i64, quiet: bool, unreachable: bool) -> bool {
+    use crate::update_status::CRON_STALE_AFTER_SECS;
+
+    let path = git_dir.map(|dir| dir.join(STUCK_MARKER));
+    let before = path
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| {
+            let numbers: Option<Vec<i64>> = text
+                .split_whitespace()
+                .map(|word| word.parse().ok())
+                .collect();
+            <[i64; 3]>::try_from(numbers?).ok()
+        })
+        .filter(|[_, last, _]| (0..=CRON_STALE_AFTER_SECS).contains(&now.saturating_sub(*last)));
+    let [first, _, told] = before.unwrap_or([now, now, -1]);
+    let day = now / 86_400;
+    let lasts = now.saturating_sub(first) >= CRON_STALE_AFTER_SECS;
+    let tell = !quiet || !unreachable && lasts && told != day;
+    let told = if tell { day } else { told };
+    if let Some(path) = path {
+        // Best effort: without the record cron says nothing, and the run's own
+        // record still has it.
+        let _ = std::fs::write(path, format!("{first} {now} {told}\n"));
+    }
+    tell
+}
+
+/// Forget the failed runs of the checkout at `path`, which is up to date. This
+/// asks no Git: in a linked work tree the record stays until it is too old to count.
+fn unstick(path: &str) {
+    let _ = std::fs::remove_file(Path::new(path).join(".git").join(STUCK_MARKER));
+}
+
+/// The pull of an optional overlay failed. Without links here the overlay is not
+/// in use, and nobody needs to know. With links it is, and then it gets no more
+/// updates: say so (see [`tell_stuck`]), and leave the cause for the record.
+fn stuck(
+    inputs: &PullOverlayInputs<'_>,
+    quiet: bool,
+    counted: bool,
+    mut live_active: bool,
+    reason: Reason,
+    out: &mut dyn Write,
+    warnings: &mut dyn Write,
+) -> PullOverlayOutcome {
+    let manifests = [inputs.manifest, inputs.legacy_manifest].map(String::from);
+    let installed = crate::overlay_sources::Installed::read(inputs.home, &manifests);
+    if !installed.has_links(inputs.name) {
+        return PullOverlayOutcome {
+            status: PullOverlayStatus::Empty,
+            rc: 0,
+            live_active,
+            reason: None,
+        };
+    }
+    let prefix = [OsString::from("-C"), OsString::from(inputs.path)];
+    let now = crate::update_engine::now_secs();
+    if tell_stuck(
+        absolute_git_dir(&prefix).as_deref(),
+        now,
+        quiet,
+        reason.short.is_some(),
+    ) {
+        live_active = warn_row(
+            inputs,
+            quiet,
+            counted && !quiet,
+            live_active,
+            &format!("{} overlay is not updated: {}", inputs.name, reason.text),
+            out,
+            warnings,
+        );
+    }
+    PullOverlayOutcome {
+        status: PullOverlayStatus::Stuck,
+        rc: 0,
+        live_active,
+        reason: Some(reason),
+    }
 }
 
 /// Write an overlay fetch's indented diagnostics, after a header naming
@@ -526,12 +624,17 @@ pub fn pull_overlay(
     // they print under the line that names this overlay instead of ahead
     // of it (or, with that line hidden, under a header that names it).
     let mut fetch_output = Vec::new();
+    let mut unsaid = Vec::new();
     let fetched = prepare_overlay_upstream(
         Path::new(inputs.path),
-        inputs.optional,
+        inputs.optional.then_some(&mut unsaid),
         inputs.prefetch,
         &mut fetch_output,
     );
+    let fetch_reason = |problem: u8, said: &[u8]| match problem {
+        1 => Reason::new(NO_UPSTREAM),
+        _ => Reason::from_git(&String::from_utf8_lossy(said), NO_FETCH),
+    };
     let upstream = match fetched {
         Ok(upstream) => {
             emit_fetch_output(inputs, &fetch_output, true, warnings);
@@ -540,7 +643,9 @@ pub fn pull_overlay(
         Err(problem) => {
             if inputs.optional {
                 emit_fetch_output(inputs, &fetch_output, true, warnings);
-                return done(PullOverlayStatus::Empty, live);
+                unsaid.extend_from_slice(&fetch_output);
+                let reason = fetch_reason(problem, &unsaid);
+                return stuck(inputs, quiet, counted, live, reason, out, warnings);
             }
             if counted {
                 live = ui_row(
@@ -558,11 +663,7 @@ pub fn pull_overlay(
                     .warn(warnings, &format!("  warning: {name} dotfiles pull failed"));
             }
             emit_fetch_output(inputs, &fetch_output, counted && quiet, warnings);
-            let reason = match problem {
-                1 => Reason::new(NO_UPSTREAM),
-                _ => Reason::from_git(&String::from_utf8_lossy(&fetch_output), NO_FETCH),
-            };
-            return failed(reason, live);
+            return failed(fetch_reason(problem, &fetch_output), live);
         }
     };
     settle_interrupted(&prefix, &upstream);
@@ -577,7 +678,10 @@ pub fn pull_overlay(
         warnings,
     );
     match accept_status {
-        0 => return done(PullOverlayStatus::Current, live),
+        0 => {
+            unstick(inputs.path);
+            return done(PullOverlayStatus::Current, live);
+        }
         1 => {}
         _ => {
             inputs.log.warn(
@@ -598,7 +702,8 @@ pub fn pull_overlay(
         warnings,
     ) {
         if inputs.optional {
-            return done(PullOverlayStatus::Empty, live);
+            let reason = Reason::new(CANDIDATE);
+            return stuck(inputs, quiet, counted, live, reason, out, warnings);
         }
         inputs.log.warn(
             warnings,
@@ -662,10 +767,10 @@ pub fn pull_overlay(
             }
             return done(PullOverlayStatus::Skipped, live);
         }
-        // Still quiet and statusless, but never replayed over the
-        // same failure every run.
+        // Never replayed over the same failure every run.
         if rebase.repeats_failure() {
-            return done(PullOverlayStatus::Empty, live);
+            let reason = Reason::new(REPEATED);
+            return stuck(inputs, quiet, counted, live, reason, out, warnings);
         }
         if edits.block() {
             return done(
@@ -675,7 +780,7 @@ pub fn pull_overlay(
         }
         edits.prepare(&prefix, &upstream);
         rebase.begin();
-        if pull_repo(&repo_inputs, moves, out, warnings).is_err() {
+        if let Err(reason) = pull_repo(&repo_inputs, moves, out, warnings) {
             // A rebase of its own left in progress is not an access
             // problem: surface it (with the command for this checkout)
             // instead of hiding it behind the quiet empty status.
@@ -691,9 +796,10 @@ pub fn pull_overlay(
                 );
                 return failed(Reason::new(UNABORTED), live);
             }
-            return done(PullOverlayStatus::Empty, live);
+            return stuck(inputs, quiet, counted, live, reason, out, warnings);
         }
         rebase.succeeded();
+        unstick(inputs.path);
         edits.settle(&prefix);
         let head_after = repo_head(&prefix);
         let mut status = PullOverlayStatus::Current;
@@ -866,6 +972,44 @@ pub fn pull_overlay(
 mod tests {
     use super::*;
     use crate::repos_pull_support::tests::{StalledRemote, with_short_patience};
+
+    #[test]
+    fn cron_names_a_stuck_overlay_once_a_day_when_it_lasts() {
+        let scope = dot_test_support::TempDir::new("overlay-stuck").expect("fixture");
+        let start = 1_800_000_000 / 86_400 * 86_400;
+        let tell = |minutes: i64, quiet: bool, unreachable: bool| {
+            tell_stuck(Some(scope.path()), start + minutes * 60, quiet, unreachable)
+        };
+        let cron = |minutes: i64| tell(minutes, true, false);
+        // Not before two hours, then once a day.
+        let said: Vec<i64> = (0..48 * 2 + 1)
+            .map(|run| run * 30)
+            .filter(|minutes| cron(*minutes))
+            .collect();
+        assert_eq!(said, [120, 24 * 60, 48 * 60]);
+        // At a prompt always, and cron has nothing to add on that day.
+        let day = 3 * 24 * 60;
+        assert!(!cron(day), "after a pause it counts from the start");
+        assert!(tell(day + 10, false, false) && tell(day + 20, false, false));
+        assert!((1..10).all(|run| !cron(day + 20 + run * 30)));
+        // No words about a remote that cannot be reached, for however long.
+        let day = 5 * 24 * 60;
+        assert!((0..96).all(|run| !tell(day + run * 30, true, true)));
+        assert!(tell(day + 96 * 30, false, true), "at a prompt it is said");
+        // Damaged, or from a clock that was ahead: it starts again.
+        for text in ["", "x y z\n", "1 2\n", "9999999999 9999999999 0\n"] {
+            std::fs::write(scope.path().join(STUCK_MARKER), text).expect("marker");
+            assert!(!cron(8 * 24 * 60), "{text:?}");
+        }
+        // A folder that takes no record: cron stays quiet, the prompt does not.
+        assert!(!tell_stuck(
+            Some(Path::new("/nonexistent")),
+            start,
+            true,
+            false
+        ));
+        assert!(tell_stuck(None, start, false, false));
+    }
 
     #[test]
     fn a_first_clone_that_stands_still_is_named_also_for_an_optional_overlay() {

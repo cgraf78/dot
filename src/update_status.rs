@@ -176,7 +176,8 @@ const FAILURE_DETAIL_MAX_BYTES: usize = 240;
 /// Stages whose failure leaves a cron run converged but degraded:
 /// the dotfiles themselves (repositories, links, configs) are current,
 /// but the client config misspells a known key (Config), a repository has
-/// an upstream that cannot be read or local edits that block its pull (Repos),
+/// an upstream that cannot be read or local edits that block its pull, or an
+/// optional one that is installed cannot be pulled (Repos),
 /// dependency convergence (Tools)
 /// failed, or orphan removal (Prune) failed.
 /// Any other failure means the run did not converge and records `fail`.
@@ -187,7 +188,8 @@ pub struct Degraded {
     /// setting it most likely meant kept its default for the whole run.
     pub config: bool,
     /// The upstream of a repository cannot be read, or local edits are in the
-    /// way, so its pull was skipped and it gets no updates.
+    /// way, so its pull was skipped; or the pull of an optional one failed. It
+    /// gets no updates.
     pub repos: bool,
     /// The Tools stage failed (provider unavailable, a dependency, or a
     /// post hook).

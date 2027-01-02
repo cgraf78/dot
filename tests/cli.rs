@@ -2394,6 +2394,142 @@ fn a_cron_update_finishes_what_an_ended_one_was_writing() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn an_installed_optional_overlay_that_cannot_be_pulled_is_named() {
+    // Nothing told that it got no more updates: not the run, not its record.
+    let scope = TempDir::new("cli-optional-stuck-origin").expect("origin scope");
+    let (overlay, overlay_seed, _) = seed_bare_origin(scope.path(), "work");
+    std::fs::create_dir_all(overlay_seed.join("home")).expect("overlay home");
+    seed_advance(&overlay_seed, "home/f", b"one\n");
+    let conf = format!("url=file://{}\noptional=true\n", overlay.display());
+    let (base, home, state) = client_pulling(
+        "cli-optional-stuck",
+        &[(".config/dot/overlays.d/10-work.conf", conf.as_bytes())],
+    );
+    // All that a run prints: an overlay's warning goes to stdout.
+    let cron = || {
+        let run = init_bin(&home, &state)
+            .args(["update", "--cron"])
+            .output()
+            .expect("cron update");
+        let log = std::fs::read_to_string(state.path().join("dot/update.log")).expect("log");
+        let outcome = log.lines().last().and_then(|line| line.split_once(' '));
+        (
+            run.status.code(),
+            String::from_utf8_lossy(&[run.stdout, run.stderr].concat()).into_owned(),
+            outcome.expect("outcome").1.to_string(),
+        )
+    };
+    let (code, said, outcome) = cron();
+    assert_eq!((code, outcome.as_str()), (Some(0), "ok update"), "{said}");
+    let live = home.path().join("f");
+    let read = || std::fs::read_to_string(&live).expect("live file");
+    let base_seed = base.path().join("dotfiles-seed");
+
+    // A lock that a killed Git left.
+    let lock = home.path().join(".dotfiles-work/.git/index.lock");
+    write(&lock, "");
+    seed_advance(&overlay_seed, "home/f", b"two\n");
+    seed_advance(&base_seed, "later", b"later\n");
+    let (code, said, outcome) = cron();
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        outcome.starts_with("degraded update repos:work (") && outcome.contains("index.lock"),
+        "{outcome}"
+    );
+    // Cron mails what is printed: not before it has lasted, and then once a day.
+    assert_eq!(said, "");
+    let marker = home.path().join(".dotfiles-work/.git/dot-stuck");
+    let make_older = || {
+        let text = std::fs::read_to_string(&marker).expect("marker");
+        let mut numbers = text.split_whitespace().map(|word| word.parse::<i64>());
+        let (first, last) = (numbers.next(), numbers.next());
+        let (first, last) = (first.expect("first"), last.expect("last"));
+        let first = first.expect("number") - 7200;
+        write(&marker, &format!("{first} {} -1\n", last.expect("number")));
+    };
+    make_older();
+    let (_, said, _) = cron();
+    assert_eq!(said.lines().count(), 1, "{said}");
+    assert!(
+        said.contains("warning: work overlay is not updated: ") && said.contains("index.lock"),
+        "{said}"
+    );
+    let (code, said, _) = cron();
+    assert_eq!((code, said.as_str()), (Some(1), ""));
+    assert_eq!(read(), "one\n");
+    assert!(home.path().join("later").exists(), "the rest still arrives");
+    let by_hand = init_bin(&home, &state)
+        .arg("update")
+        .output()
+        .expect("update");
+    assert_eq!(by_hand.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&[by_hand.stdout, by_hand.stderr].concat()).into_owned();
+    assert!(said.contains("work overlay is not updated: "), "{said}");
+    std::fs::remove_file(&lock).expect("unlock");
+
+    // A commit of the user's that conflicts: tried once, then named every time.
+    let checkout = home.path().join(".dotfiles-work");
+    write(&checkout.join("home/f"), "mine\n");
+    let identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
+    repos_git(
+        &checkout,
+        &[&identity[..], &["commit", "-qam", "mine"]].concat(),
+    );
+    for run in ["the conflict", "the frozen rebase"] {
+        make_older();
+        let (code, said, outcome) = cron();
+        assert_eq!(code, Some(1), "{run}: {said}");
+        assert!(
+            outcome.starts_with("degraded update repos:work ("),
+            "{run}: {outcome}"
+        );
+        assert!(
+            said.contains("work overlay is not updated: "),
+            "{run}: {said}"
+        );
+    }
+    repos_git(&checkout, &["reset", "-q", "--hard", "@{upstream}"]);
+    let (code, said, outcome) = cron();
+    assert_eq!((code, outcome.as_str()), (Some(0), "ok update"), "{said}");
+    assert_eq!(read(), "two\n");
+    assert!(!marker.exists(), "a good run ends the row of failed ones");
+
+    // A new commit that no update may bring.
+    let reserved = overlay_seed.join("home/.dotfiles");
+    std::fs::create_dir_all(&reserved).expect("reserved folder");
+    seed_advance(&overlay_seed, "home/.dotfiles/evil", b"bad\n");
+    let (code, said, outcome) = cron();
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(
+        outcome,
+        "degraded update repos:work (the new commit failed validation)"
+    );
+    repos_git(&overlay_seed, &["reset", "-q", "--hard", "HEAD~1"]);
+    repos_git(&overlay_seed, &["push", "-q", "-f", "origin", "HEAD"]);
+    let (code, said, outcome) = cron();
+    assert_eq!((code, outcome.as_str()), (Some(0), "ok update"), "{said}");
+    assert!(!marker.exists());
+
+    // A remote that does not answer is recorded, but makes no mail.
+    let from = format!("file://{}", overlay.display());
+    let dead = "url.http://127.0.0.1:1/.insteadOf";
+    repos_git(&checkout, &["config", dead, &from]);
+    let (code, said, outcome) = cron();
+    assert_eq!((code, said.as_str()), (Some(1), ""), "{outcome}");
+    make_older();
+    let (code, said, outcome) = cron();
+    assert_eq!((code, said.as_str()), (Some(1), ""), "{outcome}");
+    assert!(
+        outcome.starts_with("degraded update repos:work (the remote can't be reached: "),
+        "{outcome}"
+    );
+    repos_git(&checkout, &["config", "--unset", dead]);
+    let (code, said, outcome) = cron();
+    assert_eq!((code, outcome.as_str()), (Some(0), "ok update"), "{said}");
+}
+
 /// A client whose base tracks `f` and whose overlay ships it too, so that it is
 /// a link into the overlay.
 #[cfg(unix)]
