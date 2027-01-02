@@ -1473,6 +1473,10 @@ mod tests {
             super::Waited::CleanupIncomplete(super::IncompleteCleanup::unexplained(None));
         assert_eq!(super::worker_rc(&incomplete), 1);
         assert!(incomplete.into_cleanup().is_some());
+        // Also when the hook itself had ended well.
+        let succeeded =
+            super::Waited::CleanupIncomplete(super::IncompleteCleanup::new(Some(0), Vec::new()));
+        assert_eq!(super::worker_rc(&succeeded), 1);
         for waited in [
             super::Waited::Status(0),
             super::Waited::Status(7),

@@ -396,7 +396,9 @@ mod tests {
     fn one_look_after_a_long_pause_counts_once() {
         // Ctrl-Z, or a computer that slept: the clock went on.
         let mut watch = Stillness::new(Duration::from_secs(600), false);
-        watch.next = Instant::now();
+        watch.next = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("a computer that runs for a minute");
         assert!(!watch.ends(std::process::id()));
         assert!(watch.next > Instant::now() + Duration::from_secs(5));
         assert!(!watch.ends(std::process::id()));
@@ -526,7 +528,11 @@ mod tests {
     fn standard_streams_from_the_terminal_ask_nothing() {
         let (child, _master) = on_terminal("exec </dev/tty 2>/dev/tty; sleep 60; true");
         let pid = child.0.id();
-        wait_for("its streams", || open_terminals(pid).contains(&0));
-        assert!(!asks_user(pid));
+        // The shell opens the terminal under another number first, and for that
+        // moment it looks like a question.
+        wait_for("its streams", || {
+            let found = open_terminals(pid);
+            found.contains(&0) && found.contains(&2) && !asks_user(pid)
+        });
     }
 }

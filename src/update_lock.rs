@@ -1521,6 +1521,39 @@ mod tests {
         );
     }
 
+    /// The operation lock is free for a moment while an update replaces its own
+    /// program. An inspection that takes it then gives it back only after it has
+    /// seen the other lock, which can last longer than the grace of a first try.
+    #[test]
+    fn an_update_that_replaced_its_program_waits_for_an_inspection_in_between() {
+        let home = dot_test_support::TempDir::new("op-handoff-gap").unwrap();
+        let state = home.path().join(".local/state");
+        let first_half = acquire(&state, false, &test_log(), None, &mut Vec::new()).unwrap();
+        let inspection = open_lock_file(&operation_lock_path(home.path())).unwrap();
+        // SAFETY: `inspection` owns the descriptor for the call.
+        let locked = unsafe {
+            libc::flock(
+                std::os::fd::AsRawFd::as_raw_fd(&inspection),
+                libc::LOCK_SH | libc::LOCK_NB,
+            )
+        };
+        assert_eq!(locked, 0);
+        let claim = OperationClaim {
+            home: home.path(),
+            legacy_state: &state,
+            mode: OperationMode::Exclusive,
+            command: "update",
+            prior_token: Some(first_half.token()),
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(3 * OPERATION_GRACE);
+                drop(inspection);
+            });
+            assert!(claim.take(OPERATION_GRACE).is_ok());
+        });
+    }
+
     #[test]
     fn the_lock_file_names_running_inspections_and_stays_small() {
         let home = dot_test_support::TempDir::new("op-records").unwrap();
