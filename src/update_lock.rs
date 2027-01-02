@@ -1102,6 +1102,27 @@ pub(crate) fn mutation(home: &Path) -> Option<u32> {
     signed_by_live(pid, field("start")?).then_some(pid)
 }
 
+/// The mutation that holds the lock of `home`, and for how many seconds at `now`:
+/// it signs the file once, when it takes the lock, and nobody else writes there
+/// while it runs. `None` when none runs or its time is not known.
+pub(crate) fn mutation_age(home: &Path, now: i64) -> Option<(u32, i64)> {
+    let canonical = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let pid = mutation(home)?;
+    let signed = std::fs::symlink_metadata(operation_lock_path(&canonical))
+        .and_then(|meta| meta.modified())
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let signed = i64::try_from(signed.as_secs()).ok()?;
+    Some((pid, now.saturating_sub(signed)))
+}
+
+/// The mutation that has held the lock of `home` for longer than any healthy one
+/// does, with its age like [`mutation_age`].
+pub(crate) fn hung_mutation(home: &Path, now: i64) -> Option<(u32, i64)> {
+    mutation_age(home, now).filter(|(_, age)| *age > crate::update_status::CRON_STALE_AFTER_SECS)
+}
+
 /// The inspections in the text of a lock file that did not sign off, each with
 /// its recorded start.
 fn parse_inspections(text: &str) -> Vec<(Holder, String)> {

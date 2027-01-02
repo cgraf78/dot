@@ -158,8 +158,11 @@ A dead connection cannot hold that lock: `dot update` and `dot init` end a Git
 download that stands still, where nothing arrives for 10 minutes, and say so. The
 next update tries again. A download that is only slow may take as long as it
 needs, and the limit does not count while `ssh` or Git asks for something in the
-terminal. `dot fetch` has no such limit, and neither have files that Git fetches
-later for a clone that is both partial and sparse.
+terminal. `dot fetch` and `dot push` have no such limit, and neither have files
+that Git fetches later for a clone that is both partial and sparse. A mutation
+that has held the lock for more than two hours probably hangs: `dot doctor` does
+not wait for it, but reports it with its pid. It also names the inspections that
+keep scheduled updates from running.
 
 A refused run exits 75 without doing anything (`dot update --cron` refuses
 silently and leaves only a `skip busy` line in `update.log`). `dot test` suites

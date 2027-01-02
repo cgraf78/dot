@@ -166,6 +166,13 @@ impl Account {
     }
 }
 
+/// Date `path` back, as if it had been written `seconds` ago.
+fn make_older(path: &std::path::Path, seconds: u64) {
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(seconds))
+        .unwrap();
+}
+
 /// A started `dot`, killed when a case fails before it ended.
 struct Running {
     child: Option<Child>,
@@ -379,6 +386,90 @@ fn an_inspection_waits_for_a_running_update() {
     account.open("update");
     update.succeeds();
     test.succeeds();
+}
+
+#[test]
+fn doctor_reports_an_update_that_hangs_instead_of_waiting_for_it() {
+    let account = Account::new();
+    let update = account.hold_with_update();
+    for file in ["operation.lock", "update.lock.d/owner"] {
+        make_older(&account.state(file), 3 * 3600);
+    }
+    // Its real limit of fifteen minutes is beyond this file's deadline.
+    let (_, stdout, stderr) = account.start(&["doctor"]).end();
+    assert_eq!(stderr, "");
+    for row in [
+        "update has been running for 3h0m".to_string(),
+        format!("if it is hung, stop it ('kill {}')", update.pid()),
+        "Overlays".to_string(),
+    ] {
+        assert!(stdout.contains(&row), "{row}: {stdout}");
+    }
+    account.open("update");
+    update.succeeds();
+}
+
+#[test]
+fn doctor_reports_a_push_that_hangs() {
+    let account = Account::new();
+    // `push` and `init` hold this lock alone. The test process stands in for one.
+    let held = dot::update_lock::acquire_operation(
+        &account.fixture.home,
+        &account.fixture.home.join(".local/state"),
+        dot::update_lock::OperationMode::Exclusive,
+        true,
+        &dot::log::Log::new(false, false),
+        None,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    make_older(&account.state("operation.lock"), 3 * 3600);
+    let (_, stdout, stderr) = account.start(&["doctor"]).end();
+    assert_eq!(stderr, "");
+    for row in [
+        "'dot push' or 'dot init' has been running for 3h0m".to_string(),
+        format!("('kill {}')", std::process::id()),
+    ] {
+        assert!(stdout.contains(&row), "{row}: {stdout}");
+    }
+    drop(held);
+    let (_, stdout, _) = account.start(&["doctor"]).end();
+    assert!(stdout.contains("update lock is clear"), "{stdout}");
+}
+
+#[test]
+fn doctor_names_what_keeps_scheduled_updates_from_running() {
+    let account = Account::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    account.dot(&["update", "--cron"]).output().unwrap();
+    fs::write(
+        account.state("update.last-success"),
+        format!("{}\n", now - 3 * 3600),
+    )
+    .unwrap();
+    for stamp in ["update.last-converged", "update.last-run"] {
+        fs::remove_file(account.state(stamp)).unwrap();
+    }
+    let holder = account.hold_with_test("one");
+    let mut cron = account.dot(&["update", "--cron"]);
+    cron.env("_DOT_OPERATION_WAIT_SECONDS", "1");
+    assert_eq!(cron.output().unwrap().status.code(), Some(75));
+    let pid = holder.pid();
+    let (_, stdout, _) = account.start(&["doctor"]).end();
+    for row in [
+        "cron update has not succeeded recently".to_string(),
+        "ago: a test, doctor, or fetch is running".to_string(),
+        format!("- dot test (pid {pid})"),
+        format!("let it finish, or end it ('kill {pid}; kill -CONT {pid}')"),
+    ] {
+        assert!(stdout.contains(&row), "{row}: {stdout}");
+    }
+    assert!(!stdout.contains("crontab -l"), "{stdout}");
+    account.open("one");
+    holder.succeeds();
 }
 
 #[test]

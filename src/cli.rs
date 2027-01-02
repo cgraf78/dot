@@ -464,6 +464,16 @@ pub(crate) fn run_with_runtime(
             } else {
                 operation
             };
+            // Nobody waits for an update that hangs, least of all the command
+            // that has to report it. Doctor only reads, so it runs beside one.
+            let operation = operation.filter(|_| {
+                selected != Command::Doctor
+                    || crate::update_lock::hung_mutation(
+                        runtime.home(),
+                        crate::update_engine::now_secs(),
+                    )
+                    .is_none()
+            });
             let mut waited = std::time::Duration::ZERO;
             let _operation_guard = match operation {
                 Some(mode) => {
