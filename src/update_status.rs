@@ -622,6 +622,31 @@ pub fn record_busy_skip(
     append_outcome(state_home, now, OUTCOME_SKIP, STAGE_BUSY, &detail);
 }
 
+/// The last line of the log when it is one of [`record_busy_skip`]: the epoch of
+/// that run and what held the lock.
+pub(crate) fn read_last_busy_skip(state_home: &Path) -> Option<(i64, String)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    // Longer than any such line, so the last one is whole.
+    const TAIL_BYTES: u64 = 512;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).custom_flags(libc::O_NONBLOCK);
+    let mut file = open_state_file(&options, &update_log_path(state_home))?;
+    let size = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(TAIL_BYTES)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let (at, rest) = text.lines().last()?.split_once(' ')?;
+    let holder = rest.strip_prefix(&format!("{OUTCOME_SKIP} {STAGE_BUSY} "))?;
+    Some((
+        at.parse().ok()?,
+        record_field(holder, FAILURE_DETAIL_MAX_BYTES),
+    ))
+}
+
 /// Add how long a run queued for its turn to the detail of its outcome line.
 /// Less than a second is no wait.
 pub(crate) fn add_wait(detail: &mut String, seconds: u64) {

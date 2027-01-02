@@ -379,8 +379,12 @@ new exit code that existing callers would have to learn.
 - otherwise: `cron update has not succeeded recently`, meaning the host has
   stopped converging (or has been asleep); this includes a host whose only
   recorded runs were degraded, which older releases reported as unknown. It
-  names the last cron run and its cause, or, when no failing cron run was
-  recorded, suggests checking that `dot update --cron` is still scheduled;
+  names the last cron run and its cause. When no failing cron run was recorded
+  but the newest line of `update.log` is a recent `skip busy`, cron works and
+  something keeps the lock: the row says what, with the command and pid of each
+  test, doctor, or fetch that runs now (one stopped with Ctrl-Z counts, and never
+  ends by itself). Otherwise it suggests checking that `dot update --cron` is
+  still scheduled;
 - with no cron stamp, `update.last-run` decides: a cron last run that failed
   reads `cron update has not succeeded recently`; a hand-run last
   update older than the window reads `cron update has never run`, a warning
@@ -446,7 +450,9 @@ Dot records one, a hand-updated host still reads unknown.
   the next command), a lock being initialized, and a probe interrupted by a
   signal to doctor warn. A live owner's row says how long it has held the lock
   (from its owner record's mtime), and one held for more than two hours reads
-  `update has been running for <age>`, most likely hung, with its pid to stop;
+  `update has been running for <age>`, most likely hung, with its pid to stop.
+  A `dot push` or `dot init` that holds the operation lock that long has such a
+  row too, and doctor does not wait for either;
 - an overlay whose origin differs from its descriptor fails (update refuses
   to pull or link it), with the command that adopts the configured URL;
 - a provider re-exec checkpoint the next update cannot consume fails;

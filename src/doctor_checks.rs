@@ -316,6 +316,25 @@ pub fn check_update_lock(dir: &Path) -> Vec<Record> {
     out
 }
 
+/// [`check_update_lock`] for an account where `hung`, a pid with its age, may have
+/// held the operation lock for too long ([`crate::update_lock::hung_mutation`]). An
+/// update has the lock at `dir` too, which tells of it; `init` and `push` have no
+/// other.
+pub(crate) fn check_locks(dir: &Path, hung: Option<(u32, i64)>) -> Vec<Record> {
+    let Some((pid, age)) = hung.filter(|_| std::fs::symlink_metadata(dir).is_err()) else {
+        return check_update_lock(dir);
+    };
+    let age = crate::update_status::format_age(age);
+    vec![
+        Record::section("Update lock"),
+        Record::warn(
+            format!("'dot push' or 'dot init' has been running for {age}"),
+            Some(format!("pid {pid}; no update runs beside it")),
+        )
+        .with_hint(format!("if it is hung, stop it ('kill {pid}')")),
+    ]
+}
+
 /// One merge-hook output declaration for output verification
 /// (handoff finding #8): the script and its `.outputs` sidecar arrive
 /// trust-validated from [`crate::doctor`]; the outputs arrive expanded
@@ -528,12 +547,53 @@ pub struct CronInputs {
     /// Why the last non-ok run failed (`update.last-failure`), or `None`
     /// when none was recorded. Shown only beside the run it describes.
     pub last_failure: Option<crate::update_status::LastFailure>,
+    /// The last scheduled run, when it gave up because something else held the
+    /// lock.
+    pub busy: Option<BusyCron>,
     /// Whether a `crontab` command is on `PATH`. Without one the host
     /// cannot schedule `dot update --cron`, so a cron that never ran skips
     /// instead of warning.
     pub cron_available: bool,
     /// Current epoch seconds.
     pub now: i64,
+}
+
+/// A scheduled run that found the lock held and did nothing.
+pub struct BusyCron {
+    /// Epoch of that run.
+    pub at: i64,
+    /// What held the lock, in the words of `update.log`.
+    pub holder: String,
+    /// The commands that hold it now and let no update in: command and pid.
+    pub running: Vec<(String, u32)>,
+}
+
+impl BusyCron {
+    /// What to do about it. A command that Ctrl-Z stopped ends only when it is
+    /// continued.
+    fn cause(&self, now: i64) -> Cause {
+        let ago = crate::update_status::format_age(now.saturating_sub(self.at));
+        let step = match &self.running[..] {
+            [] => "run 'dot update'; it names what it waits for".to_string(),
+            running => {
+                let pids: Vec<String> = running.iter().map(|(_, pid)| pid.to_string()).collect();
+                let pids = pids.join(" ");
+                format!("let it finish, or end it ('kill {pids}; kill -CONT {pids}')")
+            }
+        };
+        Cause {
+            listed: Some(format!(
+                "the last cron run gave up {ago} ago: {}",
+                self.holder
+            )),
+            items: self
+                .running
+                .iter()
+                .map(|(command, pid)| format!("dot {command} (pid {pid})"))
+                .collect(),
+            ..Cause::step(step)
+        }
+    }
 }
 
 /// Cron convergence freshness (handoff finding #1): warns when the
@@ -671,9 +731,17 @@ fn cron_freshness(inputs: &CronInputs, out: &mut Vec<Record>) -> Option<i64> {
     // have stopped running.
     let cause = match problem {
         Some(last) => last_cron_note(inputs, last),
-        None => Cause::step(
-            "check that 'dot update --cron' is scheduled ('crontab -l'), or run 'dot update'",
-        ),
+        // Cron runs, but something keeps the lock.
+        None => match inputs
+            .busy
+            .as_ref()
+            .filter(|busy| !is_stale(busy.at, inputs.now))
+        {
+            Some(busy) => busy.cause(inputs.now),
+            None => Cause::step(
+                "check that 'dot update --cron' is scheduled ('crontab -l'), or run 'dot update'",
+            ),
+        },
     };
     // Stale from here on. `clean` (not just last-success) is the success
     // reference, so a lone clean convergence stamp reads as a success. Only
@@ -769,17 +837,17 @@ struct Cause {
     /// kept by the record), folded into its `+N more` line.
     omitted: usize,
     /// The next step.
-    step: &'static str,
+    step: std::borrow::Cow<'static, str>,
 }
 
 impl Cause {
     /// A cause that is only its next step.
-    fn step(step: &'static str) -> Self {
+    fn step(step: impl Into<std::borrow::Cow<'static, str>>) -> Self {
         Cause {
             listed: None,
             items: Vec::new(),
             omitted: 0,
-            step,
+            step: step.into(),
         }
     }
 
@@ -796,7 +864,7 @@ impl Cause {
         record
             .with_items(self.items.iter().cloned())
             .with_omitted(self.omitted)
-            .with_hint(self.step)
+            .with_hint(self.step.as_ref())
     }
 }
 
@@ -890,7 +958,7 @@ fn run_cause(inputs: &CronInputs, run: &crate::update_status::LastRun) -> Cause 
         listed: None,
         items: shown,
         omitted: more,
-        step,
+        step: step.into(),
     }
 }
 

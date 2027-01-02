@@ -129,6 +129,7 @@ fn cron_freshness_trips_on_stale_and_passes_on_fresh() {
             last_converged: None,
             last_run: None,
             last_failure: None,
+            busy: None,
             cron_available: true,
             now: 1_800_000_000,
         }))
@@ -178,6 +179,7 @@ fn cron_freshness_separates_degraded_convergence_from_a_frozen_host() {
             last_converged: conv,
             last_run: None,
             last_failure: None,
+            busy: None,
             cron_available: true,
             now: NOW,
         }))
@@ -297,6 +299,7 @@ fn cron_that_never_ran_only_skips_without_a_crontab() {
         last_converged: None,
         last_run: Some(last_run(NOW - 9 * 3600, "ok", "manual", "")),
         last_failure: None,
+        busy: None,
         cron_available: false,
         now: NOW,
     }));
@@ -318,6 +321,7 @@ fn cron_that_never_ran_warns_once_a_manual_update_is_stale() {
             last_converged: None,
             last_run: run,
             last_failure: None,
+            busy: None,
             cron_available: true,
             now: NOW,
         }))
@@ -384,6 +388,7 @@ fn hand_run_update_rows_appear_only_when_they_add_information() {
             last_converged: None,
             last_run: Some(run),
             last_failure: None,
+            busy: None,
             cron_available: true,
             now: NOW,
         }))
@@ -458,6 +463,7 @@ fn cron_rows(
         last_converged: None,
         last_run: run,
         last_failure: failure,
+        busy: None,
         cron_available: true,
         now,
     }))
@@ -648,6 +654,7 @@ fn causes_attach_to_stale_degraded_and_never_converged_rows() {
         }),
         last_run: Some(degraded_run),
         last_failure: Some(degraded_failure),
+        busy: None,
         cron_available: true,
         now: NOW,
     }));
@@ -672,6 +679,7 @@ fn causes_attach_to_stale_degraded_and_never_converged_rows() {
         }),
         last_run: Some(run.clone()),
         last_failure: Some(failure.clone()),
+        busy: None,
         cron_available: true,
         now: NOW,
     }));
@@ -698,6 +706,7 @@ fn update_warn_rows_always_carry_a_next_step() {
         }),
         last_run: None,
         last_failure: None,
+        busy: None,
         cron_available: true,
         now: NOW,
     }));
@@ -3212,6 +3221,7 @@ fn every_update_warning_carries_a_next_step() {
             }),
             last_run: run,
             last_failure: None,
+            busy: None,
             cron_available: true,
             now: NOW,
         })));

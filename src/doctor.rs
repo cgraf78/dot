@@ -188,9 +188,10 @@ fn run_configured(
     emit.emit();
     append(
         emit.recorder(),
-        crate::doctor_checks::check_update_lock(&crate::update_lock::lock_path(
-            runtime.state_home(),
-        )),
+        crate::doctor_checks::check_locks(
+            &crate::update_lock::lock_path(runtime.state_home()),
+            crate::update_lock::hung_mutation(runtime.home(), crate::update_engine::now_secs()),
+        ),
     );
     emit.emit();
     append(
@@ -200,6 +201,7 @@ fn run_configured(
             last_converged: crate::update_status::read_last_converged(runtime.state_home()),
             last_run: crate::update_status::read_last_run(runtime.state_home()),
             last_failure: crate::update_status::read_last_failure(runtime.state_home()),
+            busy: busy_cron(runtime),
             cron_available: runtime.find_on_path("crontab").is_some(),
             now: crate::update_engine::now_secs(),
         }),
@@ -341,6 +343,22 @@ fn run_configured(
         counts.fail,
         extension_status,
     ))
+}
+
+/// The last scheduled run, when the lock was held and it did nothing, with the
+/// inspections beside this one that hold it now.
+fn busy_cron(runtime: &crate::app::Runtime) -> Option<crate::doctor_checks::BusyCron> {
+    let (at, holder) = crate::update_status::read_last_busy_skip(runtime.state_home())?;
+    let running = crate::update_lock::inspections(runtime.home())
+        .into_iter()
+        .filter(|holder| holder.pid != std::process::id())
+        .map(|holder| (holder.command, holder.pid))
+        .collect();
+    Some(crate::doctor_checks::BusyCron {
+        at,
+        holder,
+        running,
+    })
 }
 
 /// Read the initialization transaction at `transaction` for
