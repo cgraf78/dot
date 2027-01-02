@@ -405,6 +405,14 @@ fn doctor_reports_an_update_that_hangs_instead_of_waiting_for_it() {
     ] {
         assert!(stdout.contains(&row), "{row}: {stdout}");
     }
+    // Only doctor goes past it. Any other command still needs the lock.
+    account.suite("later", ":");
+    for args in [&["update"][..], &["test", "later"], &["fetch"], &["push"]] {
+        let mut command = account.dot(args);
+        command.env("_DOT_OPERATION_WAIT_SECONDS", "1");
+        let (code, _, stderr) = Running::start(command, account.at("refused")).end();
+        assert_eq!(code, Some(75), "{args:?}: {stderr}");
+    }
     account.open("update");
     update.succeeds();
 }
@@ -453,6 +461,10 @@ fn doctor_names_what_keeps_scheduled_updates_from_running() {
     for stamp in ["update.last-converged", "update.last-run"] {
         fs::remove_file(account.state(stamp)).unwrap();
     }
+    // The line stands at the end of a long log.
+    let log = account.state("update.log");
+    let long = format!("{} ok update\n", now - 4 * 3600).repeat(200);
+    fs::write(&log, long).unwrap();
     let holder = account.hold_with_test("one");
     let mut cron = account.dot(&["update", "--cron"]);
     cron.env("_DOT_OPERATION_WAIT_SECONDS", "1");
@@ -468,6 +480,13 @@ fn doctor_names_what_keeps_scheduled_updates_from_running() {
         assert!(stdout.contains(&row), "{row}: {stdout}");
     }
     assert!(!stdout.contains("crontab -l"), "{stdout}");
+    // When cron has stopped since, its schedule is the question again.
+    let text = fs::read_to_string(&log).unwrap();
+    let (before, last) = text.trim_end().rsplit_once('\n').unwrap();
+    let (_, what) = last.split_once(' ').unwrap();
+    fs::write(&log, format!("{before}\n{} {what}\n", now - 3 * 3600)).unwrap();
+    let (_, stdout, _) = account.start(&["doctor"]).end();
+    assert!(stdout.contains("crontab -l"), "{stdout}");
     account.open("one");
     holder.succeeds();
 }
