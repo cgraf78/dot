@@ -24,7 +24,7 @@ use crate::repos_pull::{
     PullRepoInputs, REPEATED, RebaseGuard, StrandedHead, UNABORTED, check_index, pull_repo,
     repeated_failure, stranded_head, unaborted,
 };
-use crate::repos_pull_clone::{CloneOverlayInputs, clone_overlay_staged};
+use crate::repos_pull_clone::{CloneEnd, CloneOverlayInputs, clone_overlay_staged};
 use crate::repos_pull_edits::{LocalEdits, settle_interrupted};
 use crate::repos_pull_normalize::{normalize_updated_paths, snapshot_updated_path_parents};
 use crate::repos_pull_queries::{
@@ -249,11 +249,14 @@ fn emit_fetch_output(
 
 /// The staged clone with both streams discarded, like the shell's
 /// `>/dev/null 2>&1` redirect. A failure says what they named. An
-/// unreadable umask fails the clone like any other staging failure.
+/// unreadable umask fails the clone like any other staging failure. That it was
+/// stopped is said in any case, also for an optional overlay: it kept the whole
+/// update waiting.
 fn clone_suppressed(
     inputs: &PullOverlayInputs<'_>,
     effective: &str,
     moves: &mut MoveCache,
+    warnings: &mut dyn Write,
 ) -> Result<(), Reason> {
     let Ok(mask) = read_umask().map(crate::startup::ensure_umask_ceiling) else {
         return Err(Reason::new(NO_CLONE));
@@ -265,11 +268,27 @@ fn clone_suppressed(
         mask,
         log: inputs.log,
     };
+    clone_quietly(inputs.name, &clone_inputs, moves, warnings)
+}
+
+/// [`clone_suppressed`] for the overlay `name`.
+fn clone_quietly(
+    name: &str,
+    inputs: &CloneOverlayInputs<'_>,
+    moves: &mut MoveCache,
+    warnings: &mut dyn Write,
+) -> Result<(), Reason> {
     let mut said = Vec::new();
-    if clone_overlay_staged(&clone_inputs, moves, &mut said) {
+    let end = clone_overlay_staged(inputs, moves, &mut said);
+    if end == CloneEnd::Done {
         return Ok(());
     }
-    Err(Reason::from_git(&String::from_utf8_lossy(&said), NO_CLONE))
+    let reason = Reason::from_git(&String::from_utf8_lossy(&said), NO_CLONE);
+    if end == CloneEnd::Stopped {
+        let warning = format!("  warning: {name} dotfiles {}", reason.text);
+        inputs.log.warn(warnings, &warning);
+    }
+    Err(reason)
 }
 
 /// `_pull_overlay`: clone a missing checkout or pull an existing
@@ -309,7 +328,7 @@ pub fn pull_overlay(
     // and a missing checkout always attempts the staged clone.
     if Path::new(inputs.path).symlink_metadata().is_err() {
         if inputs.optional {
-            if clone_suppressed(inputs, &effective, moves).is_ok() {
+            if clone_suppressed(inputs, &effective, moves, warnings).is_ok() {
                 return done(PullOverlayStatus::Cloned, live);
             }
             return done(PullOverlayStatus::Empty, live);
@@ -331,7 +350,7 @@ pub fn pull_overlay(
                 .log
                 .log_header(out, &format!("==> Cloning {name} dotfiles..."));
         }
-        if let Err(reason) = clone_suppressed(inputs, &effective, moves) {
+        if let Err(reason) = clone_suppressed(inputs, &effective, moves, warnings) {
             if counted {
                 live = ui_row(
                     inputs.palette,
@@ -830,4 +849,32 @@ pub fn pull_overlay(
         );
     }
     done(status, live)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repos_pull_support::tests::{StalledRemote, with_short_patience};
+
+    #[test]
+    fn a_first_clone_that_stands_still_is_named_also_for_an_optional_overlay() {
+        let stalled = StalledRemote::new("optional-clone");
+        let home = stalled.work.join("home");
+        std::fs::create_dir(&home).expect("home");
+        let program = stalled.git_with_its_transport();
+        let mut warnings = Vec::new();
+        let end = crate::init_client_identity::with_host_git(&program, || {
+            let url = "ssh://example.invalid/repo";
+            crate::repos_pull_clone::tests::with_inputs(&home, url, |inputs| {
+                with_short_patience(|| {
+                    clone_quietly("extra", inputs, &mut MoveCache::default(), &mut warnings)
+                })
+            })
+        });
+        assert!(end.is_err());
+        assert_eq!(
+            String::from_utf8(warnings).expect("UTF-8"),
+            "  warning: extra dotfiles clone stopped: nothing arrived for 2 seconds\n"
+        );
+    }
 }

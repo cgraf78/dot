@@ -2,7 +2,7 @@
 
 use dot::log::Log;
 use dot::repos_pull_clone::{
-    CloneOverlayInputs, clone_overlay_staged, cloned_overlay_matches_commit,
+    CloneEnd, CloneOverlayInputs, clone_overlay_staged, cloned_overlay_matches_commit,
     cloned_overlay_path_modes, normalize_cloned_overlay_modes,
 };
 use dot::repos_pull_queries::CandidateEnv;
@@ -292,7 +292,7 @@ impl CloneFixture {
             &mut moves,
             &mut warnings,
         );
-        (ok, warnings)
+        (ok == CloneEnd::Done, warnings)
     }
     fn leaked_stage(&self) -> bool {
         std::fs::read_dir(&self.parent).is_ok_and(|entries| {

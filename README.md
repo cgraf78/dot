@@ -154,6 +154,13 @@ nothing else. They take turns:
 - A command that a running operation started itself, such as `dot update` in a
   test suite, never waits for that operation.
 
+A dead connection cannot hold that lock: `dot update` and `dot init` end a Git
+download that stands still, where nothing arrives for 10 minutes, and say so. The
+next update tries again. A download that is only slow may take as long as it
+needs, and the limit does not count while `ssh` or Git asks for something in the
+terminal. `dot fetch` has no such limit, and neither have files that Git fetches
+later for a clone that is both partial and sparse.
+
 A refused run exits 75 without doing anything (`dot update --cron` refuses
 silently and leaves only a `skip busy` line in `update.log`). `dot test` suites
 each get private per-suite XDG roots and never inherit the update lock token.

@@ -67,7 +67,7 @@ fn cause(said: &str) -> Option<&str> {
     // Dot stopped this one itself; whatever Git said before is no cause.
     if let Some(stopped) = lines
         .iter()
-        .find(|line| line.starts_with("fetch stopped: "))
+        .find(|line| line.starts_with("fetch stopped: ") || line.starts_with("clone stopped: "))
     {
         return Some(stopped);
     }
@@ -334,8 +334,12 @@ mod tests {
                 "Schwerwiegend: Repository nicht gefunden",
             ),
             (
-                "error: early words\nfetch stopped: the remote did not finish within 10 minutes\n",
-                "fetch stopped: the remote did not finish within 10 minutes",
+                "error: early words\nfetch stopped: nothing arrived for 10 minutes\n",
+                "fetch stopped: nothing arrived for 10 minutes",
+            ),
+            (
+                "error: early words\nclone stopped: nothing arrived for 10 minutes\n",
+                "clone stopped: nothing arrived for 10 minutes",
             ),
         ] {
             assert_eq!(text(said), expected);

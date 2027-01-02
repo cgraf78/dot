@@ -66,6 +66,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use crate::errors::{Error, Result};
+use crate::repos_pull_support::{clone_timeout_notice, transfer_patience};
 
 /// Private-directory provision: the transaction lane's
 /// `_dot_init_private_directory` (`mkdir -p` plus the real-directory
@@ -296,6 +297,40 @@ fn git_ok(home: &Path, command: &str, args: &[&std::ffi::OsStr]) -> Result<()> {
     Ok(())
 }
 
+/// [`git_ok`] for the clone, which is stopped when it stands still. `warnings`
+/// gets the reason then: the caller of the stage only says where it stopped.
+fn clone_ok(
+    home: &Path,
+    args: &[&std::ffi::OsStr],
+    warnings: &mut dyn std::io::Write,
+) -> Result<()> {
+    let mut command = crate::init_client_identity::host_git_command();
+    command
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("HOME", home)
+        .stdin(Stdio::null());
+    let patience = transfer_patience();
+    let status = match crate::cleanup::run_session_output_unless_still(
+        command,
+        patience,
+        crate::cleanup::LingerPolicy::Detach,
+    ) {
+        Ok(output) if output.status.success() => return Ok(()),
+        Ok(output) => Some(format!("{}", output.status)),
+        Err(crate::cleanup::SessionOutputError::TimedOut) => {
+            let notice = clone_timeout_notice(patience);
+            let _ = writeln!(warnings, "dot init: {notice}");
+            Some(notice)
+        }
+        Err(_) => None,
+    };
+    Err(Error::Command {
+        command: "git clone stage".to_string(),
+        status,
+    })
+}
+
 /// Borrow a `&Path` as `&OsStr` for child argument lists.
 fn as_arg(path: &Path) -> &std::ffi::OsStr {
     path.as_os_str()
@@ -464,9 +499,8 @@ pub fn stage_git(inputs: &GitStageInputs<'_>, deps: &GitStageDeps<'_>) -> Result
     let commit_arg = std::ffi::OsStr::new(inputs.commit);
     let branch_ref_arg = std::ffi::OsStr::new(&branch_ref);
     let remote_ref_arg = std::ffi::OsStr::new(&remote_ref);
-    git_ok(
+    clone_ok(
         inputs.home,
-        "git clone stage",
         &[
             std::ffi::OsStr::new("-c"),
             std::ffi::OsStr::new("core.sharedRepository=0700"),
@@ -481,6 +515,7 @@ pub fn stage_git(inputs: &GitStageInputs<'_>, deps: &GitStageDeps<'_>) -> Result
             origin_arg,
             repo_arg,
         ],
+        &mut std::io::stderr(),
     )?;
     let output = git(
         inputs.home,
@@ -593,8 +628,31 @@ pub fn publish_git(inputs: &GitStageInputs<'_>, deps: &GitStageDeps<'_>) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::{command_output, grep_lines, has_full_line, join2};
+    use super::{clone_ok, command_output, grep_lines, has_full_line, join2};
     use std::path::Path;
+
+    #[test]
+    fn a_stage_clone_that_stands_still_ends_and_says_so() {
+        use crate::repos_pull_support::tests::{StalledRemote, with_short_patience};
+
+        let stalled = StalledRemote::new("init-stage");
+        let program = stalled.git_with_its_transport();
+        let stage = stalled.work.join("stage");
+        let args = ["clone", "--quiet", "--bare", "--"].map(std::ffi::OsStr::new);
+        let source = std::ffi::OsStr::new("ssh://example.invalid/repo");
+        let args = [&args[..], &[source, stage.as_os_str()]].concat();
+        let mut warnings = Vec::new();
+        let cloned = crate::init_client_identity::with_host_git(&program, || {
+            with_short_patience(|| clone_ok(&stalled.work, &args, &mut warnings))
+        });
+        assert!(cloned.is_err());
+        assert_eq!(
+            String::from_utf8(warnings).expect("UTF-8"),
+            "dot init: clone stopped: nothing arrived for 2 seconds\n"
+        );
+        assert!(!stage.exists(), "no half repository stays");
+        stalled.assert_transport_ended();
+    }
 
     #[test]
     fn stage_join_concatenates_bytes() {

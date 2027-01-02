@@ -21,4 +21,6 @@ extend-ignore-re = [
   # The `libc::msghdr` field name, which `src/cleanup.rs` sets for
   # descriptor passing.
   "msg_controllen",
+  # A field of `libc::mach_timebase_info`, in `src/stillness.rs`.
+  "base\\.numer",
 ]

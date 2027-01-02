@@ -28,6 +28,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::repos_pull_support::{timeout_notice, transfer_patience};
 use crate::temp::{TMP_RETRIES, random_suffix};
 
 /// `_dot_init_error` payload when no host Git survives the
@@ -472,6 +473,34 @@ fn git_output<S: AsRef<OsStr>>(args: &[S]) -> Option<std::process::Output> {
     .ok()
 }
 
+/// [`git_output`] for a command that talks to the remote: it is stopped when
+/// that stands still, and says so.
+fn git_remote_output<S: AsRef<OsStr>>(args: &[S]) -> RemoteOutput {
+    let mut command = host_git_command();
+    command.args(args).env("LC_ALL", "C").stdin(Stdio::null());
+    let patience = transfer_patience();
+    match crate::cleanup::run_session_output_unless_still(
+        command,
+        patience,
+        crate::cleanup::LingerPolicy::Detach,
+    ) {
+        Ok(output) if output.status.success() => RemoteOutput::Done(output),
+        Err(crate::cleanup::SessionOutputError::TimedOut) => {
+            let name = args[0].as_ref().to_string_lossy();
+            eprintln!("dot init: {}", timeout_notice(&name, patience));
+            RemoteOutput::Stopped
+        }
+        _ => RemoteOutput::Failed,
+    }
+}
+
+/// How [`git_remote_output`] ended.
+enum RemoteOutput {
+    Done(std::process::Output),
+    Failed,
+    Stopped,
+}
+
 /// Command-substitution trimming: every trailing newline strips,
 /// like `$(...)`.
 fn chomped(output: &[u8]) -> &str {
@@ -593,7 +622,15 @@ pub fn remote_default_branch(url: &str, scratch: &Path) -> Option<String> {
         OsStr::new(url),
         OsStr::new(&stage_text),
     ];
-    let clone_ok = git_output(&clone_args).is_some_and(|output| output.status.success());
+    let clone_ok = match git_remote_output(&clone_args) {
+        RemoteOutput::Done(_) => true,
+        RemoteOutput::Failed => false,
+        RemoteOutput::Stopped => {
+            // A second question to the same remote would only wait again.
+            remove_stage(&stage);
+            return None;
+        }
+    };
     let mut selected = String::new();
     if clone_ok {
         let symref_args: [&OsStr; 5] = [
@@ -640,17 +677,15 @@ pub fn remote_default_branch(url: &str, scratch: &Path) -> Option<String> {
             OsStr::new(url),
             OsStr::new("HEAD"),
         ];
-        if let Some(output) = git_output(&ls_args) {
-            if output.status.success() {
-                let mut branch = String::new();
-                let mut head_oid = String::new();
-                let text = String::from_utf8_lossy(&output.stdout).into_owned();
-                for line in shell_lines(&text) {
-                    parse_advertised(line, &mut branch, &mut head_oid);
-                }
-                if branch_valid(&branch) && is_oid(&head_oid) {
-                    selected = branch;
-                }
+        if let RemoteOutput::Done(output) = git_remote_output(&ls_args) {
+            let mut branch = String::new();
+            let mut head_oid = String::new();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            for line in shell_lines(&text) {
+                parse_advertised(line, &mut branch, &mut head_oid);
+            }
+            if branch_valid(&branch) && is_oid(&head_oid) {
+                selected = branch;
             }
         }
     }
@@ -695,6 +730,23 @@ pub fn remote_default_branch(url: &str, scratch: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remote_that_stands_still_is_asked_for_its_branch_only_once() {
+        use crate::repos_pull_support::tests::{StalledRemote, with_short_patience};
+
+        let stalled = StalledRemote::new("init-branch");
+        let scratch = stalled.work.join("scratch");
+        std::fs::create_dir(&scratch).expect("scratch");
+        let program = stalled.git_with_its_transport();
+        let branch = with_host_git(&program, || {
+            with_short_patience(|| remote_default_branch("ssh://example.invalid/repo", &scratch))
+        });
+        assert_eq!(branch, None);
+        assert_eq!(stalled.connections(), 1);
+        stalled.assert_transport_ended();
+        assert_eq!(std::fs::read_dir(&scratch).expect("scratch").count(), 0);
+    }
 
     #[test]
     fn carried_host_git_binds_on_worker_threads_and_restores() {
