@@ -11,8 +11,9 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
-use crate::cleanup::Registry;
+use crate::cleanup::{Registry, SessionOutputError};
 use crate::digest::ObjectFormat;
 use crate::log::Log;
 use crate::repos_base::run_git;
@@ -20,6 +21,7 @@ use crate::repos_overlays::init_safe_relative_path;
 use crate::repos_pull_queries::{
     CandidateEnv, repo_head, terminated_records, validate_candidate_tree,
 };
+use crate::repos_pull_support::{clone_timeout_notice, transfer_patience};
 use crate::temp::{
     MoveCache, TMP_RETRIES, apply_git_metadata_modes, apply_tracked_file_mode, apply_umask_ceiling,
     move_noreplace_cached, random_suffix,
@@ -229,35 +231,65 @@ pub struct CloneOverlayInputs<'a> {
     pub log: &'a Log,
 }
 
+/// How [`clone_overlay_staged`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloneEnd {
+    /// The checkout is in place.
+    Done,
+    /// It is not, for any other reason.
+    Failed,
+    /// Stopped, because nothing arrived any more.
+    Stopped,
+}
+
 /// `_repo_clone_overlay_staged`: clone into a quarantine sibling,
 /// validate and normalize the checkout, then move it into place.
-/// Failures remove the staging directory and report false; only the
-/// final staging removal propagates its own status.
+/// Failures remove the staging directory and report it; only the
+/// final staging removal propagates its own status. A clone that stands
+/// still is stopped and says so to `warnings`.
 pub fn clone_overlay_staged(
     inputs: &CloneOverlayInputs<'_>,
     moves: &mut MoveCache,
     warnings: &mut dyn Write,
-) -> bool {
-    if crate::cancellation::check().is_err() {
-        return false;
-    }
-    let Some((parent, name)) = inputs.path.rsplit_once('/') else {
-        return false;
+) -> CloneEnd {
+    let Some((stage_root, stage)) = stage_for(inputs, warnings) else {
+        return CloneEnd::Failed;
     };
+    let stage_text = stage.to_string_lossy().into_owned();
+    match clone_into(inputs.url, &stage_text, warnings, transfer_patience()) {
+        CloneEnd::Done if publish_stage(inputs, &stage_root, &stage, moves, warnings) => {
+            CloneEnd::Done
+        }
+        CloneEnd::Done => CloneEnd::Failed,
+        end => {
+            remove_stage(&stage_root);
+            end
+        }
+    }
+}
+
+/// Create the staging directory: its root and the checkout inside it.
+fn stage_for(
+    inputs: &CloneOverlayInputs<'_>,
+    warnings: &mut dyn Write,
+) -> Option<(PathBuf, PathBuf)> {
+    crate::cancellation::check().ok()?;
+    let (parent, name) = inputs.path.rsplit_once('/')?;
     if parent.is_empty() || parent == inputs.path {
-        return false;
+        return None;
     }
     if crate::cancellation::check().is_err()
         || !crate::temp::mkdir_forwarded(Path::new(parent), warnings)
     {
-        return false;
+        return None;
     }
-    let stage_root = match create_stage_root(Path::new(parent), name) {
-        Some(stage_root) => stage_root,
-        None => return false,
-    };
+    let stage_root = create_stage_root(Path::new(parent), name)?;
     let stage = stage_root.join("checkout");
-    let stage_text = stage.to_string_lossy().into_owned();
+    Some((stage_root, stage))
+}
+
+/// Clone `url` into `stage` unless it stands still for `patience`.
+fn clone_into(url: &str, stage: &str, warnings: &mut dyn Write, patience: Duration) -> CloneEnd {
     // Unsuppressed like the shell: only the `_pull_overlay` caller
     // redirects, so clone diagnostics reach the caller's stderr
     // (`warnings` here). A `--quiet` clone writes no stdout in
@@ -271,34 +303,44 @@ pub fn clone_overlay_staged(
             "--quiet",
             "--no-hardlinks",
             "--",
-            inputs.url,
-            stage_text.as_str(),
+            url,
+            stage,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let clone = crate::cleanup::run_session_output_typed(
+    match crate::cleanup::run_session_output_unless_still(
         clone,
-        None,
-        crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
+        patience,
         crate::cleanup::LingerPolicy::Detach,
-    );
-    match clone {
-        Ok(output) if output.status.success() => {}
+    ) {
+        Ok(output) if output.status.success() => CloneEnd::Done,
         Ok(output) => {
             let _ = warnings.write_all(&output.stderr);
-            remove_stage(&stage_root);
-            return false;
+            CloneEnd::Failed
         }
-        Err(_) => {
-            remove_stage(&stage_root);
-            return false;
+        Err(SessionOutputError::TimedOut) => {
+            let _ = writeln!(warnings, "{}", clone_timeout_notice(patience));
+            CloneEnd::Stopped
         }
+        Err(_) => CloneEnd::Failed,
     }
+}
+
+/// Validate and normalize the finished clone in `stage`, then move it into
+/// place.
+fn publish_stage(
+    inputs: &CloneOverlayInputs<'_>,
+    stage_root: &Path,
+    stage: &Path,
+    moves: &mut MoveCache,
+    warnings: &mut dyn Write,
+) -> bool {
     if crate::cancellation::check().is_err() {
-        remove_stage(&stage_root);
+        remove_stage(stage_root);
         return false;
     }
+    let stage_text = stage.to_string_lossy().into_owned();
     let stage_prefix = stage_prefix(&stage_text);
     let commit = repo_head(&stage_prefix);
     if commit.is_empty()
@@ -312,20 +354,20 @@ pub fn clone_overlay_staged(
         )
         || !cloned_overlay_matches_commit(&stage_text, &commit)
     {
-        remove_stage(&stage_root);
+        remove_stage(stage_root);
         return false;
     }
     if !normalize_cloned_overlay_modes(&stage_text, &commit, inputs.mask)
         || repo_head(&stage_prefix) != commit
         || !cloned_overlay_matches_commit(&stage_text, &commit)
     {
-        remove_stage(&stage_root);
+        remove_stage(stage_root);
         return false;
     }
     if crate::cancellation::check().is_err()
-        || move_noreplace_cached(&stage, Path::new(inputs.path), moves).is_err()
+        || move_noreplace_cached(stage, Path::new(inputs.path), moves).is_err()
     {
-        remove_stage(&stage_root);
+        remove_stage(stage_root);
         return false;
     }
     // The move placed a fresh checkout at the destination: earlier
@@ -336,5 +378,63 @@ pub fn clone_overlay_staged(
     crate::repos_base::invalidate_client_match_cache();
     crate::repos_config::invalidate_config_cache();
     let mut cleanup = Registry::new();
-    cleanup.remove_path(&stage_root).is_ok()
+    cleanup.remove_path(stage_root).is_ok()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::repos_pull_support::tests::{StalledRemote, with_short_patience};
+
+    /// The inputs for the first clone of an overlay from `url` into `home`.
+    pub(crate) fn with_inputs<T>(
+        home: &Path,
+        url: &str,
+        work: impl FnOnce(&CloneOverlayInputs<'_>) -> T,
+    ) -> T {
+        let candidate = CandidateEnv {
+            home: home.to_string_lossy().into_owned(),
+            checkout: String::new(),
+            pwd: String::new(),
+            source_root: String::new(),
+            state_home: String::new(),
+            install_root: String::new(),
+            provider_state: String::new(),
+            overlay_paths: Vec::new(),
+            init_backup: None,
+            config_file: None,
+        };
+        work(&CloneOverlayInputs {
+            url,
+            path: &home.join("overlay").to_string_lossy(),
+            candidate: &candidate,
+            mask: 0o077,
+            log: &Log::new(false, false),
+        })
+    }
+
+    #[test]
+    fn a_first_clone_that_stands_still_ends_and_leaves_nothing() {
+        let stalled = StalledRemote::new("stalled-clone");
+        let home = stalled.work.join("home");
+        std::fs::create_dir(&home).expect("home");
+        // A clone has no settings of its own yet, so the program brings them.
+        let program = stalled.git_with_its_transport();
+        let mut warnings = Vec::new();
+        let end = crate::init_client_identity::with_host_git(&program, || {
+            with_inputs(&home, "ssh://example.invalid/repo", |inputs| {
+                with_short_patience(|| {
+                    clone_overlay_staged(inputs, &mut MoveCache::default(), &mut warnings)
+                })
+            })
+        });
+        assert_eq!(end, CloneEnd::Stopped);
+        assert_eq!(
+            String::from_utf8(warnings).expect("UTF-8"),
+            "clone stopped: nothing arrived for 2 seconds\n"
+        );
+        stalled.assert_transport_ended();
+        let left = std::fs::read_dir(&home).expect("home").count();
+        assert_eq!(left, 0, "the unfinished clone stayed");
+    }
 }

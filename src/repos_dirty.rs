@@ -22,7 +22,10 @@ use std::path::Path;
 
 use crate::overlays::is_worktree;
 use crate::repos_base::{RepoKind, literal_path, overlay_path_sync, run_git};
-use crate::repos_pull_support::{FETCH_LIMIT, FetchEnd, fetch_quietly, fetch_timeout_notice};
+use crate::repos_pull_support::{
+    FetchEnd, fetch_quietly, fetch_timeout_notice, is_partial_clone, missing_files_arrive,
+    transfer_patience,
+};
 
 /// Arguments of a diff that fails if a file differs, whatever the user has
 /// configured: an external tool would decide by its own status, and without the
@@ -152,7 +155,8 @@ pub fn checkout_dirty_files(prefix: &[OsString]) {
 /// the dirty files only when every one matches the remote.
 /// Returns true when the repository is clean afterwards. A fetch that was
 /// stopped at `limit` is reported to `warnings`; the files are then compared
-/// with the upstream as it was fetched before.
+/// with the upstream as it was fetched before, except in a partial clone, which
+/// stays dirty.
 fn resolve_one(
     worktree: &str,
     prefix: &[OsString],
@@ -165,12 +169,23 @@ fn resolve_one(
     let upstream = configured_upstream(prefix).unwrap_or_default();
     if !upstream.is_empty() {
         let remote = upstream.split('/').next().unwrap_or("");
-        if fetch_quietly(prefix, remote, limit) == FetchEnd::TimedOut {
+        let stopped = fetch_quietly(prefix, remote, limit) == FetchEnd::TimedOut;
+        // To compare the files, a partial clone may have to fetch some first,
+        // and would wait for the same dead connection, then without a limit.
+        let missing = if stopped {
+            is_partial_clone(prefix)
+        } else {
+            !missing_files_arrive(prefix, &upstream, limit)
+        };
+        if stopped || missing {
             let _ = writeln!(
                 warnings,
                 "  warning: {worktree}: {}",
                 fetch_timeout_notice(limit)
             );
+        }
+        if missing {
+            return false;
         }
     }
     if !upstream.is_empty() && dirty_files_match_ref(worktree, &upstream, prefix) {
@@ -192,7 +207,7 @@ pub fn try_resolve_dirty(
     warnings: &mut dyn std::io::Write,
 ) -> bool {
     let mut clean = match base {
-        Some(prefix) => resolve_one(home, prefix, FETCH_LIMIT, warnings),
+        Some(prefix) => resolve_one(home, prefix, transfer_patience(), warnings),
         None => true,
     };
     for entry in overlays {
@@ -204,7 +219,7 @@ pub fn try_resolve_dirty(
             continue;
         }
         let prefix = [OsString::from("-C"), OsString::from(&path)];
-        if !resolve_one(&path, &prefix, FETCH_LIMIT, warnings) {
+        if !resolve_one(&path, &prefix, transfer_patience(), warnings) {
             clean = false;
         }
     }
@@ -402,10 +417,53 @@ mod tests {
         assert_eq!(
             String::from_utf8(warnings).expect("UTF-8"),
             format!(
-                "  warning: {}: fetch stopped: the remote did not finish within 2 seconds ('dot fetch' has no limit)\n",
+                "  warning: {}: fetch stopped: nothing arrived for 2 seconds ('dot fetch' has no limit)\n",
                 stalled.work.display()
             )
         );
+        stalled.assert_transport_ended();
+    }
+
+    #[test]
+    fn a_partial_clone_whose_remote_falls_silent_after_the_fetch_stays_dirty() {
+        use crate::repos_pull_support::tests::{answer_once, partial_clone};
+
+        let (stalled, partial, _) = partial_clone("dirty-partial-later");
+        std::fs::write(partial.join("tracked"), "two\n").expect("edit");
+        answer_once(&stalled, &partial);
+        let prefix = [OsString::from("-C"), partial.clone().into_os_string()];
+        let mut warnings = Vec::new();
+        assert!(!resolve_one(
+            &partial.to_string_lossy(),
+            &prefix,
+            std::time::Duration::from_secs(2),
+            &mut warnings,
+        ));
+        let warnings = String::from_utf8(warnings).expect("UTF-8");
+        assert_eq!(warnings.matches("nothing arrived").count(), 1, "{warnings}");
+        assert_eq!(stalled.connections(), 1);
+    }
+
+    #[test]
+    fn a_partial_clone_does_not_wait_for_a_dead_remote_to_compare_files() {
+        let (stalled, partial, _) =
+            crate::repos_pull_support::tests::partial_clone("dirty-partial");
+        // The same as upstream, so only a look at its version could tell more.
+        std::fs::write(partial.join("tracked"), "two\n").expect("edit");
+        let url = ["remote", "set-url", "origin", "ssh://example.invalid/repo"];
+        let prefix = [OsString::from("-C"), partial.clone().into_os_string()];
+        assert!(git_quiet_ok(&prefix, &url));
+        let started = std::time::Instant::now();
+        let mut warnings = Vec::new();
+        assert!(!resolve_one(
+            &partial.to_string_lossy(),
+            &prefix,
+            std::time::Duration::from_secs(2),
+            &mut warnings,
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        let warnings = String::from_utf8(warnings).expect("UTF-8");
+        assert_eq!(warnings.matches("nothing arrived").count(), 1, "{warnings}");
         stalled.assert_transport_ended();
     }
 }

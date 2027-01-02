@@ -92,6 +92,7 @@ pub(crate) mod shdeps_provider;
 pub mod shdeps_ui;
 pub mod shdeps_ui_render;
 pub mod startup;
+mod stillness;
 pub mod temp;
 pub(crate) mod test_command;
 pub(crate) mod test_durations;

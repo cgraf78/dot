@@ -18,6 +18,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::errors::{Error, Result};
+use crate::stillness::Stillness;
 
 #[path = "foreground_job.rs"]
 mod foreground_job;
@@ -5017,14 +5018,41 @@ fn unpinned_survivor_error<'a>(members: impl Iterator<Item = &'a ProcessInfo>) -
     )
 }
 
-/// The kernel's short command name for an observed `member`, best effort.
-/// It is display only: nothing may act on the name.
+/// The processes below and including `leader`, each with whether it is one of
+/// Git. `None` when the process table cannot be read in time.
+pub(crate) fn command_processes(leader: u32) -> Option<Vec<(u32, bool)>> {
+    let rows = process_snapshot(completion_snapshot_deadline())?;
+    let mut pids = std::collections::BTreeSet::from([leader]);
+    loop {
+        // Children can come before their parents in the table.
+        let found = pids.len();
+        for row in &rows {
+            if pids.contains(&row.parent) {
+                pids.insert(row.pid);
+            }
+        }
+        if pids.len() == found {
+            break;
+        }
+    }
+    Some(
+        rows.iter()
+            .filter(|row| row.live && pids.contains(&row.pid))
+            .map(|row| {
+                let git = raw_process_name(row).is_some_and(|name| name.starts_with(b"git"));
+                (row.pid, git)
+            })
+            .collect(),
+    )
+}
+
+/// The kernel's short command name for an observed `member`, best effort, for
+/// display. A process chooses its own name, so nothing that could harm one may
+/// depend on it.
 fn process_name(member: &ProcessInfo) -> Option<String> {
     display_process_name(&raw_process_name(member)?)
 }
 
-/// Only the macOS refusal path names processes in production; Linux and
-/// Android read `comm` for the unit tests that exercise the refusal there.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn raw_process_name(member: &ProcessInfo) -> Option<Vec<u8>> {
     std::fs::read(format!("/proc/{}/comm", member.pid)).ok()
@@ -5118,7 +5146,7 @@ fn decide_after_cleanup(
 ) -> std::io::Result<SessionEnd> {
     decide_after_cleanup_reported(
         cleanup,
-        deadline,
+        &deadline.into(),
         deferred_error,
         completed,
         &mut print_teardown_failure,
@@ -5127,7 +5155,7 @@ fn decide_after_cleanup(
 
 fn decide_after_cleanup_reported(
     cleanup: std::io::Result<std::process::ExitStatus>,
-    deadline: Option<Instant>,
+    limit: &Limit,
     deferred_error: Option<std::io::Error>,
     completed: impl FnOnce(std::process::ExitStatus) -> SessionEnd,
     report: &mut dyn FnMut(&std::io::Error),
@@ -5143,7 +5171,7 @@ fn decide_after_cleanup_reported(
     if let Some(signal) = received_signal() {
         return Ok(SessionEnd::Interrupted(signal));
     }
-    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+    if limit.ended() {
         return Ok(SessionEnd::TimedOut);
     }
     if let Some(error) = deferred_error {
@@ -5162,6 +5190,46 @@ impl StopOutcome {
         match (self.status, self.tick_error) {
             (_, Some(error)) => Err(error),
             (status, None) => status,
+        }
+    }
+}
+
+/// When a supervised command is stopped.
+pub(crate) enum Limit {
+    Never,
+    At(Instant),
+    /// When it stands still.
+    Still(Stillness),
+}
+
+impl From<Option<Instant>> for Limit {
+    fn from(deadline: Option<Instant>) -> Self {
+        deadline.map_or(Limit::Never, Limit::At)
+    }
+}
+
+impl Limit {
+    /// Whether the running command `leader` has to be stopped now.
+    fn ends(&mut self, leader: u32) -> bool {
+        match self {
+            Limit::Still(stillness) => stillness.ends(leader),
+            _ => self.ended(),
+        }
+    }
+
+    /// Whether the command was over its limit, asked once it has ended.
+    fn ended(&self) -> bool {
+        match self {
+            Limit::Never => false,
+            Limit::At(deadline) => Instant::now() >= *deadline,
+            Limit::Still(stillness) => stillness.ended(),
+        }
+    }
+
+    /// Do not count `waited` against the command.
+    fn postpone(&mut self, waited: Duration) {
+        if let Limit::At(deadline) = self {
+            *deadline += waited;
         }
     }
 }
@@ -5203,7 +5271,7 @@ pub(crate) fn supervise_session_reported(
 ) -> std::io::Result<SessionEnd> {
     supervise_session_with_completion(
         command,
-        deadline,
+        deadline.into(),
         tick,
         || true,
         LingerPolicy::Strict,
@@ -5221,7 +5289,7 @@ pub(crate) fn supervise_session_detached(
 ) -> std::io::Result<SessionEnd> {
     supervise_session_with_completion(
         command,
-        deadline,
+        deadline.into(),
         tick,
         || true,
         LingerPolicy::Detach,
@@ -5231,7 +5299,7 @@ pub(crate) fn supervise_session_detached(
 
 fn supervise_session_with_completion(
     command: Command,
-    deadline: Option<Instant>,
+    mut limit: Limit,
     mut tick: impl FnMut(bool) -> std::io::Result<()>,
     mut completion_proven: impl FnMut() -> bool,
     linger: LingerPolicy,
@@ -5257,12 +5325,12 @@ fn supervise_session_with_completion(
                 report,
             ));
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        if limit.ends(child.child().id()) {
             let stopped = child.stop_with_tick_outcome(libc::SIGTERM, false, &mut || tick(false));
             let deferred_error = stopped.tick_error.or_else(|| tick(true).err());
             return decide_after_cleanup_reported(
                 stopped.status,
-                deadline,
+                &limit,
                 deferred_error,
                 |_| SessionEnd::TimedOut,
                 report,
@@ -5275,7 +5343,7 @@ fn supervise_session_with_completion(
             let _ = tick(true);
             return decide_after_cleanup_reported(
                 stopped.status,
-                deadline,
+                &limit,
                 Some(error),
                 |_| SessionEnd::CleanupIncomplete,
                 report,
@@ -5290,12 +5358,12 @@ fn supervise_session_with_completion(
                 report,
             ));
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        if limit.ends(child.child().id()) {
             let stopped = child.stop_with_tick_outcome(libc::SIGTERM, false, &mut || tick(false));
             let deferred_error = stopped.tick_error.or_else(|| tick(true).err());
             return decide_after_cleanup_reported(
                 stopped.status,
-                deadline,
+                &limit,
                 deferred_error,
                 |_| SessionEnd::TimedOut,
                 report,
@@ -5327,7 +5395,7 @@ fn supervise_session_with_completion(
                 while final_tick.is_ok()
                     && !completion_proven()
                     && received_signal().is_none()
-                    && deadline.is_none_or(|deadline| Instant::now() < deadline)
+                    && !limit.ended()
                     && Instant::now() < drain_deadline
                 {
                     std::thread::sleep(Duration::from_millis(1));
@@ -5349,24 +5417,23 @@ fn supervise_session_with_completion(
                     .or_else(|| trailing_tick.err());
                 // The command has ended in time, also if a program that has
                 // nothing to do with it held the end up.
-                let waited = child.lease.waited_for_others;
-                let deadline = deadline.map(|deadline| deadline + waited);
+                limit.postpone(child.lease.waited_for_others);
                 return decide_after_cleanup_reported(
                     stopped.status,
-                    deadline,
+                    &limit,
                     deferred_error,
                     SessionEnd::Exited,
                     report,
                 );
             }
-            Ok(false) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
+            Ok(false) if limit.ends(child.child().id()) => {
                 let stopped =
                     child.stop_with_tick_outcome(libc::SIGTERM, false, &mut || tick(false));
                 let final_tick = tick(true);
                 let deferred_error = stopped.tick_error.or_else(|| final_tick.err());
                 return decide_after_cleanup_reported(
                     stopped.status,
-                    deadline,
+                    &limit,
                     deferred_error,
                     |_| SessionEnd::TimedOut,
                     report,
@@ -5385,7 +5452,7 @@ fn supervise_session_with_completion(
                 let _ = tick(true);
                 return decide_after_cleanup_reported(
                     stopped.status,
-                    deadline,
+                    &limit,
                     Some(error),
                     |_| SessionEnd::CleanupIncomplete,
                     report,
@@ -5919,7 +5986,7 @@ pub(crate) fn run_session_status(command: Command, linger: LingerPolicy) -> i32 
 pub(crate) fn run_foreground_status(command: Command) -> i32 {
     session_end_status(supervise_child_with_policy(
         command,
-        None,
+        Limit::Never,
         |_| Ok(()),
         ForegroundLeasePolicy::TrustLeader,
     ))
@@ -5938,7 +6005,7 @@ pub(crate) fn run_foreground_status(command: Command) -> i32 {
 /// caller's. Forwarding is unbounded by design (the relay owns
 /// backpressure), so a whole-repo diff never trips a capture limit.
 pub(crate) fn run_foreground_forward_stdout(command: Command, out: &mut dyn std::io::Write) -> i32 {
-    run_foreground_forward(command, Forwarded::Stdout, out, None)
+    run_foreground_forward(command, Forwarded::Stdout, out, Limit::Never)
 }
 
 /// Preserve terminal detection for caller-visible Git output without letting
@@ -5968,13 +6035,13 @@ pub(crate) fn run_foreground_forward_stdout_terminal(
 /// keeps one ordered writer, so the caller's stream can start the
 /// diagnostic on a fresh line. Stdin and stdout stay the caller's,
 /// so prompts (which use the controlling terminal) keep working.
-/// Returns [`TIMED_OUT_STATUS`] for a child stopped at `deadline`.
+/// Returns [`TIMED_OUT_STATUS`] for a child stopped at its limit.
 pub(crate) fn run_foreground_forward_stderr(
     command: Command,
     err: &mut dyn std::io::Write,
-    deadline: Option<Instant>,
+    limit: Limit,
 ) -> i32 {
-    run_foreground_forward(command, Forwarded::Stderr, err, deadline)
+    run_foreground_forward(command, Forwarded::Stderr, err, limit)
 }
 
 /// [`run_foreground_forward_stderr`] for a child that may talk to the
@@ -5988,13 +6055,13 @@ pub(crate) fn run_foreground_forward_stderr(
 pub(crate) fn run_foreground_forward_stderr_terminal(
     command: Command,
     err: &mut dyn std::io::Write,
-    deadline: Option<Instant>,
+    limit: Limit,
 ) -> i32 {
     match forward_terminal() {
         Some((master, slave)) => {
-            run_foreground_forward_with(command, Forwarded::Stderr, err, deadline, master, slave)
+            run_foreground_forward_with(command, Forwarded::Stderr, err, limit, master, slave)
         }
-        None => run_foreground_forward(command, Forwarded::Stderr, err, deadline),
+        None => run_foreground_forward(command, Forwarded::Stderr, err, limit),
     }
 }
 
@@ -6065,7 +6132,7 @@ fn forward_terminal() -> Option<(ForwardReader, Stdio)> {
 /// Sharing that path exercises Termux's allocator in ordinary Linux tests;
 /// Bionic's `openpty` symbol would require API 23 at link time.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn terminal_pair() -> Option<(i32, i32)> {
+pub(crate) fn terminal_pair() -> Option<(i32, i32)> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _};
     // SAFETY: each successful descriptor is uniquely owned until transferred.
     unsafe {
@@ -6095,7 +6162,7 @@ fn terminal_pair() -> Option<(i32, i32)> {
 
 /// BSD platforms provide `openpty` at the supported deployment targets.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn terminal_pair() -> Option<(i32, i32)> {
+pub(crate) fn terminal_pair() -> Option<(i32, i32)> {
     let (mut master, mut slave) = (-1, -1);
     // SAFETY: openpty initializes both descriptors; optional pointers are null.
     let opened = unsafe {
@@ -6229,7 +6296,7 @@ fn run_foreground_forward(
     command: Command,
     forwarded: Forwarded,
     sink: &mut dyn std::io::Write,
-    deadline: Option<Instant>,
+    limit: Limit,
 ) -> i32 {
     let (reader, writer) = match SessionCapture::new() {
         Ok(pair) => pair,
@@ -6239,7 +6306,7 @@ fn run_foreground_forward(
         command,
         forwarded,
         sink,
-        deadline,
+        limit,
         ForwardReader::Socket(reader),
         writer,
     )
@@ -6251,7 +6318,7 @@ fn run_foreground_forward_with(
     mut command: Command,
     forwarded: Forwarded,
     sink: &mut dyn std::io::Write,
-    deadline: Option<Instant>,
+    limit: Limit,
     reader: ForwardReader,
     writer: Stdio,
 ) -> i32 {
@@ -6261,7 +6328,7 @@ fn run_foreground_forward_with(
     };
     session_end_status(supervise_child_with_policy(
         command,
-        deadline,
+        limit,
         forward_drained(reader, sink),
         ForegroundLeasePolicy::TrustLeader,
     ))
@@ -6273,16 +6340,19 @@ fn run_foreground_forward_with(
 pub(crate) fn run_session_forward_stderr(
     mut command: Command,
     err: &mut dyn std::io::Write,
-    deadline: Option<Instant>,
+    limit: Limit,
 ) -> i32 {
     let Ok((reader, writer)) = SessionCapture::new() else {
         return 127;
     };
     command.stderr(writer);
-    session_end_status(supervise_session_detached(
+    session_end_status(supervise_session_with_completion(
         command,
-        deadline,
+        limit,
         forward_drained(ForwardReader::Socket(reader), err),
+        || true,
+        LingerPolicy::Detach,
+        &mut print_teardown_failure,
     ))
 }
 
@@ -6428,7 +6498,18 @@ pub(crate) fn run_session_output_typed(
     limit: usize,
     linger: LingerPolicy,
 ) -> std::result::Result<Output, SessionOutputError> {
-    run_session_output_inner(command, deadline, limit, linger, None)
+    run_session_output_inner(command, deadline.into(), limit, linger, None)
+}
+
+/// [`run_session_output_typed`] for a command that talks to a remote: it is
+/// stopped when it stands still for `patience`.
+pub(crate) fn run_session_output_unless_still(
+    command: Command,
+    patience: Duration,
+    linger: LingerPolicy,
+) -> std::result::Result<Output, SessionOutputError> {
+    let still = Limit::Still(Stillness::new(patience, false));
+    run_session_output_inner(command, still, COMMAND_CAPTURE_LIMIT_BYTES, linger, None)
 }
 
 /// [`run_session_output_typed`] for speculative work the caller may stop
@@ -6443,12 +6524,12 @@ pub(crate) fn run_session_output_abandonable(
     linger: LingerPolicy,
     abandon: &std::sync::atomic::AtomicBool,
 ) -> std::result::Result<Output, SessionOutputError> {
-    run_session_output_inner(command, deadline, limit, linger, Some(abandon))
+    run_session_output_inner(command, deadline.into(), limit, linger, Some(abandon))
 }
 
 fn run_session_output_inner(
     mut command: Command,
-    deadline: Option<Instant>,
+    stop: Limit,
     limit: usize,
     linger: LingerPolicy,
     abandon: Option<&std::sync::atomic::AtomicBool>,
@@ -6467,7 +6548,7 @@ fn run_session_output_inner(
     let mut abandon_reported = false;
     let end = supervise_session_with_completion(
         command,
-        deadline,
+        stop,
         |final_pass| {
             // Report abandonment once, from a live tick. Teardown keeps
             // calling the tick to drain the capture pipes, and a writer
@@ -6769,7 +6850,12 @@ pub(crate) fn supervise_child(
     deadline: Option<Instant>,
     tick: impl FnMut(bool) -> std::io::Result<()>,
 ) -> std::io::Result<SessionEnd> {
-    supervise_child_with_policy(command, deadline, tick, ForegroundLeasePolicy::Strict)
+    supervise_child_with_policy(
+        command,
+        deadline.into(),
+        tick,
+        ForegroundLeasePolicy::Strict,
+    )
 }
 
 /// [`supervise_child`] with an explicit open-lease policy: the
@@ -6778,11 +6864,11 @@ pub(crate) fn supervise_child(
 /// [`ForegroundLeasePolicy::TrustLeader`].
 pub(crate) fn supervise_child_with_policy(
     command: Command,
-    deadline: Option<Instant>,
+    limit: Limit,
     tick: impl FnMut(bool) -> std::io::Result<()>,
     policy: ForegroundLeasePolicy,
 ) -> std::io::Result<SessionEnd> {
-    supervise_foreground(command, deadline, tick, policy, |error| {
+    supervise_foreground(command, limit, tick, policy, |error| {
         eprintln!("{TEARDOWN_FAILURE_PREFIX}: {error}");
     })
 }
@@ -6798,7 +6884,7 @@ pub(crate) fn supervise_child_reported(
 ) -> std::io::Result<SessionEnd> {
     supervise_foreground(
         command,
-        deadline,
+        deadline.into(),
         tick,
         ForegroundLeasePolicy::Strict,
         report,
@@ -6849,10 +6935,10 @@ fn end_descendants(leader: u32) {
     }
 }
 
-/// Stop a foreground child whose deadline has passed.
+/// Stop a foreground child that is over its limit.
 fn stop_at_deadline(
     child: &mut OwnedChild,
-    deadline: Option<Instant>,
+    limit: &Limit,
     tick: &mut dyn FnMut(bool) -> std::io::Result<()>,
     policy: ForegroundLeasePolicy,
     report: &mut dyn FnMut(&std::io::Error),
@@ -6872,7 +6958,7 @@ fn stop_at_deadline(
     let deferred_error = stopped.tick_error.or_else(|| tick(true).err());
     decide_after_cleanup_reported(
         stopped.status,
-        deadline,
+        limit,
         deferred_error,
         |_| SessionEnd::TimedOut,
         report,
@@ -6881,7 +6967,7 @@ fn stop_at_deadline(
 
 fn supervise_foreground(
     command: Command,
-    deadline: Option<Instant>,
+    mut limit: Limit,
     mut tick: impl FnMut(bool) -> std::io::Result<()>,
     policy: ForegroundLeasePolicy,
     mut report: impl FnMut(&std::io::Error),
@@ -6900,22 +6986,22 @@ fn supervise_foreground(
                 &mut report,
             ));
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return stop_at_deadline(&mut child, deadline, &mut tick, policy, &mut report);
+        if limit.ends(child.child().id()) {
+            return stop_at_deadline(&mut child, &limit, &mut tick, policy, &mut report);
         }
         match child.try_wait_with_tick(&mut tick) {
             Ok(Some(status)) => {
                 child.disarm();
                 return decide_after_cleanup_reported(
                     Ok(status),
-                    deadline,
+                    &limit,
                     tick(true).err(),
                     SessionEnd::Exited,
                     &mut report,
                 );
             }
-            Ok(None) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
-                return stop_at_deadline(&mut child, deadline, &mut tick, policy, &mut report);
+            Ok(None) if limit.ends(child.child().id()) => {
+                return stop_at_deadline(&mut child, &limit, &mut tick, policy, &mut report);
             }
             Ok(None) => {}
             Err(error) => {
@@ -6958,7 +7044,7 @@ fn supervise_foreground(
                 };
                 return decide_after_cleanup_reported(
                     cleanup,
-                    deadline,
+                    &limit,
                     deferred,
                     |_| SessionEnd::CleanupIncomplete,
                     &mut report,
@@ -6980,7 +7066,7 @@ fn supervise_foreground(
             let _ = tick(true);
             return decide_after_cleanup_reported(
                 stopped.status,
-                deadline,
+                &limit,
                 Some(error),
                 |_| SessionEnd::CleanupIncomplete,
                 &mut report,
@@ -6995,8 +7081,8 @@ fn supervise_foreground(
                 &mut report,
             ));
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return stop_at_deadline(&mut child, deadline, &mut tick, policy, &mut report);
+        if limit.ends(child.child().id()) {
+            return stop_at_deadline(&mut child, &limit, &mut tick, policy, &mut report);
         }
         reap_orphans();
         // One-millisecond exit polling, matching the session supervisor:
@@ -16472,7 +16558,7 @@ os._exit(0)
             .args(["-c", "printf 'first,' >&2; sleep 0.2; printf 'last' >&2"])
             .stdin(Stdio::null());
         let mut sink = Stalled(Vec::new());
-        let status = run_foreground_forward_stderr_terminal(command, &mut sink, None);
+        let status = run_foreground_forward_stderr_terminal(command, &mut sink, Limit::Never);
         assert_eq!(status, 0);
         assert_eq!(String::from_utf8_lossy(&sink.0), "first,last");
     }
@@ -16494,7 +16580,7 @@ os._exit(0)
             .stdin(Stdio::null());
         let mut sink = Vec::new();
         let started = Instant::now();
-        let status = run_foreground_forward_stderr_terminal(command, &mut sink, None);
+        let status = run_foreground_forward_stderr_terminal(command, &mut sink, Limit::Never);
         let elapsed = started.elapsed();
         let pid = read_pidfile(&holder);
         // An adopted zombie would still answer a signal.
@@ -16534,7 +16620,7 @@ os._exit(0)
         let mut failed_once = false;
         let result = supervise_child_with_policy(
             command,
-            None,
+            Limit::Never,
             |post_exit| {
                 if post_exit && !failed_once {
                     failed_once = true;
@@ -17528,7 +17614,7 @@ time.sleep(60)' "$1" </dev/null >/dev/null 2>&1 & until [[ -s $1 ]]; do sleep 0.
         let refusal = unpinned_survivor_error([escaped_member(12, 1)].iter());
         let ended = decide_after_cleanup_reported(
             Ok(std::process::ExitStatus::from_raw(0)),
-            None,
+            &Limit::Never,
             Some(refusal),
             |_| panic!("a deferred refusal must not complete"),
             &mut |_| panic!("a refusal is not a cleanup failure"),
@@ -17540,7 +17626,7 @@ time.sleep(60)' "$1" </dev/null >/dev/null 2>&1 & until [[ -s $1 ]]; do sleep 0.
         // Any other deferred error passes through untouched.
         let ended = decide_after_cleanup_reported(
             Ok(std::process::ExitStatus::from_raw(0)),
-            None,
+            &Limit::Never,
             Some(std::io::Error::other("drain failed")),
             |_| panic!("a deferred error must not complete"),
             &mut |_| panic!("a deferred error is not a cleanup failure"),

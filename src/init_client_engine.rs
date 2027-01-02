@@ -75,6 +75,7 @@ use crate::init_client_rollback as rollback;
 use crate::init_client_safe_path as safe_path;
 use crate::init_client_transaction as transaction;
 use crate::repos_base::Topology;
+use crate::repos_pull_support::{clone_timeout_notice, transfer_patience};
 use crate::temp;
 use crate::{persisted_identity, reserved, xdg};
 
@@ -1733,10 +1734,10 @@ fn git_clone(origin: &str, branch: &str, candidate: &Path) -> CloneReport {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    match crate::cleanup::run_session_output(
+    let patience = transfer_patience();
+    match crate::cleanup::run_session_output_unless_still(
         command,
-        None,
-        crate::cleanup::COMMAND_CAPTURE_LIMIT_BYTES,
+        patience,
         crate::cleanup::LingerPolicy::Strict,
     ) {
         Ok(output) if output.status.success() => CloneReport {
@@ -1747,6 +1748,11 @@ fn git_clone(origin: &str, branch: &str, candidate: &Path) -> CloneReport {
         Ok(output) => CloneReport {
             stdout: output.stdout,
             stderr: output.stderr,
+            cloned: false,
+        },
+        Err(crate::cleanup::SessionOutputError::TimedOut) => CloneReport {
+            stdout: Vec::new(),
+            stderr: format!("dot init: {}\n", clone_timeout_notice(patience)).into_bytes(),
             cloned: false,
         },
         Err(_) => CloneReport {
@@ -2184,5 +2190,28 @@ mod parent_hook_tests {
             assert!(ensure(p, r, tx, b"a/b/file").is_err());
             assert!(home.join("a").is_dir());
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_candidate_clone_that_stands_still_ends_and_says_so() {
+        use crate::repos_pull_support::tests::{StalledRemote, with_short_patience};
+
+        let stalled = StalledRemote::new("init-candidate");
+        let program = stalled.git_with_its_transport();
+        let candidate = stalled.work.join("candidate");
+        let report = identity::with_host_git(&program, || {
+            with_short_patience(|| git_clone("ssh://example.invalid/repo", "main", &candidate))
+        });
+        assert!(!report.cloned);
+        assert_eq!(
+            String::from_utf8(report.stderr).expect("UTF-8"),
+            "dot init: clone stopped: nothing arrived for 2 seconds\n"
+        );
+        stalled.assert_transport_ended();
     }
 }

@@ -4,6 +4,9 @@
 //! the worker-fleet accounting, and the upstream preparation. The conflict-backup orchestrator lives
 //! in [`crate::repos_pull_backup`].
 
+use crate::cleanup::Limit;
+use crate::stillness::Stillness;
+
 /// `_pull_conflicts_from_log`: list the untracked files a failed pull
 /// names after its "untracked working tree files would be overwritten
 /// by" marker, one per line.
@@ -260,31 +263,60 @@ impl std::io::Write for HeaderFirst<'_> {
     }
 }
 
-/// How long one fetch of an update may take. A remote that stops answering in
-/// the middle can keep Git waiting for ever, and the update lock with it, so
-/// every later update of the host would find it taken. That is far more than a
-/// dotfiles repository needs, and `dot fetch` has no limit.
+/// How long a transfer of an update may stand still. A remote that stops
+/// answering in the middle can keep Git waiting for ever, and the update lock
+/// with it, so every later update of the host would find it taken. One that
+/// gets on may take as long as it needs, and `dot fetch` has no limit.
 pub(crate) const FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// [`FETCH_LIMIT`], or what a test has set for its thread.
+pub(crate) fn transfer_patience() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(patience) = tests::PATIENCE.get() {
+        return patience;
+    }
+    FETCH_LIMIT
+}
 
 /// How a fetch ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FetchEnd {
     Done,
     Failed,
-    /// Stopped at its limit.
+    /// Stopped, because it stood still.
     TimedOut,
 }
 
-/// The line that says why a fetch was stopped after `limit`.
+/// The line that says why a fetch was stopped.
 pub(crate) fn fetch_timeout_notice(limit: std::time::Duration) -> String {
-    let limit = match limit.as_secs() {
-        seconds if seconds >= 60 && seconds % 60 == 0 => format!("{} minutes", seconds / 60),
-        seconds => format!("{seconds} seconds"),
-    };
-    format!("fetch stopped: the remote did not finish within {limit} ('dot fetch' has no limit)")
+    format!(
+        "fetch stopped: nothing arrived for {} ('dot fetch' has no limit)",
+        patience_text(limit)
+    )
 }
 
-/// Fetch `remote` under `prefix` for at most `limit`, without any output.
+/// The line that says why a first clone was stopped.
+pub(crate) fn clone_timeout_notice(limit: std::time::Duration) -> String {
+    timeout_notice("clone", limit)
+}
+
+/// The line that says why the Git command `name` was stopped.
+pub(crate) fn timeout_notice(name: &str, limit: std::time::Duration) -> String {
+    format!(
+        "{name} stopped: nothing arrived for {}",
+        patience_text(limit)
+    )
+}
+
+fn patience_text(limit: std::time::Duration) -> String {
+    match limit.as_secs() {
+        seconds if seconds >= 60 && seconds % 60 == 0 => format!("{} minutes", seconds / 60),
+        seconds => format!("{seconds} seconds"),
+    }
+}
+
+/// Fetch `remote` under `prefix` unless it stands still for `limit`, without any
+/// output.
 pub(crate) fn fetch_quietly(
     prefix: &[std::ffi::OsString],
     remote: &str,
@@ -306,9 +338,10 @@ fn fetch_in_session(
         .args(fetch_args(remote))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null());
-    let deadline = Some(std::time::Instant::now() + limit);
     fetch_end(crate::cleanup::run_session_forward_stderr(
-        cmd, sink, deadline,
+        cmd,
+        sink,
+        Limit::Still(Stillness::new(limit, false)),
     ))
 }
 
@@ -335,7 +368,8 @@ fn fetch_args(remote: &str) -> [&str; 4] {
 /// (an SSH security-key touch request) still prints it, through
 /// `warnings`. A failed diagnostic write never fails the fetch;
 /// `warnings` already remembers undelivered output for the exit status.
-/// A fetch stopped after `limit` says so there too. Without a controlling
+/// A fetch that stood still for `limit` is stopped and says so there too, but
+/// not while it asks the user. Without a controlling
 /// terminal nobody can be asked, so the fetch runs in its own session, which
 /// can be stopped as a whole.
 fn fetch(
@@ -383,14 +417,14 @@ fn fetch_in_foreground(
         .args(fetch_args(remote))
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit());
-    let deadline = Some(std::time::Instant::now() + limit);
+    let still = Limit::Still(Stillness::new(limit, true));
     // The pseudo-terminal's bytes reach stderr: only when stderr is the
     // terminal too, or terminal formatting would land in a log file.
     fetch_end(
         if terminal && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-            crate::cleanup::run_foreground_forward_stderr_terminal(cmd, sink, deadline)
+            crate::cleanup::run_foreground_forward_stderr_terminal(cmd, sink, still)
         } else {
-            crate::cleanup::run_foreground_forward_stderr(cmd, sink, deadline)
+            crate::cleanup::run_foreground_forward_stderr(cmd, sink, still)
         },
     )
 }
@@ -405,7 +439,7 @@ pub fn prepare_base_upstream(
     warnings: &mut dyn std::io::Write,
     terminal: bool,
 ) -> Result<String, u8> {
-    prepare_base_upstream_within(base, warnings, terminal, FETCH_LIMIT)
+    prepare_base_upstream_within(base, warnings, terminal, transfer_patience())
 }
 
 fn prepare_base_upstream_within(
@@ -421,7 +455,9 @@ fn prepare_base_upstream_within(
         return Err(2);
     }
     let tip = format!("{upstream}^{{commit}}");
-    rev_parse(&prefix, &["--verify", tip.as_str()]).ok_or(3u8)
+    let tip = rev_parse(&prefix, &["--verify", tip.as_str()]).ok_or(3u8)?;
+    bring_missing_files(&prefix, &tip, warnings, limit)?;
+    Ok(tip)
 }
 
 /// `_repo_prepare_overlay_upstream`: fetch one overlay's upstream
@@ -437,7 +473,7 @@ pub fn prepare_overlay_upstream(
     prefetch: Option<&crate::repos_prefetch::Prefetch>,
     warnings: &mut dyn std::io::Write,
 ) -> Result<String, u8> {
-    prepare_overlay_upstream_within(path, quiet_errors, prefetch, warnings, FETCH_LIMIT)
+    prepare_overlay_upstream_within(path, quiet_errors, prefetch, warnings, transfer_patience())
 }
 
 fn prepare_overlay_upstream_within(
@@ -470,7 +506,117 @@ fn prepare_overlay_upstream_within(
         return Err(2);
     }
     let tip = format!("{upstream}^{{commit}}");
-    rev_parse(&prefix, &["--verify", tip.as_str()]).ok_or(2u8)
+    let tip = rev_parse(&prefix, &["--verify", tip.as_str()]).ok_or(2u8)?;
+    bring_missing_files(&prefix, &tip, warnings, limit)?;
+    Ok(tip)
+}
+
+/// Complete the fetch of a partial clone: bring the files that an update to
+/// `tip` needs. Returns 2, like a stopped fetch, when that stands still for
+/// `limit`.
+fn bring_missing_files(
+    prefix: &[std::ffi::OsString],
+    tip: &str,
+    warnings: &mut dyn std::io::Write,
+    limit: std::time::Duration,
+) -> Result<(), u8> {
+    if missing_files_arrive(prefix, tip, limit) {
+        return Ok(());
+    }
+    let _ =
+        crate::progress_ui::IndentedLines::new(warnings).write_line(&fetch_timeout_notice(limit));
+    Err(2)
+}
+
+/// Let a partial clone fetch the files that an update to `tip` reads, and say
+/// whether that came to an end: false when nothing arrived for `limit`. Always
+/// true for another repository, which has them.
+///
+/// Such a clone fetches a file only when something reads it. Later steps would
+/// do so in the middle of their work, where they must not be stopped: a merge
+/// has by then deleted the files that the update removes. This only reads, so
+/// it can be stopped at any time. Any other failure is left to those steps.
+/// So is everything in a sparse checkout, where this would also bring the files
+/// that are not checked out.
+pub(crate) fn missing_files_arrive(
+    prefix: &[std::ffi::OsString],
+    tip: &str,
+    limit: std::time::Duration,
+) -> bool {
+    let sparse = || {
+        crate::repos_base::run_git(prefix, &["config", "--bool", "core.sparseCheckout"])
+            .is_some_and(|output| output.stdout.trim_ascii() == b"true")
+    };
+    if !is_partial_clone(prefix) || sparse() {
+        return true;
+    }
+    let both = format!("HEAD...{tip}");
+    let local = format!("{tip}...HEAD");
+    // Git fetches what a comparison needs in one go. This one also names the
+    // files of the common ancestor, which a rebase of local commits reads.
+    let files = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--shortstat",
+        &both,
+    ];
+    // Such a rebase also compares each local commit with each new one, and so
+    // reads versions in between. Without local commits this reads nothing.
+    let versions = [
+        "rev-list",
+        "--count",
+        "--cherry-pick",
+        "--right-only",
+        &local,
+    ];
+    [files, versions].iter().all(|args| {
+        let mut cmd = crate::init_client_identity::host_git_command();
+        cmd.args(prefix)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null());
+        let end = fetch_end(crate::cleanup::run_session_forward_stderr(
+            cmd,
+            &mut std::io::sink(),
+            Limit::Still(Stillness::new(limit, false)),
+        ));
+        end != FetchEnd::TimedOut
+    })
+}
+
+/// Whether the repository under `prefix` fetches files only when they are read.
+///
+/// Every update asks, and hardly any repository is one, so this reads the
+/// settings that Git writes for it instead of starting Git.
+pub(crate) fn is_partial_clone(prefix: &[std::ffi::OsString]) -> bool {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+    let git_dir = prefix.iter().find_map(|word| {
+        let dir = word.as_bytes().strip_prefix(b"--git-dir=")?;
+        Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(
+            dir.to_vec(),
+        )))
+    });
+    let work_tree = || {
+        let at = prefix.iter().position(|word| word == "-C")?;
+        Some(std::path::Path::new(prefix.get(at + 1)?).join(".git"))
+    };
+    let Some(git_dir) = git_dir.or_else(work_tree) else {
+        return false;
+    };
+    if !git_dir.is_dir() {
+        // A linked work tree keeps them elsewhere.
+        let settings = r"^(extensions\.partialclone|remote\..*\.promisor)$";
+        return crate::repos_base::run_git(prefix, &["config", "--get-regexp", settings])
+            .is_some_and(|output| output.status.success());
+    }
+    std::fs::read_to_string(git_dir.join("config")).is_ok_and(|settings| {
+        settings.lines().any(|line| {
+            let line = line.trim_start().to_ascii_lowercase();
+            line.starts_with("promisor") || line.starts_with("partialclone")
+        })
+    })
 }
 
 /// A shell command as a next step spells it: in single quotes (`run 'dot
@@ -651,7 +797,20 @@ pub(crate) mod tests {
     use std::ffi::OsString;
     use std::time::{Duration, Instant};
 
-    const LIMIT: Duration = Duration::from_secs(2);
+    pub(crate) const LIMIT: Duration = Duration::from_secs(2);
+
+    thread_local! {
+        pub(super) static PATIENCE: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Run `work` with [`LIMIT`] in place of [`FETCH_LIMIT`] on this thread.
+    pub(crate) fn with_short_patience<T>(work: impl FnOnce() -> T) -> T {
+        PATIENCE.set(Some(LIMIT));
+        let result = work();
+        PATIENCE.set(None);
+        result
+    }
 
     /// A checkout whose remote accepts the connection and then says nothing.
     pub(crate) struct StalledRemote {
@@ -673,7 +832,7 @@ pub(crate) mod tests {
             std::fs::write(
                 &script,
                 format!(
-                    "echo $$ >'{}.new' && mv '{0}.new' '{0}'\n{wait}\n",
+                    "echo $$ >'{}.new' && mv '{0}.new' '{0}'\necho one >>'{0}s'\n{wait}\n",
                     pid.display()
                 ),
             )
@@ -717,6 +876,24 @@ pub(crate) mod tests {
             vec!["-C".into(), self.work.clone().into()]
         }
 
+        /// A stand-in for Git that reaches this remote without a repository.
+        pub(crate) fn git_with_its_transport(&self) -> std::path::PathBuf {
+            let program = self.root.path().join("git");
+            let script = format!(
+                "#!/bin/sh\nexec '{}' -c ssh.variant=ssh -c core.sshCommand=\"/bin/sh '{}'\" \"$@\"\n",
+                dot_test_support::real_tool("git").display(),
+                self.root.path().join("ssh").display()
+            );
+            dot_test_support::publish_fixture_script(&program, &script).expect("git");
+            program
+        }
+
+        /// How often something has connected to it.
+        pub(crate) fn connections(&self) -> usize {
+            std::fs::read_to_string(self.root.path().join("pids"))
+                .map_or(0, |log| log.lines().count())
+        }
+
         /// The connection must not outlive the fetch that was stopped.
         pub(crate) fn assert_transport_ended(&self) {
             self.assert_ended("pid");
@@ -746,7 +923,8 @@ pub(crate) mod tests {
         }
     }
 
-    const NOTICE: &str = "    fetch stopped: the remote did not finish within 2 seconds ('dot fetch' has no limit)\n";
+    const NOTICE: &str =
+        "    fetch stopped: nothing arrived for 2 seconds ('dot fetch' has no limit)\n";
 
     #[test]
     fn a_stalled_base_fetch_ends_and_says_so() {
@@ -831,6 +1009,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_question_on_the_terminal_keeps_a_fetch() {
+        use std::os::fd::{FromRawFd as _, OwnedFd};
+        use std::os::unix::process::CommandExt as _;
+
+        const MARK: &str = "DOT_TEST_QUESTION_ON_A_TERMINAL";
+        if std::env::var_os(MARK).is_none() {
+            // Again, alone, in a session of its own with a terminal.
+            let (master, slave) = crate::cleanup::terminal_pair().expect("a terminal");
+            // SAFETY: both were just opened and belong to nobody else.
+            let (_master, slave) =
+                unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+            let test = "repos_pull_support::tests::a_question_on_the_terminal_keeps_a_fetch";
+            let mut command = std::process::Command::new(std::env::current_exe().expect("itself"));
+            command
+                .args(["--exact", test, "--nocapture", "--test-threads=1"])
+                .env(MARK, "1")
+                .stdin(slave);
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let output = command.output().expect("the test again");
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let asking = "exec 9</dev/tty\nsleep 5\nexec 9<&-\nexit 7";
+        let asked = StalledRemote::with_transport("asking-foreground", asking);
+        let started = Instant::now();
+        assert_eq!(
+            fetch_in_foreground(&asked.prefix(), "origin", &mut Vec::new(), false, LIMIT),
+            FetchEnd::Failed,
+            "ended after {:?} during a question",
+            started.elapsed()
+        );
+        assert!(started.elapsed() >= Duration::from_secs(5));
+    }
+
+    #[test]
     fn what_the_remote_said_stays_before_the_notice() {
         let stalled = StalledRemote::with_transport(
             "stalled-banner",
@@ -847,9 +1068,236 @@ pub(crate) mod tests {
         );
     }
 
+    /// Shell code for the stand-in for `ssh`: it runs what Git asks for, and
+    /// hands on `bytes` of the answer at a time, with a pause after each.
+    fn slow_transport(bytes: u32) -> String {
+        format!(
+            "for command; do :; done\n\
+             sh -c \"$command\" | while count=$(dd bs={bytes} count=1 2>/dev/null | tee /dev/fd/3 | wc -c)\n\
+             [ \"$count\" -gt 0 ]; do sleep 0.2; done 3>&1"
+        )
+    }
+
+    /// Text that does not get smaller when Git packs it.
+    fn noise(bytes: usize) -> String {
+        let mut state = 1u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            char::from(b' ' + (state >> 24) as u8 % 90)
+        };
+        (0..bytes).map(|_| next()).collect()
+    }
+
+    fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+        let output = dot_test_support::git()
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn a_slow_fetch_takes_longer_than_the_limit_and_finishes() {
+        let slow = StalledRemote::with_transport("slow-fetch", &slow_transport(60_000));
+        let source = slow.root.path().join("source");
+        git_in(slow.root.path(), &["clone", "--quiet", "work", "source"]);
+        // One file in a small fetch: Git shows nothing of it on the disk before
+        // it is complete, and not every system tells of a smaller one.
+        std::fs::write(source.join("tracked"), noise(800_000)).expect("a large file");
+        git_in(&source, &["commit", "--quiet", "-am", "large"]);
+        let url = format!("ssh://example.invalid{}", source.display());
+        git_in(&slow.work, &["remote", "set-url", "origin", &url]);
+        let started = Instant::now();
+        let end = fetch_quietly(&slow.prefix(), "origin", LIMIT);
+        assert_eq!(end, FetchEnd::Done);
+        assert!(started.elapsed() > LIMIT, "too fast to prove anything");
+        assert_eq!(
+            git_in(&slow.work, &["rev-parse", "origin/main"]),
+            git_in(&source, &["rev-parse", "main"])
+        );
+    }
+
+    /// A partial clone with a fetched update whose files are still missing.
+    /// From here on its remote is silent.
+    pub(crate) fn partial_clone(label: &str) -> (StalledRemote, std::path::PathBuf, String) {
+        let stalled = StalledRemote::new(label);
+        let source = &stalled.work;
+        for setting in ["uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"] {
+            git_in(source, &["config", setting, "true"]);
+        }
+        let url = format!("file://{}", source.display());
+        let args = ["clone", "--quiet", "--filter=blob:none", &url, "partial"];
+        git_in(stalled.root.path(), &args);
+        let partial = stalled.root.path().join("partial");
+        std::fs::write(source.join("tracked"), "two\n").expect("a change");
+        git_in(source, &["commit", "--quiet", "-am", "two"]);
+        git_in(&partial, &["fetch", "--quiet"]);
+        let silent = git_in(source, &["config", "core.sshCommand"]);
+        git_in(&partial, &["config", "core.sshCommand", &silent]);
+        git_in(&partial, &["config", "ssh.variant", "ssh"]);
+        let tip = git_in(&partial, &["rev-parse", "origin/main"]);
+        (stalled, partial, tip)
+    }
+
+    fn missing_files(partial: &std::path::Path) -> usize {
+        let args = ["rev-list", "--objects", "--missing=print", "origin/main"];
+        git_in(partial, &args)
+            .lines()
+            .filter(|line| line.starts_with('?'))
+            .count()
+    }
+
+    #[test]
+    fn the_missing_files_of_a_partial_clone_come_with_the_fetch() {
+        let (_stalled, partial, tip) = partial_clone("partial-complete");
+        let prefix = ["-C".into(), partial.clone().into_os_string()];
+        assert_eq!(missing_files(&partial), 1);
+        let mut warnings = Vec::new();
+        let end = bring_missing_files(&prefix, &tip, &mut warnings, LIMIT);
+        assert_eq!(end, Ok(()));
+        assert_eq!(missing_files(&partial), 0);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn a_partial_clone_with_local_commits_gets_the_versions_in_between() {
+        let (stalled, partial, _) = partial_clone("partial-local");
+        std::fs::write(partial.join("tracked"), "mine\n").expect("a local change");
+        git_in(&partial, &["commit", "--quiet", "-am", "mine"]);
+        for version in ["three\n", "four\n"] {
+            std::fs::write(stalled.work.join("tracked"), version).expect("a change");
+            git_in(&stalled.work, &["commit", "--quiet", "-am", "more"]);
+        }
+        git_in(&partial, &["fetch", "--quiet"]);
+        let tip = git_in(&partial, &["rev-parse", "origin/main"]);
+        let prefix = ["-C".into(), partial.clone().into_os_string()];
+        assert_eq!(missing_files(&partial), 3);
+        assert!(missing_files_arrive(&prefix, &tip, LIMIT));
+        assert_eq!(missing_files(&partial), 0);
+    }
+
+    #[test]
+    fn a_remote_that_keeps_back_missing_files_stops_the_update_before_it_begins() {
+        let (stalled, partial, tip) = partial_clone("partial-stalled");
+        let url = "ssh://example.invalid/repo";
+        git_in(&partial, &["remote", "set-url", "origin", url]);
+        let prefix = ["-C".into(), partial.clone().into_os_string()];
+        let mut warnings = Vec::new();
+        let end = bring_missing_files(&prefix, &tip, &mut warnings, LIMIT);
+        assert_eq!(end, Err(2));
+        assert_eq!(String::from_utf8(warnings).expect("UTF-8"), NOTICE);
+        stalled.assert_transport_ended();
+        assert_eq!(git_in(&partial, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn stopped_updates_are_no_failed_rebases_and_the_next_one_goes_through() {
+        let (_stalled, partial, _) = partial_clone("partial-again");
+        std::fs::write(partial.join("mine"), "mine\n").expect("a local file");
+        git_in(&partial, &["add", "mine"]);
+        git_in(&partial, &["commit", "--quiet", "-m", "mine"]);
+        let url = git_in(&partial, &["remote", "get-url", "origin"]);
+        let prepare =
+            || prepare_overlay_upstream_within(&partial, false, None, &mut Vec::new(), LIMIT);
+        let silent = "ssh://example.invalid/repo";
+        git_in(&partial, &["remote", "set-url", "origin", silent]);
+        for _ in 0..2 {
+            assert_eq!(prepare(), Err(2));
+        }
+        // After two failed rebases dot would no longer try.
+        assert!(!partial.join(".git/dot-rebase-failed").exists());
+        git_in(&partial, &["remote", "set-url", "origin", &url]);
+        let tip = prepare().expect("the line is back");
+        git_in(&partial, &["remote", "set-url", "origin", silent]);
+        git_in(&partial, &["rebase", "--quiet", &tip]);
+        assert_eq!(git_in(&partial, &["status", "--porcelain"]), "");
+    }
+
+    /// Let the remote of a partial clone answer the next connection, which is
+    /// the fetch, and no other.
+    pub(crate) fn answer_once(stalled: &StalledRemote, partial: &std::path::Path) {
+        let root = stalled.root.path().display();
+        let once = stalled.root.path().join("once");
+        std::fs::write(
+            &once,
+            format!(
+                "[ -e '{root}/asked' ] && exec /bin/sh '{root}/ssh' \"$@\"\n\
+                 : >'{root}/asked'\n\
+                 for command; do :; done\n\
+                 exec sh -c \"$command\"\n"
+            ),
+        )
+        .expect("stand-in for ssh");
+        let ssh = format!("/bin/sh '{}'", once.display());
+        git_in(partial, &["config", "core.sshCommand", &ssh]);
+        let url = format!("ssh://example.invalid{}", stalled.work.display());
+        git_in(partial, &["remote", "set-url", "origin", &url]);
+    }
+
+    #[test]
+    fn base_and_overlay_wait_for_missing_files_only_so_long() {
+        let base = |partial: &std::path::Path, warnings: &mut Vec<u8>| {
+            let base = crate::repos_base::Base {
+                topology: crate::repos_base::Topology::Ordinary,
+                client_git_dir: String::new(),
+                home: partial.to_string_lossy().into_owned(),
+            };
+            prepare_base_upstream(&base, warnings, false)
+        };
+        let overlay = |partial: &std::path::Path, warnings: &mut Vec<u8>| {
+            prepare_overlay_upstream(partial, true, None, warnings)
+        };
+        type Prepare<'a> = &'a dyn Fn(&std::path::Path, &mut Vec<u8>) -> Result<String, u8>;
+        for (label, prepare) in [
+            ("partial-base", &base as Prepare<'_>),
+            ("partial-overlay", &overlay as Prepare<'_>),
+        ] {
+            let (stalled, partial, tip) = partial_clone(label);
+            answer_once(&stalled, &partial);
+            let mut warnings = Vec::new();
+            let end = with_short_patience(|| prepare(&partial, &mut warnings));
+            assert_eq!(end, Err(2), "{label}");
+            assert_eq!(String::from_utf8(warnings).expect("UTF-8"), NOTICE);
+            assert_eq!(stalled.connections(), 1, "{label}");
+
+            let url = format!("file://{}", stalled.work.display());
+            git_in(&partial, &["remote", "set-url", "origin", &url]);
+            assert_eq!(prepare(&partial, &mut Vec::new()), Ok(tip), "{label}");
+            assert_eq!(missing_files(&partial), 0, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_sparse_checkout_does_not_get_files_that_it_leaves_out() {
+        let (_stalled, partial, tip) = partial_clone("partial-sparse");
+        let sparse = ["sparse-checkout", "set", "--no-cone", "/other"];
+        git_in(&partial, &sparse);
+        let prefix = ["-C".into(), partial.clone().into_os_string()];
+        assert!(missing_files_arrive(&prefix, &tip, LIMIT));
+        assert_eq!(missing_files(&partial), 1);
+    }
+
+    #[test]
+    fn only_a_partial_clone_counts_as_one() {
+        let (stalled, partial, _) = partial_clone("partial-known");
+        git_in(&partial, &["worktree", "add", "--quiet", "../linked"]);
+        let is_partial = |dir: &std::path::Path| {
+            is_partial_clone(&["-C".into(), dir.to_path_buf().into_os_string()])
+        };
+        assert!(is_partial(&partial));
+        assert!(is_partial(&stalled.root.path().join("linked")));
+        assert!(!is_partial(&stalled.work));
+        let git_dir = format!("--git-dir={}", partial.join(".git").display());
+        assert!(is_partial_clone(&[git_dir.into(), "--work-tree=/".into()]));
+    }
+
     #[test]
     fn the_limit_reads_in_minutes() {
-        assert!(fetch_timeout_notice(FETCH_LIMIT).contains("within 10 minutes ("));
-        assert!(fetch_timeout_notice(Duration::from_secs(90)).contains("within 90 seconds ("));
+        assert!(fetch_timeout_notice(FETCH_LIMIT).contains("for 10 minutes ("));
+        assert!(fetch_timeout_notice(Duration::from_secs(90)).contains("for 90 seconds ("));
     }
 }
