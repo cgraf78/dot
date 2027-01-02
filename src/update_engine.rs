@@ -1493,7 +1493,7 @@ fn pull_overlays_only(
     );
     // Every overlay pull of a converge phase passes through here, so this
     // is the one place that names the repositories that failed.
-    for name in outcome.failed_names() {
+    for name in outcome.failed_names().chain(outcome.stuck_names()) {
         inputs.fail_pull(
             name,
             outcome.reason(name).map(|reason| reason.text.as_str()),

@@ -187,7 +187,7 @@ fn upstream_preparation_covers_success_and_failure_classes() {
         Ok(expected.clone())
     );
     assert_eq!(
-        prepare_overlay_upstream(&pushed, true, None, &mut diagnostics),
+        prepare_overlay_upstream(&pushed, Some(&mut Vec::new()), None, &mut diagnostics),
         Ok(expected)
     );
     assert_eq!(String::from_utf8_lossy(&diagnostics), "");
@@ -203,7 +203,7 @@ fn upstream_preparation_covers_success_and_failure_classes() {
         Err(1)
     );
     assert_eq!(
-        prepare_overlay_upstream(&lonely, true, None, &mut diagnostics),
+        prepare_overlay_upstream(&lonely, Some(&mut Vec::new()), None, &mut diagnostics),
         Err(1)
     );
     git(
@@ -228,14 +228,18 @@ fn upstream_preparation_covers_success_and_failure_classes() {
             .all(|line| line.is_empty() || line.starts_with("    ")),
         "{fetch_output:?}"
     );
-    // Optional overlays keep their failed fetch quiet.
+    // Optional overlays keep their failed fetch quiet, and only the record gets
+    // what Git said.
+    let mut unsaid = Vec::new();
     assert_eq!(
-        prepare_overlay_upstream(&lonely, true, None, &mut diagnostics),
+        prepare_overlay_upstream(&lonely, Some(&mut unsaid), None, &mut diagnostics),
         Err(2)
     );
     assert_eq!(String::from_utf8_lossy(&diagnostics), "");
+    let unsaid = String::from_utf8(unsaid).expect("UTF-8");
+    assert!(unsaid.contains("fatal:"), "{unsaid:?}");
     assert_eq!(
-        prepare_overlay_upstream(&lonely, false, None, &mut diagnostics),
+        prepare_overlay_upstream(&lonely, None, None, &mut diagnostics),
         Err(2)
     );
     let overlay_output = String::from_utf8(diagnostics.clone()).expect("UTF-8");

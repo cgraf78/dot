@@ -3052,8 +3052,8 @@ fn frozen_rebase_record(
         return None;
     }
     Some(if optional {
-        // An optional overlay's frozen pull leaves it empty for that run
-        // without failing the update.
+        // An optional overlay's frozen pull only degrades the update, and the
+        // rest of the client goes on.
         Record::warn(
             message(upstream),
             Some("dot update skips this optional overlay until you rebase by hand".to_string()),

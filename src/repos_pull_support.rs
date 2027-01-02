@@ -180,7 +180,7 @@ pub fn record_status(name: &str, status: &str, tally: &mut PullTally) -> Option<
             tally.changed_items.push_str(name);
             tally.changed_items.push_str(" dotfiles cloned\n");
         }
-        "skipped" | "lost-upstream" | "local-edits" => tally.skipped += 1,
+        "skipped" | "lost-upstream" | "local-edits" | "stuck" => tally.skipped += 1,
         "current" => tally.current += 1,
         _ => {}
     }
@@ -463,22 +463,22 @@ fn prepare_base_upstream_within(
 /// `_repo_prepare_overlay_upstream`: fetch one overlay's upstream
 /// remote and resolve the fetched tip. Same shape as
 /// [`prepare_base_upstream`], except an unresolvable tip is also a 2
-/// and fetch diagnostics stay quiet when `quiet_errors` holds (otherwise
-/// they go to `warnings`). That one was stopped at its limit is said either
+/// and fetch diagnostics go to `unsaid`, for the record alone, when there is one
+/// (otherwise to `warnings`). That one was stopped at its limit is said either
 /// way: it kept every other repository waiting. The fetch is skipped when `prefetch` holds a
 /// probe proving it would change nothing.
 pub fn prepare_overlay_upstream(
     path: &std::path::Path,
-    quiet_errors: bool,
+    unsaid: Option<&mut Vec<u8>>,
     prefetch: Option<&crate::repos_prefetch::Prefetch>,
     warnings: &mut dyn std::io::Write,
 ) -> Result<String, u8> {
-    prepare_overlay_upstream_within(path, quiet_errors, prefetch, warnings, transfer_patience())
+    prepare_overlay_upstream_within(path, unsaid, prefetch, warnings, transfer_patience())
 }
 
 fn prepare_overlay_upstream_within(
     path: &std::path::Path,
-    quiet_errors: bool,
+    unsaid: Option<&mut Vec<u8>>,
     prefetch: Option<&crate::repos_prefetch::Prefetch>,
     warnings: &mut dyn std::io::Write,
     limit: std::time::Duration,
@@ -490,8 +490,8 @@ fn prepare_overlay_upstream_within(
     // would change nothing; see `crate::repos_prefetch`.
     let fetched = if prefetch.is_some_and(|probes| probes.take_proof(path, &upstream)) {
         true
-    } else if quiet_errors {
-        let end = fetch_quietly(&prefix, remote, limit);
+    } else if let Some(unsaid) = unsaid {
+        let end = fetch_in_session(&prefix, remote, unsaid, limit);
         if end == FetchEnd::TimedOut {
             let _ = crate::progress_ui::IndentedLines::new(warnings)
                 .write_line(&fetch_timeout_notice(limit));
@@ -953,7 +953,7 @@ pub(crate) mod tests {
             assert_eq!(
                 prepare_overlay_upstream_within(
                     &stalled.work,
-                    optional,
+                    optional.then_some(&mut Vec::new()),
                     None,
                     &mut warnings,
                     LIMIT
@@ -1202,7 +1202,7 @@ pub(crate) mod tests {
         git_in(&partial, &["commit", "--quiet", "-m", "mine"]);
         let url = git_in(&partial, &["remote", "get-url", "origin"]);
         let prepare =
-            || prepare_overlay_upstream_within(&partial, false, None, &mut Vec::new(), LIMIT);
+            || prepare_overlay_upstream_within(&partial, None, None, &mut Vec::new(), LIMIT);
         let silent = "ssh://example.invalid/repo";
         git_in(&partial, &["remote", "set-url", "origin", silent]);
         for _ in 0..2 {
@@ -1249,7 +1249,7 @@ pub(crate) mod tests {
             prepare_base_upstream(&base, warnings, false)
         };
         let overlay = |partial: &std::path::Path, warnings: &mut Vec<u8>| {
-            prepare_overlay_upstream(partial, true, None, warnings)
+            prepare_overlay_upstream(partial, Some(&mut Vec::new()), None, warnings)
         };
         type Prepare<'a> = &'a dyn Fn(&std::path::Path, &mut Vec<u8>) -> Result<String, u8>;
         for (label, prepare) in [

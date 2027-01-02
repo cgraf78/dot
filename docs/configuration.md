@@ -345,6 +345,11 @@ repos:dotfiles`. The branch may be gone on the remote, or its local copy here;
 the warning names the step that helps. Cron prints it once a day. A
 branch without a configured upstream is skipped by choice and degrades nothing.
 
+A run that could not pull an `optional=true` overlay with links here is degraded
+in the same way, with the cause: `1790000000 degraded update repos:extra (GitHub
+can't be reached: Could not resolve host: github.com)`. Cron prints it once a day,
+when it has lasted for two hours, and never while the remote cannot be reached.
+
 Dot never merges an update into a tracked file that you are editing, and never
 stashes your edits. A repository with uncommitted edits is not pulled if the
 update changes one of the edited files, or if it also has commits that cannot be
@@ -475,7 +480,7 @@ Dot records one, a hand-updated host still reads unknown.
 - a rebase `dot update` froze after it conflicted (the same HEAD, on a
   branch with an upstream, is recorded in the repository's
   `dot-rebase-failed` marker) fails until it is rebased by hand; for an
-  optional overlay it warns.
+  optional overlay, where it only degrades the update, it warns.
 
 ## Overlay profiles
 
