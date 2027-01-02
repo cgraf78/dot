@@ -21,8 +21,8 @@ use crate::repos_config::{has_upstream, origin_matches};
 use crate::repos_overlays::{DestinationInputs, QuarantineInputs};
 use crate::repos_pull::{
     CANDIDATE, FOLDERS, IndexCheck, LOCAL_GENERATION, MOVED, NO_FETCH, NO_UPSTREAM, NOT_NORMALIZED,
-    PullRepoInputs, REPEATED, RebaseGuard, StrandedHead, UNABORTED, check_index, pull_repo,
-    repeated_failure, stranded_head, unaborted,
+    PullRepoInputs, REPEATED, RebaseGuard, StrandedHead, UNABORTED, absolute_git_dir, check_index,
+    ended_while_writing, pull_repo, repeated_failure, stranded_head, throttled, unaborted,
 };
 use crate::repos_pull_clone::{CloneEnd, CloneOverlayInputs, clone_overlay_staged};
 use crate::repos_pull_edits::{LocalEdits, settle_interrupted};
@@ -429,22 +429,33 @@ pub fn pull_overlay(
         return failed(Reason::new("its origin is not the configured one"), next);
     }
 
-    // A checkout without `@{u}`: dot's own interrupted rebase is
+    // A checkout without `@{u}`, or with files half written: dot's own
+    // interrupted rebase is
     // healed and pulled; its own rebase that survives `--abort` fails
     // even for optional overlays (mid-rebase files are live and would
     // be linked); the user's session or a detached HEAD warns and
     // skips, optional or not, without failing the update.
-    let mut upstream_ok = has_upstream(&prefix);
+    let mut upstream_ok = has_upstream(&prefix) && !ended_while_writing(&prefix);
     if !upstream_ok {
         if let Some(stranded) = stranded_head(&prefix) {
             let lost = stranded.kind == StrandedHead::LostUpstream;
-            if stranded.warn_now(quiet) {
+            let own = stranded.fails();
+            let tell = if own && quiet {
+                // It stops the whole update until somebody acts, so cron says
+                // it once a day.
+                let day = crate::update_engine::now_secs() / 86_400;
+                let dir = absolute_git_dir(&prefix);
+                throttled(dir.as_deref(), &format!("Unaborted {day}\n"), quiet)
+            } else {
+                stranded.warn_now(quiet)
+            };
+            if tell {
                 live = warn_row(
                     inputs,
                     quiet,
                     // Cron hides every row, and nothing else tells that this
                     // checkout no longer follows anything.
-                    counted && !(quiet && lost),
+                    counted && !(quiet && (lost || own)),
                     live,
                     &format!("{name} overlay {}", stranded.describe(&prefix)),
                     out,

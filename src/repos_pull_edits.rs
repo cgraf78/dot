@@ -450,7 +450,7 @@ pub(crate) fn replaced_dir<'a>(root: &Path, path: &'a [u8]) -> Option<&'a [u8]> 
     })
 }
 
-fn work_tree(prefix: &[OsString]) -> Option<PathBuf> {
+pub(crate) fn work_tree(prefix: &[OsString]) -> Option<PathBuf> {
     let output = run_git(prefix, &["rev-parse", "--show-toplevel"])
         .filter(|output| output.status.success())?;
     let root = output.stdout.strip_suffix(b"\n")?;

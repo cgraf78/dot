@@ -166,6 +166,25 @@ fn resolve_one(
     if !is_dirty(prefix) {
         return true;
     }
+    // Files that an update was still writing when it was ended are no edits. Left
+    // to the comparison below, a file that Git had only deleted would stop every
+    // scheduled update.
+    if crate::repos_pull::ended_while_writing(prefix) {
+        let healed = crate::repos_pull::heal_ended_write(prefix);
+        let what = if healed {
+            "an update was ended while it wrote files; it starts again".to_string()
+        } else {
+            crate::repos_pull::unaborted(prefix)
+        };
+        let _ = writeln!(warnings, "  warning: {worktree}: {what}");
+        if !healed {
+            return false;
+        }
+        // An edit beside a commit made since is still there.
+        if !is_dirty(prefix) {
+            return true;
+        }
+    }
     let upstream = configured_upstream(prefix).unwrap_or_default();
     if !upstream.is_empty() {
         let remote = upstream.split('/').next().unwrap_or("");

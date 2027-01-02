@@ -2275,6 +2275,125 @@ fn an_edit_that_blocks_an_overlay_is_kept_and_named_until_it_is_gone() {
     assert_eq!(read(), "news\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_cron_update_finishes_what_an_ended_one_was_writing() {
+    // A base with half of the new files said `skip dirty` from then on. An
+    // overlay, optional or not, said `ok` and got no more updates.
+    for (path, optional) in [
+        (None, ""),
+        (Some("work"), ""),
+        (Some("work"), "optional=true\n"),
+    ] {
+        let scope = TempDir::new("cli-ended-origin").expect("origin scope");
+        let (overlay, overlay_seed, _) = seed_bare_origin(scope.path(), "work");
+        std::fs::create_dir_all(overlay_seed.join("home")).expect("overlay home");
+        for file in ["a", "b", "c"] {
+            seed_advance(&overlay_seed, &format!("home/{file}"), b"old\n");
+        }
+        let conf = format!("url=file://{}\n{optional}", overlay.display());
+        let (base, home, state) = client_pulling(
+            "cli-ended",
+            &[
+                ("share/a", b"old\n"),
+                ("share/b", b"old\n"),
+                ("share/c", b"old\n"),
+                (".config/dot/overlays.d/10-work.conf", conf.as_bytes()),
+            ],
+        );
+        let (code, stderr, outcome) = cron_update(&home, &state);
+        assert_eq!((code, outcome.as_str()), (Some(0), "ok update"), "{stderr}");
+        let (seed, git_dir, root, folder) = match path {
+            None => (
+                base.path().join("dotfiles-seed"),
+                home.path().join(".dotfiles"),
+                home.path().to_path_buf(),
+                "share",
+            ),
+            Some(_) => (
+                overlay_seed,
+                home.path().join(".dotfiles-work/.git"),
+                home.path().join(".dotfiles-work"),
+                "home",
+            ),
+        };
+        for file in ["a", "b", "c"] {
+            seed_advance(&seed, &format!("{folder}/{file}"), b"new\n");
+        }
+
+        // Git is ended by the filter of `b`, and dot by the test.
+        write(
+            &git_dir.join("info/attributes"),
+            &format!("{folder}/b filter=stop\n"),
+        );
+        let git = |args: &[&str]| {
+            fixture_git()
+                .arg("--git-dir")
+                .arg(&git_dir)
+                .arg("--work-tree")
+                .arg(&root)
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("git")
+        };
+        let text = |args: &[&str]| {
+            let output = git(args);
+            String::from_utf8(output.stdout)
+                .expect("UTF-8")
+                .trim()
+                .to_string()
+        };
+        git(&["fetch", "-q"]);
+        let (head, onto) = (text(&["rev-parse", "HEAD"]), text(&["rev-parse", "@{u}"]));
+        write(
+            &git_dir.join("dot-rebase-inflight"),
+            &format!("{head} {onto}\n"),
+        );
+        let filter = "filter.stop.smudge=kill -TERM $PPID; cat";
+        assert_eq!(git(&["-c", filter, "rebase", &onto]).status.code(), None);
+        std::fs::remove_file(git_dir.join("info/attributes")).expect("attributes");
+        let _ = std::fs::remove_file(root.join(folder).join("b"));
+
+        // Git that was killed, or a power loss, leaves its lock too. Nobody but
+        // the user can tell whether another Git holds it, so the run stops.
+        let lock = git_dir.join("index.lock");
+        write(&lock, "");
+        let cron = || {
+            let run = init_bin(&home, &state)
+                .args(["update", "--cron"])
+                .output()
+                .expect("cron update");
+            let log = std::fs::read_to_string(state.path().join("dot/update.log")).expect("log");
+            assert!(!log.ends_with(" ok update\n"), "{log}");
+            String::from_utf8_lossy(&[run.stdout, run.stderr].concat()).into_owned()
+        };
+        let said = cron();
+        let step = format!("delete {} if no Git command runs there", lock.display());
+        assert!(said.contains(&step), "{step}: {said}");
+        assert!(said.contains(" rebase --abort"), "{said}");
+        if path.is_some() {
+            assert_eq!(cron(), "", "an overlay is named once a day");
+        }
+        assert_eq!(text(&["rev-parse", "HEAD"]), head);
+        std::fs::remove_file(&lock).expect("unlock");
+
+        let (code, stderr, outcome) = cron_update(&home, &state);
+        assert_eq!((code, outcome.as_str()), (Some(0), "ok update"), "{stderr}");
+        // Cron hides the row of an overlay, and nothing is left to do.
+        let said = stderr.contains("an update was ended while it wrote files");
+        assert_eq!(said, path.is_none(), "{stderr}");
+        assert_eq!(text(&["rev-parse", "HEAD"]), onto);
+        for file in ["a", "b", "c"] {
+            let live = root.join(folder).join(file);
+            assert_eq!(std::fs::read(live).expect("live"), b"new\n");
+        }
+        let (code, stderr, outcome) = cron_update(&home, &state);
+        assert_eq!((code, outcome.as_str()), (Some(0), "ok update"));
+        assert_eq!(stderr, "");
+    }
+}
+
 /// A client whose base tracks `f` and whose overlay ships it too, so that it is
 /// a link into the overlay.
 #[cfg(unix)]

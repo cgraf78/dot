@@ -419,7 +419,7 @@ impl Stranded {
     pub(crate) fn describe(&self, prefix: &[OsString]) -> String {
         match self.kind {
             StrandedHead::Healed => {
-                "had an interrupted dot rebase in progress; it was aborted and the checkout restored"
+                "had an interrupted dot rebase in progress; it was ended, and the update goes on"
                     .to_string()
             }
             StrandedHead::Unhealed => unaborted(prefix),
@@ -482,8 +482,20 @@ pub(crate) fn throttled(git_dir: Option<&Path>, key: &str, quiet: bool) -> bool 
 /// abort while it discards nothing. Only here may dot name the abort
 /// command: the rebase is its own.
 pub(crate) fn unaborted(prefix: &[OsString]) -> String {
+    // Git that was killed leaves its lock, and then no abort works, by hand
+    // neither. Another Git may hold it just now, so only the user can tell.
+    let lock = absolute_git_dir(prefix)
+        .map(|dir| dir.join("index.lock"))
+        .filter(|lock| lock.symlink_metadata().is_ok())
+        .map(|lock| {
+            format!(
+                "delete {} if no Git command runs there, then ",
+                lock.display()
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "has a dot rebase in progress that was not aborted; run {} (dot retries the abort itself only while the checkout has no uncommitted changes)",
+        "has a dot rebase in progress that was not aborted; {lock}run {}, which also undoes uncommitted changes (dot retries the abort itself only while there are none)",
         git_hint(prefix, "rebase --abort")
     )
 }
@@ -589,14 +601,81 @@ fn checkout_clean(prefix: &[OsString]) -> bool {
         .is_some_and(|output| output.status.success())
 }
 
-/// Abort dot's own interrupted rebase when that discards nothing.
+/// Whether the work tree differs from HEAD only by what Git was writing when it
+/// was ended: dot's rebase begins by writing the files of the upstream, and only
+/// then moves HEAD. It began without any edit (see [`crate::repos_pull_edits`]),
+/// so a file that the upstream changes, and that has the new version, is gone, or
+/// is empty, is Git's work: it deletes a file before it writes the new one.
+/// Anything else is an edit made since. Failures read as one.
+fn holds_only_arriving_files(dir: &Path, prefix: &[OsString]) -> bool {
+    let Ok(record) = std::fs::read_to_string(dir.join(INFLIGHT_MARKER)) else {
+        return false;
+    };
+    let Some((head, upstream)) = record.trim_end().split_once(' ') else {
+        return false;
+    };
+    if repo_head(prefix) != head {
+        return false;
+    }
+    // Git replaces the index as a whole, so it is the old or the new one. A
+    // third one is the user's.
+    let indexed = |version: &str| {
+        crate::repos_base::run_git(prefix, &["diff-index", "--cached", "--quiet", version])
+            .is_some_and(|output| output.status.success())
+    };
+    if !indexed(head) && !indexed(upstream) {
+        return false;
+    }
+    let _ = crate::repos_base::run_git(prefix, &["update-index", "-q", "--refresh"]);
+    let list = |args: &[&str]| crate::repos_pull_edits::names(prefix, args);
+    let differing = ["diff-index", "--name-only", "-z", "--ignore-submodules=all"];
+    let arriving = ["diff-tree", "-r", "-z", "--name-only", "--no-renames", head];
+    let (Some(differing), Some(arriving), Some(root)) = (
+        list(&[&differing[..], &[head]].concat()),
+        list(&[&arriving[..], &[upstream]].concat()),
+        crate::repos_pull_edits::work_tree(prefix),
+    ) else {
+        return false;
+    };
+    differing.iter().all(|path| {
+        let live = root
+            .join(std::ffi::OsStr::from_bytes(path))
+            .symlink_metadata();
+        let unfinished = match &live {
+            Ok(meta) => meta.is_file() && meta.len() == 0,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        arriving.contains(path)
+            && (unfinished
+                || std::str::from_utf8(path)
+                    .is_ok_and(|path| crate::repos_dirty::has_version(prefix, upstream, path)))
+    })
+}
+
+/// Whether the branch has got a commit since dot's rebase was ended before it
+/// moved HEAD. `--abort` would set the branch back to where it was.
+fn branch_moved_on(dir: &Path, prefix: &[OsString]) -> bool {
+    let recorded = std::fs::read_to_string(dir.join(INFLIGHT_MARKER)).unwrap_or_default();
+    let on_branch = crate::repos_base::run_git(prefix, &["symbolic-ref", "-q", "HEAD"])
+        .is_some_and(|output| output.status.success());
+    on_branch && recorded.split_whitespace().next() != Some(repo_head(prefix).as_str())
+}
+
+/// End dot's own interrupted rebase when that discards nothing of the user's: no
+/// edit, and no commit.
 fn heal(dir: &Path, prefix: &[OsString]) -> StrandedHead {
     // A latched signal would fail the supervised spawn; leave the
     // state (and its record) for the next run.
-    if crate::cleanup::received_signal().is_some() || !checkout_clean(prefix) {
+    if crate::cleanup::received_signal().is_some() {
         return StrandedHead::Unhealed;
     }
-    abort_rebase(prefix);
+    if branch_moved_on(dir, prefix) {
+        // Only Git's notes about the rebase go. The pull then finds the commit
+        // and any edit as in every other checkout.
+        let _ = crate::repos_base::run_git(prefix, &["rebase", "--quit"]);
+    } else if checkout_clean(prefix) || holds_only_arriving_files(dir, prefix) {
+        abort_rebase(prefix);
+    }
     if rebase_state_exists(dir) {
         return StrandedHead::Unhealed;
     }
@@ -630,7 +709,41 @@ pub(crate) fn interruption(git_dir: &Path) -> Option<Interruption> {
     }
 }
 
-/// Classify a checkout whose `@{u}` probe failed, aborting dot's own
+/// Whether dot was ended while its rebase still wrote files. HEAD is on its branch
+/// then, which has its upstream, so only the record tells. Every pull asks, and a
+/// healthy one pays one look for a file: no Git process.
+pub(crate) fn ended_while_writing(prefix: &[OsString]) -> bool {
+    let has_record = |dir: &Path| dir.join(INFLIGHT_MARKER).symlink_metadata().is_ok();
+    match plain_git_dir(prefix) {
+        Some(dir) => has_record(&dir) && interrupted_by_dot(&dir),
+        None => absolute_git_dir(prefix).is_some_and(|dir| interrupted_by_dot(&dir)),
+    }
+}
+
+/// Undo what an update left that [`ended_while_writing`] found, if that is all
+/// there is; the pull then starts again. Returns whether it did.
+pub(crate) fn heal_ended_write(prefix: &[OsString]) -> bool {
+    absolute_git_dir(prefix).is_some_and(|dir| heal(&dir, prefix) == StrandedHead::Healed)
+}
+
+/// The Git directory that `prefix` names, or that is in the work tree it names,
+/// found without Git. `None` for a linked work tree and anything unusual.
+fn plain_git_dir(prefix: &[OsString]) -> Option<PathBuf> {
+    let named = prefix
+        .iter()
+        .find_map(|word| word.as_bytes().strip_prefix(b"--git-dir="));
+    let dir = match (named, prefix) {
+        (Some(dir), _) => PathBuf::from(std::ffi::OsStr::from_bytes(dir)),
+        (None, [flag, path]) if flag == "-C" => Path::new(path).join(".git"),
+        _ => return None,
+    };
+    dir.symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir())
+        .then_some(dir)
+}
+
+/// Classify a checkout whose `@{u}` probe failed, or that
+/// [`ended_while_writing`] found, aborting dot's own
 /// interrupted rebase on the way when that discards nothing. Only
 /// runs on that already-unusual path, so healthy pulls pay no extra
 /// subprocess. Git failures fall back to `None` (the historical
@@ -1201,7 +1314,7 @@ pub fn pull_base(
     let Some(prefix) = inputs.base.git_prefix() else {
         return skipped(SkipReason::NoUpstream);
     };
-    if !has_upstream(&prefix) {
+    if !has_upstream(&prefix) || ended_while_writing(&prefix) {
         let Some(stranded) = stranded_head(&prefix) else {
             return skipped(SkipReason::NoUpstream);
         };
