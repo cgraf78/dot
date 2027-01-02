@@ -723,6 +723,159 @@ fn pull_base_does_not_heal_its_own_rebase_over_uncommitted_changes() {
     );
 }
 
+/// End a recorded rebase of dot in `repo` while Git writes the files `a`, `b` and
+/// `c` of its upstream: `a` is new, `b` is gone or old, `c` is old, and HEAD is
+/// still on its branch. Git itself is ended, by the filter of `b`.
+fn end_while_writing(repo: &Path) {
+    git(repo, &["fetch", "-q", "origin"]);
+    let head = git_stdout(repo, &["rev-parse", "HEAD"]);
+    let onto = git_stdout(repo, &["rev-parse", "origin/HEAD^{commit}"]);
+    std::fs::write(
+        repo.join(".git/dot-rebase-inflight"),
+        format!("{} {}\n", head.trim(), onto.trim()),
+    )
+    .unwrap();
+    std::fs::write(repo.join(".git/info/attributes"), "b filter=stop\n").unwrap();
+    let filter = "filter.stop.smudge=kill -TERM $PPID; cat";
+    let ended = git_status(repo, &["-c", filter, "rebase", "origin/HEAD"]);
+    assert_eq!(ended, None, "Git ends by the signal");
+    std::fs::remove_file(repo.join(".git/info/attributes")).unwrap();
+    assert!(rebase_in_progress(repo));
+    assert_eq!(std::fs::read(repo.join("a")).unwrap(), b"new\n");
+    assert_eq!(std::fs::read(repo.join("c")).unwrap(), b"old\n");
+    assert_eq!(git_status(repo, &["symbolic-ref", "-q", "HEAD"]), Some(0));
+}
+
+/// A client ended like that.
+fn ended_side() -> Side {
+    let side = Side::new("current");
+    for version in [&b"old\n"[..], b"new\n"] {
+        for file in ["a", "b", "c"] {
+            stage(&side.origin, file, version);
+        }
+        commit(&side.origin, "files");
+        if version == b"old\n" {
+            assert_eq!(run(&side, false, false).0.status, PullStatus::Changed);
+        }
+    }
+    end_while_writing(&side.home);
+    side
+}
+
+#[test]
+fn pull_base_goes_on_after_an_update_that_was_ended_while_it_wrote_files() {
+    // The leftover passed for a rebase of the user's, and every later run skipped
+    // the pull. Git deletes a file before it writes the new one, so one can be
+    // gone, or empty.
+    for broken in [None, Some("gone"), Some("empty")] {
+        let side = ended_side();
+        match broken {
+            Some("gone") => {
+                let _ = std::fs::remove_file(side.home.join("b"));
+            }
+            Some(_) => std::fs::write(side.home.join("b"), "").unwrap(),
+            None => {}
+        }
+        let (outcome, _, stderr) = run(&side, true, false);
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert_eq!(outcome.status, PullStatus::Changed, "{broken:?}: {stderr}");
+        assert!(stderr.contains("interrupted dot rebase"), "{stderr}");
+        assert!(!rebase_in_progress(&side.home));
+        assert!(!side.home.join(".git/dot-rebase-inflight").exists());
+        for file in ["a", "b", "c"] {
+            assert_eq!(std::fs::read(side.home.join(file)).unwrap(), b"new\n");
+        }
+        assert_eq!(git_stdout(&side.home, &["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn pull_base_keeps_a_commit_made_after_an_update_was_ended_while_it_wrote() {
+    // `rebase --abort` would set the branch back to the commit before it. The user
+    // commits everything, as cron's warning about local edits says, or only an
+    // edit of his own.
+    for everything in [true, false] {
+        let side = ended_side();
+        if !everything {
+            git(&side.home, &["checkout", "-q", "HEAD", "--", "a", "b", "c"]);
+        }
+        stage(&side.home, "base.txt", b"mine\n");
+        commit(&side.home, "mine");
+        let (outcome, _, stderr) = run(&side, true, false);
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert_eq!(
+            std::fs::read(side.home.join("base.txt")).unwrap(),
+            b"mine\n"
+        );
+        let subjects = git_stdout(&side.home, &["log", "--format=%s", "HEAD"]);
+        assert!(
+            subjects.lines().any(|subject| subject == "mine"),
+            "{subjects}"
+        );
+        assert!(!rebase_in_progress(&side.home), "{stderr}");
+        // All files at once are a change of the same lines as the update's only
+        // where Git had not finished; the user's own edit never is.
+        if !everything {
+            assert_eq!(outcome.status, PullStatus::Changed, "{stderr}");
+            assert_eq!(std::fs::read(side.home.join("c")).unwrap(), b"new\n");
+        }
+    }
+}
+
+#[test]
+fn pull_base_keeps_every_edit_made_after_an_update_was_ended_while_it_wrote() {
+    // An abort would reset these files.
+    type Edit = fn(&Side);
+    let edits: [(&str, &str, Edit); 7] = [
+        ("a file that arrived", "a", |side| {
+            stage(&side.home, "a", b"mine\n")
+        }),
+        ("a file that is to come", "c", |side| {
+            stage(&side.home, "c", b"mine\n")
+        }),
+        ("another file", "base.txt", |side| {
+            stage(&side.home, "base.txt", b"mine\n")
+        }),
+        // Git deletes and empties only files that the update changes.
+        ("a deletion", "base.txt", |side| {
+            std::fs::remove_file(side.home.join("base.txt")).unwrap()
+        }),
+        ("an emptied file", "base.txt", |side| {
+            stage(&side.home, "base.txt", b"")
+        }),
+        ("a mode", "a", |side| {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(side.home.join("a"), mode).unwrap();
+        }),
+        ("a staged version", "c", |side| {
+            stage(&side.home, "c", b"staged\n");
+            git(&side.home, &["add", "c"]);
+            stage(&side.home, "c", b"new\n");
+        }),
+    ];
+    for (label, file, edit) in edits {
+        let side = ended_side();
+        edit(&side);
+        let state = || {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = side.home.join(file);
+            (
+                std::fs::read(&path).ok(),
+                path.metadata().ok().map(|meta| meta.permissions().mode()),
+                git_stdout(&side.home, &["ls-files", "-s"]),
+            )
+        };
+        let before = state();
+        let (outcome, _, stderr) = run(&side, true, false);
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert_eq!(outcome.status, PullStatus::Failed, "{label}: {stderr}");
+        assert!(stderr.contains("rebase --abort"), "{label}: {stderr}");
+        assert_eq!(state(), before, "{label}");
+        assert_eq!(abort_count(&side.home), 0, "{label}");
+    }
+}
+
 #[test]
 fn pull_base_never_touches_an_edited_file_that_it_would_change() {
     // `rebase --autostash` would leave conflict markers in the live file and
